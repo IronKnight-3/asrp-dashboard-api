@@ -108,4 +108,322 @@ app.post('/api/staff/request', requireRole(['ownership', 'management', 'internal
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
+const crypto = require('crypto');
+
+// ER:LC API Helper (nutzt dieselbe Logik wie utils/erlc.js vom Bot)
+async function getErlcPlayers() {
+  try {
+    const res = await fetch('https://api.erlc.gg/v2/server?Players=true', {
+      headers: { 'server-key': process.env.ERLC_API_KEY }
+    });
+    if (!res.ok) throw new Error('ER:LC API error');
+    const data = await res.json();
+    return data.Players || []; // Format: ["Username:RobloxId", ...]
+  } catch (err) {
+    throw err;
+  }
+}
+
+// ─── ER:LC PLAYERS LIST ───
+app.get('/api/erlc/players', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const players = await getErlcPlayers();
+    const parsed = players.map(p => {
+      const [username, robloxId] = (p || '').split(':');
+      return { username: username || p, robloxId: robloxId || null };
+    });
+    res.json({ players: parsed, total: parsed.length });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch ER:LC players' });
+  }
+});
+
+// ─── ER:LC PUNISHMENT EXECUTE ───
+app.post('/api/erlc/punish', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const { targetUsername, action, reason } = req.body;
+    const command = action === 'ban' ? `:ban ${targetUsername} ${reason}` :
+                    action === 'kick' ? `:kick ${targetUsername} ${reason}` :
+                    `:warn ${targetUsername} ${reason}`;
+    
+    const apiRes = await fetch('https://api.erlc.gg/v2/server/command', {
+      method: 'POST',
+      headers: { 'server-key': process.env.ERLC_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command })
+    });
+    
+    if (!apiRes.ok) {
+      const errData = await apiRes.json().catch(() => ({}));
+      return res.status(500).json({ error: errData.message || 'ER:LC command failed' });
+    }
+
+    // Log in DB (exakt wie ErlcPunishment Schema vom Bot)
+    const punishment = await mongoose.model('ErlcPunishment').create({
+      punishmentId: crypto.randomUUID(),
+      guildId: process.env.DISCORD_GUILD_ID,
+      type: action === 'warn' ? 'warning' : action,
+      robloxUsername: targetUsername,
+      robloxId: null,
+      reason,
+      loggedByUsername: 'Dashboard',
+      loggedById: req.userId,
+      status: 'active',
+      timestamp: new Date()
+    });
+
+    res.json({ success: true, punishment });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── ER:LC PUNISHMENT LOGS ───
+app.get('/api/erlc/punishments', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const logs = await mongoose.model('ErlcPunishment')
+      .find()
+      .sort({ timestamp: -1 })
+      .limit(100);
+    res.json(logs);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── ER:LC PUNISHMENT EDIT (wie Melonly) ───
+app.patch('/api/erlc/punishments/:id', requireRole(['ownership', 'management', 'internal_affairs', 'administration']), async (req, res) => {
+  try {
+    const { reason, status, type } = req.body;
+    const update = {};
+    if (reason !== undefined) update.reason = reason;
+    if (status !== undefined) update.status = status;
+    if (type !== undefined) update.type = type;
+    if (status === 'cleared') {
+      update.clearedBy = req.userId;
+      update.clearedAt = new Date();
+    }
+
+    const punishment = await mongoose.model('ErlcPunishment')
+      .findByIdAndUpdate(req.params.id, update, { new: true });
+    
+    if (!punishment) return res.status(404).json({ error: 'Not found' });
+    res.json({ success: true, punishment });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── ER:LC BOLO CREATE ───
+app.post('/api/erlc/bolo', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const { targetUsername, reason } = req.body;
+    const bolo = await mongoose.model('ErlcPunishment').create({
+      punishmentId: crypto.randomUUID(),
+      guildId: process.env.DISCORD_GUILD_ID,
+      type: 'bolo',
+      robloxUsername: targetUsername,
+      reason,
+      loggedByUsername: 'Dashboard',
+      loggedById: req.userId,
+      status: 'pending',
+      timestamp: new Date()
+    });
+    res.status(201).json({ success: true, bolo });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── ER:LC BOLO APPROVE/DENY ───
+app.patch('/api/erlc/bolo/:id/decision', requireRole(['ownership', 'management', 'internal_affairs', 'administration']), async (req, res) => {
+  try {
+    const { decision } = req.body; // 'approved' oder 'denied'
+    if (!['approved', 'denied'].includes(decision)) {
+      return res.status(400).json({ error: 'Invalid decision' });
+    }
+
+    const bolo = await mongoose.model('ErlcPunishment').findById(req.params.id);
+    if (!bolo || bolo.type !== 'bolo') return res.status(404).json({ error: 'BOLO not found' });
+
+    bolo.status = decision;
+    bolo.discordApproverId = req.userId;
+    await bolo.save();
+
+    // Wenn genehmigt → Ban ausführen
+    if (decision === 'approved') {
+      await fetch('https://api.erlc.gg/v2/server/command', {
+        method: 'POST',
+        headers: { 'server-key': process.env.ERLC_API_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: `:ban ${bolo.robloxUsername} BOLO Approved: ${bolo.reason}` })
+      });
+    }
+
+    res.json({ success: true, bolo });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── SHIFT: GET OWN SHIFT ───
+app.get('/api/staff/shift/me', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const shift = await mongoose.model('Shift').findOne({
+      guildId: process.env.DISCORD_GUILD_ID,
+      discordId: req.userId,
+      status: { $in: ['active', 'break'] }
+    });
+    res.json({ shift });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── SHIFT: START ───
+app.post('/api/staff/shift/start', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const active = await mongoose.model('Shift').findOne({
+      guildId: process.env.DISCORD_GUILD_ID,
+      discordId: req.userId,
+      status: { $in: ['active', 'break'] }
+    });
+    if (active) return res.status(400).json({ error: 'Already on shift' });
+
+    const shift = await mongoose.model('Shift').create({
+      guildId: process.env.DISCORD_GUILD_ID,
+      discordId: req.userId,
+      status: 'active',
+      startedAt: new Date(),
+      source: 'dashboard'
+    });
+    res.status(201).json({ success: true, shift });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── SHIFT: PAUSE ───
+app.post('/api/staff/shift/pause', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const shift = await mongoose.model('Shift').findOne({
+      guildId: process.env.DISCORD_GUILD_ID,
+      discordId: req.userId,
+      status: 'active'
+    });
+    if (!shift) return res.status(400).json({ error: 'No active shift' });
+
+    shift.status = 'break';
+    shift.breakStartedAt = new Date();
+    await shift.save();
+    res.json({ success: true, shift });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── SHIFT: RESUME ───
+app.post('/api/staff/shift/resume', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const shift = await mongoose.model('Shift').findOne({
+      guildId: process.env.DISCORD_GUILD_ID,
+      discordId: req.userId,
+      status: 'break'
+    });
+    if (!shift) return res.status(400).json({ error: 'Not on break' });
+
+    const now = new Date();
+    shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - shift.breakStartedAt.getTime());
+    shift.breakStartedAt = null;
+    shift.status = 'active';
+    await shift.save();
+    res.json({ success: true, shift });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── SHIFT: END (eigene) ───
+app.post('/api/staff/shift/end', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const shift = await mongoose.model('Shift').findOne({
+      guildId: process.env.DISCORD_GUILD_ID,
+      discordId: req.userId,
+      status: { $in: ['active', 'break'] }
+    });
+    if (!shift) return res.status(400).json({ error: 'No active shift' });
+
+    const now = new Date();
+    if (shift.status === 'break') {
+      shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - shift.breakStartedAt.getTime());
+    }
+    shift.status = 'ended';
+    shift.endedAt = now;
+    shift.durationMs = Math.max(0, (now.getTime() - shift.startedAt.getTime()) - (shift.totalBreakMs || 0));
+    await shift.save();
+    res.json({ success: true, shift });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── SHIFT: ADMIN FORCE END ───
+app.post('/api/admin/shifts/:id/force-end', requireRole(['ownership', 'management']), async (req, res) => {
+  try {
+    const shift = await mongoose.model('Shift').findById(req.params.id);
+    if (!shift || !['active', 'break'].includes(shift.status)) {
+      return res.status(404).json({ error: 'Shift not found or already ended' });
+    }
+
+    const now = new Date();
+    if (shift.status === 'break') {
+      shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - shift.breakStartedAt.getTime());
+    }
+    shift.status = 'ended';
+    shift.endedAt = now;
+    shift.durationMs = Math.max(0, (now.getTime() - shift.startedAt.getTime()) - (shift.totalBreakMs || 0));
+    shift.source = 'admin_force_end';
+    shift.adjustedBy = req.userId;
+    shift.adjustedReason = req.body.reason || 'Force ended via Dashboard';
+    await shift.save();
+    res.json({ success: true, shift });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── SHIFT: WEEKLY STATS ───
+app.get('/api/staff/shift/weekly', requireRole(['ownership', 'management', 'internal_affairs', 'administration', 'moderation']), async (req, res) => {
+  try {
+    const now = new Date();
+    const day = now.getUTCDay();
+    const diff = (day === 0 ? -6 : 1) - day;
+    const weekStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diff));
+    const weekEnd = new Date(weekStart);
+    weekEnd.setUTCDate(weekEnd.getUTCDate() + 7);
+
+    const shifts = await mongoose.model('Shift').find({
+      guildId: process.env.DISCORD_GUILD_ID,
+      discordId: req.userId,
+      startedAt: { $gte: weekStart, $lt: weekEnd }
+    });
+
+    let totalMs = 0;
+    for (const s of shifts) {
+      if (s.status === 'ended') {
+        totalMs += s.durationMs || 0;
+      } else {
+        const elapsed = (Date.now() - s.startedAt.getTime()) - (s.totalBreakMs || 0);
+        totalMs += Math.max(0, elapsed);
+      }
+    }
+
+    const quotaMs = 2 * 60 * 60 * 1000; // 2 Stunden
+    res.json({
+      totalMs,
+      quotaMs,
+      percentage: Math.min(100, Math.round((totalMs / quotaMs) * 100)),
+      shiftCount: shifts.length
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
