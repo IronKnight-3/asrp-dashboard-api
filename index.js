@@ -193,4 +193,44 @@ app.get('/api/erlc/stats', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
+// ─── DASHBOARD STATS ───
+app.get('/api/stats/dashboard', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    // Discord Member Count
+    const discordRes = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}`, {
+      headers: { Authorization: `Bot ${BOT_TOKEN}` }
+    });
+    const guildData = await discordRes.json();
+    const memberCount = guildData.member_count || 0;
+
+    // Active Shifts
+    const activeShifts = await Shift.countDocuments({
+      guildId: GUILD_ID,
+      status: { $in: ['active', 'break'] }
+    });
+
+    // Pending Punishments (today)
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const todayPunishments = await mongoose.model('ErlcPunishment').countDocuments({
+      guildId: GUILD_ID,
+      timestamp: { $gte: today }
+    });
+
+    // Online Staff (approximate - check who has shift active)
+    const onlineStaff = await Shift.countDocuments({
+      guildId: GUILD_ID,
+      status: 'active'
+    });
+
+    res.json({
+      memberCount,
+      activeShifts,
+      todayPunishments,
+      onlineStaff,
+      serverName: guildData.name || 'ASRP'
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
