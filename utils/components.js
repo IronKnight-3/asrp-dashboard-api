@@ -1,6 +1,4 @@
-// Components V2 JSON builder — reproduces the bot's ContainerBuilder output
-// exactly, so dashboard actions produce identical Discord messages.
-const FLAGS_COMPONENTS_V2 = 1 << 15; // 32768
+const FLAGS_COMPONENTS_V2 = 1 << 15;
 
 const T = {
   ACTION_ROW: 1,
@@ -9,8 +7,6 @@ const T = {
   SECTION: 11,
   SEPARATOR: 14,
   CONTAINER: 17,
-  MEDIA_GALLERY: 21,
-  MEDIA_ITEM: 22,
 };
 
 const BTN_STYLE = { PRIMARY: 1, SECONDARY: 2, SUCCESS: 3, DANGER: 4, LINK: 5 };
@@ -23,11 +19,10 @@ function separator(divider = true) {
   return { type: T.SEPARATOR, spacing: 1, divider };
 }
 
-function button({ customId, label, style = BTN_STYLE.SECONDARY, url = null, emoji = null, disabled = false }) {
+function button({ customId, label, style = BTN_STYLE.SECONDARY, url = null, disabled = false }) {
   const b = { type: T.BUTTON, style, label };
   if (customId) b.custom_id = customId;
-  if (url) { b.url = url; }
-  if (emoji) b.emoji = emoji;
+  if (url) b.url = url;
   if (disabled) b.disabled = true;
   return b;
 }
@@ -40,15 +35,6 @@ function container(...components) {
   return { type: T.CONTAINER, components };
 }
 
-function section(textDisplay, accessoryButton) {
-  return {
-    type: T.SECTION,
-    components: Array.isArray(textDisplay) ? textDisplay : [textDisplay],
-    accessory: accessoryButton,
-  };
-}
-
-// ── Punishment log (matches postToUniversalLog) ──
 function punishmentLogContainer(doc) {
   const label = { warning: 'Warning', kick: 'Kick', ban: 'Ban', bolo: 'BOLO' }[doc.type] || 'Punishment';
   const status = doc.type === 'bolo' ? 'Pending management approval' : 'Active record';
@@ -71,7 +57,6 @@ function punishmentLogContainer(doc) {
   );
 }
 
-// ── BOLO approval (matches postBoloForApproval) ──
 function boloApprovalContainer(doc, approverRoleId) {
   const profileLink = doc.robloxId ? `https://www.roblox.com/users/${doc.robloxId}/profile` : null;
   const playerStr = profileLink
@@ -95,7 +80,6 @@ function boloApprovalContainer(doc, approverRoleId) {
   );
 }
 
-// ── Shift transition (matches buildTransitionContainer) ──
 function shiftLogContainer(discordId, action, extraLines = []) {
   const labels = {
     start: { title: 'Shift Started', emoji: '<a:checkmark:1482036290022015014>' },
@@ -111,7 +95,6 @@ function shiftLogContainer(discordId, action, extraLines = []) {
   return container(...parts);
 }
 
-// ── LOA request (matches buildRequestContainer) ──
 function loaRequestContainer(loa) {
   const fmt = (d) => `<t:${Math.floor(new Date(d).getTime() / 1000)}:F> (<t:${Math.floor(new Date(d).getTime() / 1000)}:R>)`;
   return container(
@@ -130,7 +113,6 @@ function loaRequestContainer(loa) {
   );
 }
 
-// ── Staff request (matches buildStaffRequestContainer) ──
 function staffRequestContainer({ type, initiatorId, playerCount, staffOnDuty, joinUrl, eligibleRoleId }) {
   const header = type === 'manual'
     ? `##  <:hazard:1516053028258451456> Staff Request \n-# CC: <@&${eligibleRoleId}> | <@${initiatorId}>\n <@${initiatorId}> has requested Staff to join the <:roblox:1509564878560690356> **ER:LC** server and go on Duty to help with Modcalls and Staff duties.  If you are already in-game you are required to go on-duty otherwise this may lead to infractions. `
@@ -146,7 +128,7 @@ function staffRequestContainer({ type, initiatorId, playerCount, staffOnDuty, jo
 module.exports = {
   FLAGS_COMPONENTS_V2,
   T, BTN_STYLE,
-  text, separator, button, actionRow, container, section,
+  text, separator, button, actionRow, container,
   punishmentLogContainer, boloApprovalContainer, shiftLogContainer,
   loaRequestContainer, staffRequestContainer,
 };

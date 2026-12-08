@@ -19,12 +19,10 @@ const GUILD_ID = process.env.DISCORD_GUILD_ID;
 const ERLC_API_KEY = process.env.ERLC_API_KEY;
 const DISCORD_API = 'https://discord.com/api/v10';
 
-// Role groups
 const STAFF_ROLES = ['moderation', 'administration', 'internal_affairs', 'management', 'ownership'];
 const MGMT_ROLES = ['management', 'ownership'];
 const BAN_ROLES = ['administration', 'internal_affairs', 'management', 'ownership'];
 
-// Channel/Role IDs (mirror of the bot)
 const CH = {
   ERLC_MOD_LOG: '1459609025783136389',
   BOLO_LOG: '1482048979217678419',
@@ -44,14 +42,13 @@ const ROLES = {
 };
 const JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
 
-// Models (shared DB with the bot)
+// Models
 const ErlcPunishment = mongoose.model('ErlcPunishment', new mongoose.Schema({}, { strict: false }));
 const Shift = mongoose.model('Shift', new mongoose.Schema({}, { strict: false }));
 const LeaveOfAbsence = mongoose.model('LeaveOfAbsence', new mongoose.Schema({}, { strict: false }));
 const StaffRequest = mongoose.model('StaffRequest', new mongoose.Schema({}, { strict: false }));
 const Verification = mongoose.model('Verification', new mongoose.Schema({}, { strict: false }));
 const SessionPanel = mongoose.model('SessionPanel', new mongoose.Schema({}, { strict: false }));
-const DailyStats = mongoose.model('DailyStats', new mongoose.Schema({}, { strict: false }));
 const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { strict: false }));
 
 // ── Helpers ──
@@ -107,6 +104,26 @@ app.get('/api/me/role', async (req, res) => {
   const role = await getUserRole(me.id);
   if (!role) return res.status(403).json({ error: 'Not staff', discordId: me.id });
   res.json({ role, discordId: me.id, username: me.username });
+});
+
+// ─── TOKEN EXCHANGE ───
+app.post('/api/auth/exchange', async (req, res) => {
+  const auth = req.headers.authorization;
+  if (!auth?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
+  const accessToken = auth.split(' ')[1];
+  try {
+    const meRes = await fetch(`${DISCORD_API}/users/@me`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!meRes.ok) return res.status(401).json({ error: 'Invalid Discord token' });
+    const me = await meRes.json();
+    const role = await getUserRole(me.id);
+    if (!role) return res.status(403).json({ error: 'Not staff' });
+    const token = require('jsonwebtoken').sign({ sub: me.id, role }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    res.json({ token, role, discordId: me.id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ─── DASHBOARD STATS ───
@@ -274,7 +291,7 @@ app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
   res.json({ success: true });
 });
 
-// ─── ER:LC PUNISHMENTS (with Discord logging) ───
+// ─── ER:LC PUNISHMENTS ───
 app.get('/api/erlc/punishments', requireRole(STAFF_ROLES), async (req, res) => {
   const logs = await ErlcPunishment.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(100);
   res.json(logs);

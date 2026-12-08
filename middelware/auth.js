@@ -2,7 +2,6 @@ const jwt = require('jsonwebtoken');
 
 const GUILD_ID = process.env.DISCORD_GUILD_ID;
 const BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
-const JWT_SECRET = process.env.JWT_SECRET;
 
 const TEAM_ROLES = {
   ownership: ['1482145804440305785', '1482023429719724225', '1459609014886338682', '1459609014873620799', '1459609014873620800'],
@@ -36,8 +35,8 @@ function requireRole(allowedTeams) {
     }
 
     try {
-      const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-      const role = await getUserRole(decoded.sub);
+      const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
+      const role = decoded.role || await getUserRole(decoded.sub);
       
       if (!role || !allowedTeams.includes(role)) {
         return res.status(403).json({ error: 'Insufficient permissions' });

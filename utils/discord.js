@@ -1,5 +1,3 @@
-// Minimal Discord REST client for the dashboard backend.
-// Mirrors what discord.js does internally, but as plain fetch calls.
 const { FLAGS_COMPONENTS_V2 } = require('./components');
 
 const API = 'https://discord.com/api/v10';
@@ -50,11 +48,4 @@ async function removeRole(discordId, roleId, reason = 'Dashboard action') {
   }).catch((e) => console.error('[Discord] removeRole failed:', e.message));
 }
 
-async function hasRole(discordId, roleId) {
-  const res = await fetch(`${API}/guilds/${process.env.DISCORD_GUILD_ID}/members/${discordId}`, { headers: headers() });
-  if (!res.ok) return false;
-  const member = await res.json();
-  return (member.roles || []).includes(roleId);
-}
-
-module.exports = { sendChannelMessage, sendDM, addRole, removeRole, hasRole };
+module.exports = { sendChannelMessage, sendDM, addRole, removeRole };
