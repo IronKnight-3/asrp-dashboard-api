@@ -42,7 +42,6 @@ const ROLES = {
 };
 const JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
 
-// Models
 const ErlcPunishment = mongoose.model('ErlcPunishment', new mongoose.Schema({}, { strict: false }));
 const Shift = mongoose.model('Shift', new mongoose.Schema({}, { strict: false }));
 const LeaveOfAbsence = mongoose.model('LeaveOfAbsence', new mongoose.Schema({}, { strict: false }));
@@ -51,7 +50,6 @@ const Verification = mongoose.model('Verification', new mongoose.Schema({}, { st
 const SessionPanel = mongoose.model('SessionPanel', new mongoose.Schema({}, { strict: false }));
 const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { strict: false }));
 
-// ── Helpers ──
 function genPunishmentId(type) {
   const prefix = { warning: 'WARN', kick: 'KICK', ban: 'BAN', bolo: 'BOLO' }[type] || 'PUN';
   const rand = Math.floor(Math.random() * 36).toString(36).toUpperCase();
@@ -94,7 +92,8 @@ async function isOnApprovedLOA(discordId) {
   return !!loa;
 }
 
-// ─── ROLE CHECK (frontend) ───
+// ─── API ROUTES ───
+
 app.get('/api/me/role', async (req, res) => {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
@@ -106,7 +105,6 @@ app.get('/api/me/role', async (req, res) => {
   res.json({ role, discordId: me.id, username: me.username });
 });
 
-// ─── TOKEN EXCHANGE ───
 app.post('/api/auth/exchange', async (req, res) => {
   const auth = req.headers.authorization;
   if (!auth?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
@@ -126,7 +124,6 @@ app.post('/api/auth/exchange', async (req, res) => {
   }
 });
 
-// ─── DASHBOARD STATS ───
 app.get('/api/stats/dashboard', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const discordRes = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}`, {
@@ -141,7 +138,6 @@ app.get('/api/stats/dashboard', requireRole(STAFF_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── SHIFT ───
 app.get('/api/staff/shift/me', requireRole(STAFF_ROLES), async (req, res) => {
   const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } });
   res.json({ shift });
@@ -158,9 +154,7 @@ app.post('/api/staff/shift/start', requireRole(STAFF_ROLES), async (req, res) =>
   });
   await addRole(req.userId, ROLES.ON_DUTY, 'Shift started via Dashboard');
   await removeRole(req.userId, ROLES.ON_BREAK, 'Shift started via Dashboard');
-  await sendChannelMessage(CH.SHIFT_LOG, {
-    components: [C.shiftLogContainer(req.userId, 'start', ['> **Source:** Dashboard'])],
-  });
+  await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'start', ['> **Source:** Dashboard'])] });
   res.status(201).json({ success: true, shift });
 });
 
@@ -201,97 +195,6 @@ app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
   res.json({ success: true, shift });
 });
 
-// ─── LOA ───
-const VAGUE = new Set(['school','work','busy','personal','personal reasons','family','sick','vacation','stuff','reasons','tired','none','n/a','na','idk','other','things','life','busy irl','irl','irl stuff','no reason','because','just because','family stuff','family issues']);
-function checkReasonQuality(reason) {
-  const t = (reason || '').trim();
-  const n = t.toLowerCase().replace(/[.,!?;:'"]+$/g, '').trim();
-  const words = t.split(/\s+/).filter(Boolean).length;
-  if (VAGUE.has(n)) return `"${t}" isn't specific enough — give a bit more detail.`;
-  if (t.length < 20 || words < 4) return `Your reason is too short (${words} word${words === 1 ? '' : 's'}) — please explain a bit further.`;
-  return null;
-}
-
-app.get('/api/staff/loa/me', requireRole(STAFF_ROLES), async (req, res) => {
-  const loas = await LeaveOfAbsence.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ requestedAt: -1 });
-  res.json(loas);
-});
-
-app.post('/api/staff/loa', requireRole(STAFF_ROLES), async (req, res) => {
-  const { days, reason } = req.body;
-  if (!Number.isInteger(days) || days < 7) return res.status(400).json({ error: 'LOA must be at least 7 days.' });
-  const q = checkReasonQuality(reason);
-  if (q) return res.status(400).json({ error: q });
-  const now = new Date();
-  const existing = await LeaveOfAbsence.findOne({
-    guildId: GUILD_ID, discordId: req.userId,
-    $or: [{ status: 'pending' }, { status: 'approved', endsAt: { $gte: now } }],
-  });
-  if (existing) return res.status(400).json({ error: existing.status === 'pending' ? 'You already have a pending LOA.' : 'You already have an active LOA.' });
-  const startsAt = new Date();
-  const endsAt = new Date(startsAt.getTime() + days * 24 * 60 * 60 * 1000);
-  const loa = await LeaveOfAbsence.create({
-    guildId: GUILD_ID, discordId: req.userId, reason: reason.trim(), days, startsAt, endsAt,
-    status: 'pending', requestedAt: new Date(),
-  });
-  const sent = await sendChannelMessage(CH.LOA_REQUEST, {
-    components: [C.loaRequestContainer(loa)],
-    mentionRoles: [ROLES.LOA_REVIEWER],
-  });
-  if (sent) { loa.requestChannelId = sent.channel_id; loa.requestMessageId = sent.id; await loa.save(); }
-  await sendDM(req.userId, { components: [C.container(C.text(`# <:clock_var_2:1515840425628270653> LOA Request Submitted\nYour LOA request is pending review.\n\n> **Duration:** ${days} day${days === 1 ? '' : 's'}\n> **Reason:** ${reason.trim()}`))] });
-  res.status(201).json({ success: true, loa });
-});
-
-// ─── LOA REVIEW (Management+) ───
-app.get('/api/management/loa/pending', requireRole(MGMT_ROLES), async (req, res) => {
-  const loas = await LeaveOfAbsence.find({ guildId: GUILD_ID, status: 'pending' }).sort({ requestedAt: -1 });
-  res.json(loas);
-});
-
-app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req, res) => {
-  const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
-  if (!loa) return res.status(404).json({ error: 'LOA not found' });
-  if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
-  loa.status = 'approved'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); await loa.save();
-  await addRole(loa.discordId, ROLES.LOA, 'Approved LOA via Dashboard');
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** <t:${Math.floor(loa.startsAt.getTime()/1000)}:F>\n> **Ends:** <t:${Math.floor(loa.endsAt.getTime()/1000)}:F>`))] });
-  res.json({ success: true, loa });
-});
-
-app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, res) => {
-  const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
-  if (!loa) return res.status(404).json({ error: 'LOA not found' });
-  if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
-  loa.status = 'denied'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); loa.denyReason = req.body.denyReason || null; await loa.save();
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:xmark:1482372774684000306> LOA Denied\nDenied by <@${req.userId}>.${loa.denyReason ? `\n\n> **Reason:** ${loa.denyReason}` : ''}`))] });
-  res.json({ success: true, loa });
-});
-
-// ─── STAFF REQUEST ───
-app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
-  const last = await StaffRequest.findOne({ guildId: GUILD_ID }).sort({ timestamp: -1 });
-  if (last && Date.now() - last.timestamp.getTime() < 15 * 60 * 1000) {
-    return res.status(429).json({ error: 'cooldown', retryAt: new Date(last.timestamp.getTime() + 15 * 60 * 1000) });
-  }
-  let playerCount = 'Unknown';
-  try {
-    const info = await (await fetch('https://api.erlc.gg/v2/server', { headers: { 'server-key': ERLC_API_KEY } })).json();
-    playerCount = info?.CurrentPlayers ?? 'Unknown';
-  } catch {}
-  const staffOnDuty = await Shift.countDocuments({ guildId: GUILD_ID, status: 'active' });
-  const sent = await sendChannelMessage(CH.STAFF_REQUEST, {
-    components: [C.staffRequestContainer({ type: 'manual', initiatorId: req.userId, playerCount, staffOnDuty, joinUrl: JOIN_URL, eligibleRoleId: ROLES.STAFF_ELIGIBLE })],
-    mentionRoles: [ROLES.STAFF_ELIGIBLE], mentionUsers: [req.userId],
-  });
-  await StaffRequest.create({
-    guildId: GUILD_ID, type: 'manual', initiatedById: req.userId, playerCount, staffOnDuty,
-    messageId: sent?.id || null, channelId: sent?.channel_id || null, timestamp: new Date(),
-  });
-  res.json({ success: true });
-});
-
-// ─── ER:LC PUNISHMENTS ───
 app.get('/api/erlc/punishments', requireRole(STAFF_ROLES), async (req, res) => {
   const logs = await ErlcPunishment.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(100);
   res.json(logs);
@@ -368,8 +271,7 @@ app.post('/api/management/bolo/:id/deny', requireRole(BAN_ROLES), async (req, re
   res.json({ success: true, doc });
 });
 
-// ─── SESSION (Management+) ───
-app.get('/api/admin/session/status', requireRole(MGMT_ROLES), async (req, res) => {
+app.get('/api/admin/session/status', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const d = await (await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true&Staff=true', { headers: { 'server-key': ERLC_API_KEY } })).json();
     const parse = (arr) => (arr || []).map((p) => { const [u, i] = (p || '').split(':'); return { username: u, robloxId: i }; });
@@ -419,7 +321,6 @@ app.post('/api/admin/session/boost', requireRole(MGMT_ROLES), async (req, res) =
   res.json({ success: true });
 });
 
-// ─── STAFF OVERVIEW (Management+) ───
 app.get('/api/management/shifts/active', requireRole(MGMT_ROLES), async (req, res) => {
   const shifts = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
   res.json(shifts);
@@ -439,12 +340,12 @@ app.post('/api/management/shifts/:id/force-end', requireRole(MGMT_ROLES), async 
   res.json({ success: true, shift });
 });
 
-// ─── EXISTING ───
-app.get('/', (req, res) => res.json({ message: 'ASRP API Live' }));
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
   const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(10);
   res.json(alerts);
 });
+
+app.get('/', (req, res) => res.json({ message: 'ASRP API Live' }));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
