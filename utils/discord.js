@@ -37,15 +37,25 @@ async function sendDM(discordId, { components, content = '' }) {
 }
 
 async function addRole(discordId, roleId, reason = 'Dashboard action') {
-  await fetch(`${API}/guilds/${process.env.DISCORD_GUILD_ID}/members/${discordId}/roles/${roleId}`, {
+  const res = await fetch(`${API}/guilds/${process.env.DISCORD_GUILD_ID}/members/${discordId}/roles/${roleId}`, {
     method: 'PUT', headers: { ...headers(), 'X-Audit-Log-Reason': encodeURIComponent(reason) },
-  }).catch((e) => console.error('[Discord] addRole failed:', e.message));
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    console.error(`[Discord] Failed to add role ${roleId} to ${discordId} (${res.status}):`, err);
+    throw new Error(`Discord rejected the role change.`);
+  }
 }
 
 async function removeRole(discordId, roleId, reason = 'Dashboard action') {
-  await fetch(`${API}/guilds/${process.env.DISCORD_GUILD_ID}/members/${discordId}/roles/${roleId}`, {
+  const res = await fetch(`${API}/guilds/${process.env.DISCORD_GUILD_ID}/members/${discordId}/roles/${roleId}`, {
     method: 'DELETE', headers: { ...headers(), 'X-Audit-Log-Reason': encodeURIComponent(reason) },
-  }).catch((e) => console.error('[Discord] removeRole failed:', e.message));
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    console.error(`[Discord] Failed to remove role ${roleId} from ${discordId} (${res.status}):`, err);
+    // Do not throw an error here; just log it so the shift can still end.
+  }
 }
 
 module.exports = { sendChannelMessage, sendDM, addRole, removeRole };
