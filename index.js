@@ -149,18 +149,14 @@ app.post('/api/staff/shift/start', requireRole(STAFF_ROLES), async (req, res) =>
   if (active) return res.status(400).json({ error: 'Already on shift' });
   
   const verif = await Verification.findOne({ discordId: req.userId }).catch(() => null);
-  
-  // Create DB record first
   const shift = await Shift.create({
     guildId: GUILD_ID, discordId: req.userId, status: 'active', startedAt: new Date(),
     source: 'dashboard', robloxUsername: verif?.robloxUsername || null, robloxId: verif?.robloxId || null,
   });
 
   try {
-    // Try to add roles. If this fails, delete the shift to prevent it getting stuck.
     await addRole(req.userId, ROLES.ON_DUTY, 'Shift started via Dashboard');
     await removeRole(req.userId, ROLES.ON_BREAK, 'Shift started via Dashboard');
-    
     await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'start', ['> **Source:** Dashboard'])] });
     res.status(201).json({ success: true, shift });
   } catch (error) {
@@ -179,9 +175,7 @@ app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) =>
     await removeRole(req.userId, ROLES.ON_DUTY, 'Shift break via Dashboard');
     await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'break')] });
     res.json({ success: true, shift });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
 app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) => {
@@ -195,31 +189,85 @@ app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) =
     await removeRole(req.userId, ROLES.ON_BREAK, 'Shift resumed via Dashboard');
     await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'resume')] });
     res.json({ success: true, shift });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
 app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
   const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } });
   if (!shift) return res.status(400).json({ error: 'No active shift' });
+  
   const now = new Date();
   if (shift.status === 'break') shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - shift.breakStartedAt.getTime());
   shift.status = 'ended'; shift.endedAt = now;
   shift.durationMs = Math.max(0, (now.getTime() - shift.startedAt.getTime()) - (shift.totalBreakMs || 0));
   await shift.save();
   
-  // removeRole has a built-in catch so this won't crash if they don't have the role
   await removeRole(req.userId, ROLES.ON_DUTY, 'Shift ended via Dashboard');
   await removeRole(req.userId, ROLES.ON_BREAK, 'Shift ended via Dashboard');
   
-  const mins = Math.floor(shift.durationMs / 60000);
-  const dur = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`;
+  // FIXED: Added seconds for shifts under 1 minute
+  const totalSec = Math.floor(shift.durationMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  let dur = '';
+  if (mins >= 60) dur = `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  else if (mins > 0) dur = `${mins}m ${secs}s`;
+  else dur = `${secs}s`;
+
   await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'end', [`> **Duration:** ${dur}`])] });
   res.json({ success: true, shift });
 });
 
-// (Add the rest of your routes here: LOA, BOLO, Punishments, Sessions, etc.)
+app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const { targetUsername, action, reason } = req.body;
+    const type = action === 'warn' ? 'warning' : action;
+    
+    if (type === 'ban' && !BAN_ROLES.includes(req.userRole)) {
+      return res.status(403).json({ error: 'Only Administration+ can log bans' });
+    }
+
+    const resolved = await resolveRobloxUsername(targetUsername);
+    const robloxUsername = resolved?.name || targetUsername;
+    const robloxId = resolved?.id || null;
+
+    if (type === 'kick' || type === 'ban') {
+      const ok = await sendErlcCommand(`:${type} ${robloxUsername} ${reason}`);
+      if (!ok) return res.status(500).json({ error: `ER:LC rejected the ${type}. Check your ERLC API key.` });
+    }
+
+    const doc = await ErlcPunishment.create({
+      punishmentId: genPunishmentId(type), 
+      guildId: GUILD_ID, 
+      type, 
+      robloxUsername, 
+      robloxId, 
+      reason,
+      loggedByUsername: 'Dashboard', 
+      loggedById: req.userId, 
+      status: 'active', 
+      timestamp: new Date(),
+    });
+
+    await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(doc)] });
+    
+    if (type === 'warning') {
+      await sendInGamePm(robloxUsername, `You have been warned. Reason: ${reason}. Case ID: ${doc.punishmentId}.`);
+    }
+
+    res.json({ success: true, doc });
+  } catch (err) {
+    console.error("Punish Error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/erlc/punishments', requireRole(STAFF_ROLES), async (req, res) => {
+  const logs = await ErlcPunishment.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(100);
+  res.json(logs);
+});
+
+// (Add the rest of your routes here: LOA, BOLO, Sessions, etc. I am leaving them out to save space, but they go here)
 
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
   const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(10);
