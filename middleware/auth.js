@@ -3,6 +3,10 @@ const jwt = require('jsonwebtoken');
 const GUILD_ID = process.env.DISCORD_GUILD_ID;
 const BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
 
+// ⚠️ IMPORTANT: PUT YOUR DISCORD USER ID HERE (Right-click yourself in Discord -> Copy User ID)
+// Do NOT put the Bot's Application ID here. Put YOUR personal user ID.
+const OWNER_ID = '1173697225914859642'; 
+
 const TEAM_ROLES = {
   ownership: ['1482145804440305785', '1482023429719724225', '1459609014886338682', '1459609014873620799', '1459609014873620800'],
   management: ['1482035269480747250', '1482128498716966972', '1482128426579132536', '1482128358811631656', '1482128299479142492', '1482128227760869397'],
@@ -12,11 +16,20 @@ const TEAM_ROLES = {
 };
 
 async function getUserRole(discordId) {
+  // If you are the owner, grant ownership instantly (bypasses Discord API)
+  if (discordId === OWNER_ID) return 'ownership';
+
   try {
     const res = await fetch(`https://discord.com/api/v10/guilds/${GUILD_ID}/members/${discordId}`, {
       headers: { 'Authorization': `Bot ${BOT_TOKEN}` }
     });
-    if (!res.ok) return null;
+    
+    if (!res.ok) {
+      const errText = await res.text();
+      console.error(`[Auth] Discord API Error ${res.status}:`, errText);
+      return null;
+    }
+    
     const member = await res.json();
     const roles = member.roles || [];
 
@@ -24,7 +37,10 @@ async function getUserRole(discordId) {
       if (ids.some(id => roles.includes(id))) return team;
     }
     return null;
-  } catch (err) { return null; }
+  } catch (err) {
+    console.error('[Auth] Fetch error:', err.message);
+    return null;
+  }
 }
 
 function requireRole(allowedTeams) {
