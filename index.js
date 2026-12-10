@@ -56,6 +56,7 @@ const ROLES = {
 };
 const JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
 
+// ─── MODELS ───
 const ErlcPunishment = mongoose.model('ErlcPunishment', new mongoose.Schema({}, { strict: false }));
 const Shift = mongoose.model('Shift', new mongoose.Schema({}, { strict: false }));
 const LeaveOfAbsence = mongoose.model('LeaveOfAbsence', new mongoose.Schema({}, { strict: false }));
@@ -63,7 +64,6 @@ const StaffRequest = mongoose.model('StaffRequest', new mongoose.Schema({}, { st
 const Verification = mongoose.model('Verification', new mongoose.Schema({}, { strict: false }));
 const SessionPanel = mongoose.model('SessionPanel', new mongoose.Schema({}, { strict: false }));
 const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { strict: false }));
-
 const Infraction = mongoose.model('Infraction', new mongoose.Schema({}, { strict: false }));
 const Quota = mongoose.model('Quota', new mongoose.Schema({}, { strict: false }));
 const AuditLog = mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
@@ -144,7 +144,7 @@ app.post('/api/auth/exchange', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── DASHBOARD STATS (FIXED) ───
+// ─── DASHBOARD STATS ───
 app.get('/api/stats/dashboard', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const discordRes = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}?with_counts=true`, {
@@ -292,7 +292,6 @@ app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req,
   if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
   loa.status = 'approved'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); await loa.save();
 
-  // Edit the original Discord embed — buttons gone, resolved state shown
   if (loa.requestChannelId && loa.requestMessageId) {
     await editChannelMessage(loa.requestChannelId, loa.requestMessageId, {
       components: [C.loaResolvedContainer(loa, { action: 'approved', reviewerId: req.userId })],
@@ -514,11 +513,11 @@ app.patch('/api/management/shifts/:id', requireRole(MGMT_ROLES), async (req, res
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── OVERVIEW ───
+// ─── MANAGEMENT OVERVIEW ───
 app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const [openTickets, onDuty, onBreak, pendingLOA, pendingBOLO, activeInfractions] = await Promise.all([
-      Ticket.countDocuments({ guildId: GUILD_ID, status: { $in: ['open', 'assigned'] } }),
+      Ticket.countDocuments({ guildId: GUILD_ID, status: { $in: ['open', 'claimed', 'pending'] } }), // Added ticket count
       Shift.countDocuments({ guildId: GUILD_ID, status: 'active' }),
       Shift.countDocuments({ guildId: GUILD_ID, status: 'break' }),
       LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }),
@@ -560,7 +559,20 @@ app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) =>
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── STAFF LOOKUP (zero extra API per user) ───
+// ─── TICKETS ───
+app.get('/api/management/tickets', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const tickets = await Ticket.find({ 
+      guildId: GUILD_ID, 
+      status: { $in: ['open', 'claimed', 'pending'] } 
+    }).sort({ createdAt: -1 }).limit(100);
+    res.json(tickets);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── STAFF LOOKUP ───
 let staffCache = { data: null, fetchedAt: 0 };
 app.get('/api/management/staff', requireRole(MGMT_ROLES), async (req, res) => {
   try {
@@ -704,7 +716,7 @@ app.get('/api/management/audit', requireRole(MGMT_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── WATCHDOG / HEALTH ───
+// ─── WATCHDOG ───
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
   const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(10);
   res.json(alerts);
