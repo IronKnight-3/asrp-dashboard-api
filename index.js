@@ -381,6 +381,40 @@ app.get('/api/erlc/punishments', requireRole(STAFF_ROLES), async (req, res) => {
   res.json(logs);
 });
 
+// ─── EDIT & VOID PUNISHMENTS (High Rank+) ───
+app.patch('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res) => {
+  try {
+    const { reason, status } = req.body;
+    const doc = await ErlcPunishment.findByIdAndUpdate(
+      req.params.id,
+      { $set: { reason, status, updatedBy: req.userId, updatedAt: new Date() } },
+      { new: true }
+    );
+    if (!doc) return res.status(404).json({ error: 'Punishment not found' });
+    
+    await writeAudit(req.userId, 'punishment.edit', 'punishment', req.params.id, { reason });
+    res.json({ success: true, doc });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res) => {
+  try {
+    const doc = await ErlcPunishment.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status: 'voided', voidedBy: req.userId, voidedAt: new Date() } },
+      { new: true }
+    );
+    if (!doc) return res.status(404).json({ error: 'Punishment not found' });
+    
+    await writeAudit(req.userId, 'punishment.void', 'punishment', req.params.id);
+    res.json({ success: true, doc });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const { targetUsername, action, reason } = req.body;
@@ -517,7 +551,7 @@ app.patch('/api/management/shifts/:id', requireRole(MGMT_ROLES), async (req, res
 app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const [openTickets, onDuty, onBreak, pendingLOA, pendingBOLO, activeInfractions] = await Promise.all([
-      Ticket.countDocuments({ guildId: GUILD_ID, status: { $in: ['open', 'claimed', 'pending'] } }), // Added ticket count
+      Ticket.countDocuments({ guildId: GUILD_ID, status: { $in: ['open', 'claimed', 'pending'] } }),
       Shift.countDocuments({ guildId: GUILD_ID, status: 'active' }),
       Shift.countDocuments({ guildId: GUILD_ID, status: 'break' }),
       LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }),
