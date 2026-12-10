@@ -27,6 +27,25 @@ async function sendChannelMessage(channelId, { components, content = '', mention
   return res.json();
 }
 
+// Edit an existing message. Do NOT pass flags — the message already carries
+// FLAGS_COMPONENTS_V2 from creation; re-setting it on PATCH is rejected by Discord.
+async function editChannelMessage(channelId, messageId, { components, content = '', mentionRoles = [], mentionUsers = [] }) {
+  const body = {
+    content,
+    components,
+    allowed_mentions: { roles: mentionRoles, users: mentionUsers },
+  };
+  const res = await fetch(`${API}/channels/${channelId}/messages/${messageId}`, {
+    method: 'PATCH', headers: headers(), body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    console.error(`[Discord] editChannelMessage ${channelId}/${messageId} failed (${res.status}):`, err);
+    return null;
+  }
+  return res.json();
+}
+
 async function sendDM(discordId, { components, content = '' }) {
   const res = await fetch(`${API}/users/@me/channels`, {
     method: 'POST', headers: headers(), body: JSON.stringify({ recipient_id: discordId }),
@@ -42,8 +61,8 @@ async function addRole(discordId, roleId, reason = 'Dashboard action') {
   });
   if (!res.ok) {
     const err = await res.text().catch(() => '');
-    console.error(`[Discord] Failed to add role ${roleId} to ${discordId} (${res.status}):`, err);
-    throw new Error(`Discord rejected the role change.`);
+    console.error(`[Discord] addRole ${roleId} → ${discordId} (${res.status}):`, err);
+    throw new Error('Discord rejected the role change.');
   }
 }
 
@@ -53,9 +72,8 @@ async function removeRole(discordId, roleId, reason = 'Dashboard action') {
   });
   if (!res.ok) {
     const err = await res.text().catch(() => '');
-    console.error(`[Discord] Failed to remove role ${roleId} from ${discordId} (${res.status}):`, err);
-    // Do not throw an error here; just log it so the shift can still end.
+    console.error(`[Discord] removeRole ${roleId} from ${discordId} (${res.status}):`, err);
   }
 }
 
-module.exports = { sendChannelMessage, sendDM, addRole, removeRole };
+module.exports = { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole };
