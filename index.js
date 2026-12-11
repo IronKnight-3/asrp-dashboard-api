@@ -132,6 +132,7 @@ const LockdownSnapshot = mongoose.model('Lockdown', new mongoose.Schema({}, { st
 const ShiftAutoInfractionConfig = mongoose.model('ShiftAutoInfractionConfig', new mongoose.Schema({}, { strict: false }));
 const TicketBlacklist = mongoose.model('TicketBlacklist', new mongoose.Schema({}, { strict: false }));
 const Appeal = mongoose.model('Appeal', new mongoose.Schema({}, { strict: false }));
+const ModCase = mongoose.model('ModCase', new mongoose.Schema({}, { strict: false }));
 const Partnership = mongoose.model('Partnership', new mongoose.Schema({}, { strict: false }));
 
 // The Discord server owner (guild.owner_id) — the only account allowed to
@@ -1504,19 +1505,71 @@ function sitePageUrl(path) {
   const origin = process.env.FRONTEND_ORIGIN || '';
   return /^https?:\/\//.test(origin) ? `${origin.replace(/\/+$/, '')}${path}` : null;
 }
+// Appeals identity: the dashboard JWT (sub = Discord ID) — NOT the Discord
+// OAuth token. Signed-in users who are no longer in the guild (banned) can
+// still file, because identity only needs a valid Discord login + our JWT.
+function getJwtDiscordId(req) {
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return null;
+  try {
+    return require('jsonwebtoken').verify(header.slice(7), process.env.JWT_SECRET).sub || null;
+  } catch {
+    return null;
+  }
+}
+async function fetchDiscordUserById(discordId) {
+  try {
+    const r = await fetch(`${DISCORD_API}/users/${discordId}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+    return r.ok ? await r.json() : null;
+  } catch {
+    return null;
+  }
+}
+function snowflakeCreatedAt(discordId) {
+  try {
+    return new Date(Number(BigInt(discordId) >> 22n) + 1420070400000);
+  } catch {
+    return null;
+  }
+}
+// Latest bot ModCase relevant to this appeal type (why they were banned /
+// kicked), falling back to the most recent case of any kind.
+async function getLatestModCase(discordId, type) {
+  const preferred = type === 'kick' ? ['kick'] : ['ban', 'ban-request'];
+  const pick = async (actions) => {
+    const filter = actions ? { userId: discordId, action: { $in: actions } } : { userId: discordId };
+    const doc = await ModCase.findOne(filter).sort({ timestamp: -1 }).lean().catch(() => null);
+    return doc ? { caseId: doc.caseId, action: doc.action, reason: doc.reason, moderatorId: doc.moderatorId || null, timestamp: doc.timestamp } : null;
+  };
+  return (await pick(preferred)) || (await pick(null));
+}
 function appealContainer(appeal) {
   const label = APPEAL_TYPES[appeal.type] || 'Appeal';
+  const created = appeal.discordAccountCreatedAt ? Math.floor(new Date(appeal.discordAccountCreatedAt).getTime() / 1000) : null;
+  const mc = appeal.latestModCase;
   const lines = [
     `## ${appeal.status === 'pending' ? 'New Appeal' : `Appeal ${appeal.status === 'approved' ? 'Approved' : 'Denied'}`}`,
     `**Type:** ${label}`,
     `**Appellant:** <@${appeal.discordId}> (${appeal.discordUsername})`,
+    `**Discord ID:** ${appeal.discordId}${created ? ` · **Account created:** <t:${created}:D>` : ''}`,
     ...(appeal.robloxUsername ? [`**Roblox username:** ${appeal.robloxUsername}`] : []),
     ...(appeal.caseNumber ? [`**Related case:** #${appeal.caseNumber}`] : []),
     `**Submitted:** <t:${Math.floor(new Date(appeal.createdAt).getTime() / 1000)}:R>`,
     '',
-    '**Statement:**',
-    `> ${String(appeal.statement || '').split('\n').join('\n> ')}`,
+    '**Mod case on record:**',
+    mc
+      ? `Case \`${mc.caseId}\` (${mc.action})${mc.moderatorId ? ` by <@${mc.moderatorId}>` : ''}${mc.timestamp ? ` · <t:${Math.floor(new Date(mc.timestamp).getTime() / 1000)}:D>` : ''}\n> ${mc.reason}`
+      : '*No matching mod case found for this user.*',
+    '',
+    '**Why were you banned?**',
+    `> ${String(appeal.whyBanned || '').split('\n').join('\n> ')}`,
+    `**When were you banned?** ${appeal.bannedWhen || 'Not specified'}`,
+    '**What would you do if somebody else does it?**',
+    `> ${String(appeal.whatWouldYouDo || '').split('\n').join('\n> ')}`,
   ];
+  if (appeal.statement) {
+    lines.push('', '**Anything else:**', `> ${String(appeal.statement).split('\n').join('\n> ')}`);
+  }
   if (appeal.status !== 'pending') {
     lines.push('', `**Reviewed by:** <@${appeal.reviewedBy}>`);
     if (appeal.reviewNote) lines.push(`**Review note:** ${appeal.reviewNote}`);
@@ -1527,23 +1580,80 @@ function appealContainer(appeal) {
   return C.container(...parts);
 }
 
+// What the appeals form shows the appellant about themselves before they
+// submit: their Discord identity + the mod case we have on record. Works
+// for banned users (not in the guild) — identity comes from the JWT +
+// bot-token user lookup, case from the shared ModCase collection.
+app.get('/api/appeals/context', async (req, res) => {
+  try {
+    const discordId = getJwtDiscordId(req);
+    if (!discordId) return res.status(401).json({ error: 'Sign in with Discord first.' });
+    const [me, latestCase] = await Promise.all([
+      fetchDiscordUserById(discordId),
+      getLatestModCase(discordId, 'ban').catch(() => null),
+    ]);
+    const created = snowflakeCreatedAt(discordId);
+    res.json({
+      discordId,
+      username: me?.username || null,
+      avatar: me?.avatar || null,
+      accountCreatedAt: created ? created.toISOString() : null,
+      latestCase,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post('/api/appeals', async (req, res) => {
   try {
-    const me = await getBearerDiscordUser(req);
-    if (!me) return res.status(401).json({ error: 'Sign in with Discord to file an appeal.' });
-    const { type, robloxUsername, caseNumber, statement } = req.body || {};
+    const discordId = getJwtDiscordId(req);
+    if (!discordId) return res.status(401).json({ error: 'Sign in with Discord to file an appeal.' });
+    const { type, robloxUsername, caseNumber, whyBanned, bannedWhen, whatWouldYouDo, statement } = req.body || {};
     if (!APPEAL_TYPES[type]) return res.status(400).json({ error: 'Choose what kind of appeal this is.' });
-    const text = String(statement || '').trim();
-    if (text.length < 20) return res.status(400).json({ error: 'Please write a fuller statement (at least 20 characters) so staff can review it properly.' });
-    if (text.length > 4000) return res.status(400).json({ error: 'Your statement is too long (max 4000 characters).' });
+    const why = String(whyBanned || '').trim();
+    const wouldDo = String(whatWouldYouDo || '').trim();
+    if (why.length < 10) return res.status(400).json({ error: 'Please tell us why you were banned (at least 10 characters).' });
+    if (why.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
+    if (wouldDo.length < 10) return res.status(400).json({ error: 'Please tell us what you would do if somebody else did the same (at least 10 characters).' });
+    if (wouldDo.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
+    const when = String(bannedWhen || '').trim().slice(0, 100) || null;
+    const extra = String(statement || '').trim().slice(0, 4000);
+    const me = await fetchDiscordUserById(discordId);
+    const discordUsername = me?.username || 'unknown-user';
+
+    // One pending appeal at a time + a short cooldown after a denial, so
+    // the queue can't be spammed. Approved users unbanned can re-offend
+    // later — only a *pending* one blocks, plus 7 days after a denial.
+    const pending = await Appeal.findOne({ discordId, status: 'pending' }).lean().catch(() => null);
+    if (pending) return res.status(409).json({ error: 'You already have an appeal pending review. Discord Staff will DM you the outcome — please wait for that decision before filing again.' });
+    const lastDenied = await Appeal.findOne({ discordId, status: 'denied' }).sort({ reviewedAt: -1, createdAt: -1 }).lean().catch(() => null);
+    if (lastDenied) {
+      const decidedAt = new Date(lastDenied.reviewedAt || lastDenied.createdAt).getTime();
+      if (Date.now() - decidedAt < 7 * 24 * 60 * 60 * 1000) {
+        return res.status(400).json({ error: 'Your last appeal was denied recently. Please wait 7 days from that decision before appealing again.' });
+      }
+    }
+
+    const latestModCase = await getLatestModCase(discordId, type).catch(() => null);
+    let blacklistSnapshot = null;
+    if (type === 'ticket_blacklist') {
+      const bl = await TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId: discordId }, { discordId }] }).lean().catch(() => null);
+      if (bl) blacklistSnapshot = { reason: bl.reason || null, blacklistedBy: bl.blacklistedBy || null, blacklistedAt: bl.blacklistedAt || bl.createdAt || null };
+    }
+
     const appeal = await Appeal.create({
       guildId: GUILD_ID,
-      discordId: me.id,
-      discordUsername: me.username,
+      discordId,
+      discordUsername,
+      discordAccountCreatedAt: snowflakeCreatedAt(discordId),
       type,
       robloxUsername: String(robloxUsername || '').trim().slice(0, 64) || null,
       caseNumber: /^\d{1,8}$/.test(String(caseNumber || '').trim()) ? String(caseNumber).trim() : null,
-      statement: text,
+      whyBanned: why,
+      bannedWhen: when,
+      whatWouldYouDo: wouldDo,
+      statement: extra || null,
+      latestModCase,
+      blacklistSnapshot,
       status: 'pending',
       logChannelId: APPEAL_LOG_CHANNEL_ID,
       createdAt: new Date(),
@@ -1552,17 +1662,98 @@ app.post('/api/appeals', async (req, res) => {
       const msg = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [appealContainer(appeal.toObject())] });
       if (msg) { appeal.logMessageId = msg.id; await appeal.save(); }
     } catch (e) { console.error('[Appeals] log post failed:', e.message); }
-    await writeAudit(me.id, 'appeal.create', 'appeal', String(appeal._id), { type });
+    await writeAudit(discordId, 'appeal.create', 'appeal', String(appeal._id), { type });
     res.status(201).json({ success: true, appealId: appeal._id.toString() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.get('/api/appeals/mine', async (req, res) => {
   try {
-    const me = await getBearerDiscordUser(req);
-    if (!me) return res.status(401).json({ error: 'Not authenticated' });
-    const rows = await Appeal.find({ discordId: me.id }).sort({ createdAt: -1 }).limit(50).lean();
+    const discordId = getJwtDiscordId(req);
+    if (!discordId) return res.status(401).json({ error: 'Not authenticated' });
+    const rows = await Appeal.find({ discordId }).sort({ createdAt: -1 }).limit(50).lean();
     res.json(rows);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── WEBSITE SUPPORT CHATBOT ──────────────────────────────────────────────
+// Little help widget ("Support" bubble). Answers basic website questions:
+// uses Groq AI when GROQ_API_KEY is set on the API (same key the bot uses
+// works), otherwise falls back to a built-in FAQ matcher. If it still
+// can't help, it redirects the user to a human support ticket.
+const SUPPORT_KB = [
+  { keys: ['sign in', 'login', 'log in', 'discord login', 'cant login', "can't login", 'sign-in'], answer: "To sign in, use the \"Sign in with Discord\" button. Make sure:\n1) You're signing in with the Discord account you use for the server.\n2) Popup/redirect blockers are off for this site.\n3) You accept the Discord authorization screen.\nAfter login, staff roles are detected automatically — if you still land on the wrong page, tell support which page you see." },
+  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — you don't need to be in the Discord anymore, just sign in with Discord. Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time, and 7 days between a denied appeal and the next one." },
+  { keys: ['banned', 'ban appeal status', 'my appeal', 'pending appeal'], answer: "Your appeal status is shown under \"Your appeals\" on the Appeals page, and you'll get a DM when Discord Staff reviews it. Reviews can take a few days — please don't file duplicates, it slows things down." },
+  { keys: ['play', 'join', 'server status', 'session', 'timezone'], answer: "The Play page (in the sidebar, for server members) shows live ER:LC server status and a Quick Join link. Session times are calculated from member timezones — set yours in Personal Settings (gear icon) so we schedule sessions at good times." },
+  { keys: ['afk'], answer: "Your default AFK reason is set in Personal Settings (gear icon next to your profile) under \"Default AFK reason\". /afk in Discord uses it when you don't type a reason." },
+  { keys: ['ticket', 'support ticket', 'modcall', 'blacklist'], answer: "Tickets are opened from the panels in Discord. If you're ticket-blacklisted, open an appeal on the Appeals page (type: Ticket blacklist appeal). General problems that aren't appeals: open a support ticket in Discord — if you're banned and can't, submit an \"Other\" appeal describing the issue." },
+  { keys: ['quota', 'shift', 'duty hours'], answer: "Shift quotas and your hours are visible to staff in Management → Quotas and on your Staff Panel. If your hours look wrong, ask in Management — quota exemptions and configs are managed in Administration → Quotas." },
+  { keys: ['page', 'see', 'access', 'permission', 'role', '404', 'blank', 'error', 'not working', 'broken'], answer: "Pages are role-gated: Play is for server members, Staff/Management/Administration need the matching Discord staff roles, and Discord Staff needs Administration or the Discord Staff role. If everything looks blank, hard-refresh (Ctrl+Shift+R) and sign in again. If a specific page errors, note the page name and tell support — a screenshot helps." },
+  { keys: ['partnership', 'marketplace', 'ad'], answer: "Marketplace ads are managed in Administration → Marketplace (Ownership). Partnerships you've posted via /partner are tracked in Administration → Partnerships, where you can jump straight to the ad message." },
+];
+const chatRateMap = new Map();
+function chatRateLimited(key) {
+  const now = Date.now();
+  const hits = (chatRateMap.get(key) || []).filter((t) => now - t < 60000);
+  if (hits.length >= 10) return true;
+  hits.push(now);
+  chatRateMap.set(key, hits);
+  return false;
+}
+function kbAnswer(message) {
+  const lower = message.toLowerCase();
+  let best = null;
+  let bestScore = 0;
+  for (const entry of SUPPORT_KB) {
+    let score = 0;
+    for (const k of entry.keys) if (lower.includes(k)) score += k.length > 6 ? 2 : 1;
+    if (score > bestScore) { bestScore = score; best = entry; }
+  }
+  return bestScore >= 2 ? best.answer : null;
+}
+async function aiChatAnswer(message, history) {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const system = 'You are the friendly help assistant for the AKSRP (Arkansas State Roleplay) Discord server website/dashboard. Answer ONLY basic questions about using this website: signing in with Discord, the Appeals page, the Play page (ER:LC server status/quick join), Personal Settings (timezone, default AFK reason), tickets, and general page access/roles. Keep answers short (2-5 sentences), steps numbered when helpful. Never invent staff-only information, never discuss moderation decisions, punishments, or other users. If the question is about a specific punishment/appeal outcome, account problems you cannot verify, or anything outside basic website help, say you cannot help with that and direct them to open a support ticket in the Discord server — or, if they are banned and cannot access the Discord, to submit an appeal of type "Other" on the Appeals page describing the problem.';
+    const msgs = [{ role: 'system', content: system }];
+    for (const h of (Array.isArray(history) ? history.slice(-6) : [])) {
+      if (h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string') msgs.push({ role: h.role, content: h.content.slice(0, 1000) });
+    }
+    msgs.push({ role: 'user', content: message });
+    const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b', max_tokens: 400, messages: msgs }),
+    });
+    if (!r.ok) return null;
+    const data = await r.json();
+    return data.choices?.[0]?.message?.content?.trim() || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+app.post('/api/chat/support', async (req, res) => {
+  try {
+    const discordId = getJwtDiscordId(req);
+    if (!discordId) return res.status(401).json({ error: 'Sign in first.' });
+    if (chatRateLimited(discordId)) return res.status(429).json({ error: 'You are sending messages too quickly — wait a moment and try again.' });
+    const message = String(req.body?.message || '').trim().slice(0, 500);
+    if (!message) return res.status(400).json({ error: 'Ask a question first.' });
+    const ai = await aiChatAnswer(message, req.body?.history).catch(() => null);
+    if (ai) return res.json({ reply: ai, source: 'ai' });
+    const kb = kbAnswer(message);
+    if (kb) return res.json({ reply: kb, source: 'faq' });
+    return res.json({
+      reply: "I couldn't figure that one out — sorry! A human can help:\n• In the Discord server: open a support ticket (ticket panels / #support).\n• Banned and can't get in? Submit an appeal on the Appeals page with type \"Other\" and describe the problem — Discord Staff will pick it up.\nPlease include a screenshot of the error/page if you can.",
+      source: 'support-redirect',
+    });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
