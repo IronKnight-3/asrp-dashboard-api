@@ -173,6 +173,9 @@ const BotSessionStore = mongoose.model('BotSessionStore', new mongoose.Schema({}
 // models/BotControl.js there — maintenance mode, disabled commands/
 // systems/ticket types and the raid flag all live in one document).
 const BotControl = mongoose.model('BotControl', new mongoose.Schema({}, { strict: false }));
+// ER:LC commands relayed through the bot (see runErlcCommand below). The
+// bot registers the same model name, so both sides share this collection.
+const ErlcCommandQueue = mongoose.model('ErlcCommandQueue', new mongoose.Schema({}, { strict: false }));
 const MarketplaceAd = mongoose.model('MarketplaceAd', new mongoose.Schema({}, { strict: false }));
 const DailyStats = mongoose.model('DailyStats', new mongoose.Schema({}, { strict: false }));
 const UserDailyActivity = mongoose.model('UserDailyActivity', new mongoose.Schema({}, { strict: false }));
@@ -231,6 +234,48 @@ async function resolveRobloxUsername(username) {
 // fallback): using only the env var made every command silently fail
 // whenever ERLC_API_KEY wasn't set on the API, even with a valid key.
 async function runErlcCommand(command) {
+  // Primary path: relay through the Discord bot via the shared Mongo
+  // queue. ER:LC only authorizes allowlisted IPs to run commands
+  // (api.erlc.gg/server-owners) — the bot's IP is allowlisted (that's why
+  // bot :kick/:ban work), this API host's IP is not, so direct sends get
+  // “You are not authorized to perform this action on this server”.
+  try {
+    const doc = await ErlcCommandQueue.create({ guildId: GUILD_ID, command, source: 'dashboard', status: 'pending', createdAt: new Date() });
+    const readResult = async () => {
+      const fresh = await ErlcCommandQueue.findById(doc._id).lean().catch(() => null);
+      if (!fresh) return null;
+      if (fresh.status === 'done') { await ErlcCommandQueue.deleteOne({ _id: doc._id }).catch(() => null); return { ok: true, message: fresh.resultMessage || 'Success' }; }
+      if (fresh.status === 'failed') { const m = fresh.resultMessage || 'Command failed via bot.'; await ErlcCommandQueue.deleteOne({ _id: doc._id }).catch(() => null); return { ok: false, message: m }; }
+      return null;
+    };
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 400));
+      const result = await readResult();
+      if (result) return result;
+    }
+    // Bot didn't finish in time. If the doc is still pending, claim it
+    // ourselves (pending→direct) and send directly as a fallback; if the
+    // bot claimed it meanwhile (processing), give it a few more seconds.
+    const claimed = await ErlcCommandQueue.findOneAndUpdate({ _id: doc._id, status: 'pending' }, { $set: { status: 'direct' } }, { new: true }).catch(() => null);
+    if (!claimed) {
+      const extraDeadline = Date.now() + 5000;
+      while (Date.now() < extraDeadline) {
+        await new Promise((r) => setTimeout(r, 400));
+        const result = await readResult();
+        if (result) return result;
+      }
+      return { ok: false, message: 'The Discord bot did not confirm the ER:LC command in time — is the bot online and running the latest files (utils/erlcCommandQueue.js)?' };
+    }
+    const direct = await runErlcCommandDirect(command);
+    await ErlcCommandQueue.deleteOne({ _id: doc._id }).catch(() => null);
+    return direct;
+  } catch (e) {
+    // Queue unreachable (DB hiccup) — fall back to sending directly.
+    return runErlcCommandDirect(command);
+  }
+}
+async function runErlcCommandDirect(command) {
   const apiKey = await resolveErlcApiKey().catch(() => null);
   if (!apiKey) return { ok: false, message: 'ER:LC API key not configured — set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.' };
   try {
