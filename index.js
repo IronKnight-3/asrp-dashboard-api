@@ -2852,10 +2852,52 @@ function cadSuggestPriority(text, explicit) {
 async function cadTimeline(callId, by, text) {
   await CadCall.updateOne({ _id: callId }, { $push: { timeline: { at: new Date(), by, text } }, $set: { updatedAt: new Date() } }).catch(() => null);
 }
+// Is a CAD character actually in the ER:LC game right now? "available"
+// (10-8) is Discord-side duty status only, so auto-dispatch must also
+// cross-check the live player list — otherwise units get dispatched to
+// calls while the server is down / empty. Matcher is null when the
+// ER:LC status check can't be determined (callers keep old behaviour).
+async function cadInGameMatcher() {
+  try {
+    const st = await fetchErlcStatus();
+    const list = st.playerList || [];
+    if (!st.isOnline || !list.length) return { down: true };
+    return {
+      byDiscord: new Set(list.map((p) => p.discordId).filter(Boolean).map(String)),
+      byCallsign: new Set(list.map((p) => String(p.callsign || '').trim().toUpperCase()).filter(Boolean)),
+      byRoblox: new Set(list.map((p) => String(p.username || '').trim().toLowerCase()).filter(Boolean)),
+    };
+  } catch { return null; }
+}
+async function cadRobloxMapForChars(chars) {
+  try {
+    const vers = await Verification.find({ guildId: GUILD_ID, discordId: { $in: (chars || []).map((c) => String(c.discordId || '')) } }).select('discordId robloxUsername').lean();
+    return new Map((vers || []).map((v) => [String(v.discordId), String(v.robloxUsername || '').trim().toLowerCase()]));
+  } catch { return new Map(); }
+}
+async function cadUnitMatchesInGame(char, matcher, robloxByDiscord) {
+  if (!matcher) return null;
+  if (matcher.down) return false;
+  if (char?.discordId && matcher.byDiscord.has(String(char.discordId))) return true;
+  if (char?.callsign && matcher.byCallsign.has(String(char.callsign).trim().toUpperCase())) return true;
+  const rn = robloxByDiscord?.get(String(char?.discordId || ''));
+  if (rn && matcher.byRoblox.has(rn)) return true;
+  return false;
+}
 async function cadLeastBusyUnit(division) {
   const units = await CadCharacter.find({ guildId: GUILD_ID, division, available: true }).lean().catch(() => []);
+  if (!units.length) return null;
+  let pool = units;
+  const matcher = await cadInGameMatcher().catch(() => null);
+  if (matcher) {
+    if (matcher.down) return null; // ER:LC down/empty: nobody can be dispatched in-game
+    const robloxByDiscord = await cadRobloxMapForChars(units).catch(() => new Map());
+    pool = [];
+    for (const u of units) { if (await cadUnitMatchesInGame(u, matcher, robloxByDiscord)) pool.push(u); }
+    if (!pool.length) return null; // on duty in Discord, but none in-game right now
+  }
   let best = null;
-  for (const u of units) {
+  for (const u of pool) {
     const active = await CadCall.countDocuments({ guildId: GUILD_ID, assignedCharacterId: String(u._id), status: { $ne: 'closed' } }).catch(() => 0);
     if (!best || active < best._active) best = { ...u, _active: active };
   }
@@ -3054,7 +3096,15 @@ app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => 
     await CadCharacter.updateOne({ _id: ch._id }, { $set: { available, availableSince: available ? new Date() : null } });
     let autoAssigned = null;
     if (available) {
-      const pending = await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean();
+      // Don't auto-assign while ER:LC is down/empty or this unit isn't
+      // in-game (matcher null = status unknown, keep old behaviour).
+      const matcher = await cadInGameMatcher().catch(() => null);
+      let inGame = true;
+      if (matcher) {
+        const robloxByDiscord = matcher.down ? new Map() : await cadRobloxMapForChars([ch]).catch(() => new Map());
+        inGame = await cadUnitMatchesInGame(ch, matcher, robloxByDiscord);
+      }
+      const pending = inGame ? await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean() : null;
       if (pending) {
         await CadCall.updateOne({ _id: pending._id }, { $set: { assignedCharacterId: String(ch._id), assignedCallsign: ch.callsign, assignedName: ch.name, status: 'dispatched', updatedAt: new Date() } });
         await cadTimeline(pending._id, 'AI Dispatch', `Auto-assigned ${ch.callsign} · ${ch.name} (just went available)`);
@@ -3339,7 +3389,15 @@ app.post('/api/cad/radio/availability', requireMember(), async (req, res) => {
     await CadCharacter.updateOne({ _id: ch._id }, { $set: { available: !!available, availableSince: available ? new Date() : null } });
     let autoAssigned = null;
     if (available) {
-      const pending = await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean();
+      // Don't auto-assign while ER:LC is down/empty or this unit isn't
+      // in-game (matcher null = status unknown, keep old behaviour).
+      const matcher = await cadInGameMatcher().catch(() => null);
+      let inGame = true;
+      if (matcher) {
+        const robloxByDiscord = matcher.down ? new Map() : await cadRobloxMapForChars([ch]).catch(() => new Map());
+        inGame = await cadUnitMatchesInGame(ch, matcher, robloxByDiscord);
+      }
+      const pending = inGame ? await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean() : null;
       if (pending) {
         await CadCall.updateOne({ _id: pending._id }, { $set: { assignedCharacterId: String(ch._id), assignedCallsign: ch.callsign, assignedName: ch.name, status: 'dispatched', updatedAt: new Date() } });
         await cadTimeline(pending._id, 'Radio dispatch', `Auto-assigned ${ch.callsign} · ${ch.name} (came in service via radio)`);
