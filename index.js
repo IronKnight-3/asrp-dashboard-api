@@ -125,6 +125,14 @@ async function fetchErlcStatus() {
         robloxId: rid !== undefined && rid !== null && rid !== '' ? String(rid) : undefined,
         discordId: p.DiscordId || p.discordId || undefined,
         team: p.Team || p.team || undefined,
+        callsign: p.Callsign || p.callsign || undefined,
+        permission: p.Permission || p.permission || undefined,
+        wantedStars: Number(p.WantedStars ?? p.wantedStars ?? 0) || 0,
+        x: p.Location?.LocationX ?? p.Location?.x ?? undefined,
+        z: p.Location?.LocationZ ?? p.Location?.z ?? undefined,
+        postal: p.Location?.PostalCode || undefined,
+        street: p.Location?.StreetName || undefined,
+        building: p.Location?.BuildingNumber || undefined,
       };
     }
     const [u, i] = String(p || '').split(':');
@@ -2883,6 +2891,22 @@ app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
     const out = await CadCall.findById(call._id).lean();
     res.status(201).json({ success: true, call: out, aiAssigned });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+let _locCache = { at: 0, data: null };
+app.get('/api/cad/locations', requireMember(), async (req, res) => {
+  try {
+    const mgmt = await cadIsMgmt(req).catch(() => false);
+    const mine = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).select('_id').lean().catch(() => []);
+    if (!mgmt && !mine.length) return res.status(403).json({ error: 'CAD access required' });
+    if (_locCache.data && Date.now() - _locCache.at < 5000) return res.json(_locCache.data);
+    const st = await fetchErlcStatus();
+    const players = (st.playerList || [])
+      .filter((p) => typeof p.x === 'number' && typeof p.z === 'number')
+      .map((p) => ({ username: String(p.username || '').split(':')[0], x: p.x, z: p.z, postal: p.postal || '', street: p.street || '', building: p.building || '', team: p.team || '', callsign: p.callsign || '', wantedStars: p.wantedStars || 0, permission: p.permission || '' }));
+    const data = { players, total: (st.playerList || []).length, at: Date.now() };
+    _locCache = { at: Date.now(), data };
+    res.json(data);
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.get('/api/cad/calls', requireMember(), async (req, res) => {
   try {
