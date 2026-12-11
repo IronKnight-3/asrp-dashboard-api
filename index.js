@@ -467,6 +467,13 @@ app.get('/api/management/loa/pending', requireRole(MGMT_ROLES), async (req, res)
   res.json(loas);
 });
 
+app.get('/api/management/loa', requireRole(MGMT_ROLES), async (req, res) => {
+  const filter = { guildId: GUILD_ID };
+  if (req.query.status) filter.status = req.query.status;
+  const loas = await LeaveOfAbsence.find(filter).sort({ requestedAt: -1 }).limit(100);
+  res.json(loas);
+});
+
 app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req, res) => {
   const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
   if (!loa) return res.status(404).json({ error: 'LOA not found' });
@@ -977,6 +984,7 @@ const BOT_CONTROL_SYSTEMS = {
 };
 const BOT_COMMAND_NAMES = ['about','activity-check','activity-graph','activity-report','ad','afk','ai','announcement','ask','autoinfractions','backup','backup-load','ban','ban-request','botconfig','clearcase','config','debug','embed','erlc-command','erlc-info','feedback','giveaway','help','history','hr-approval','infract','infraction','infraction-wipe','kick','loa','lockdown','marketplace','mod-stats','nick','partner','ping','promote','promotion','punishment','purge','quarantine','ranksync','reload','report-panel','reset-modstats','roblox-info','role','roleall','rolemembers','roleplay','say','serverinfo','setup-metrics','shift','shutdown','slowmode','staff-request','sticky','suggestion','ticket','timeout','timeout-remove','topic','training','unban','userinfo','vc','verification','warn'];
 const TICKET_TYPE_KEYS = ['general', 'highrank', 'partnership', 'management', 'directive', 'ingamereports'];
+const APPLICATION_TYPE_KEYS = ['erlc_staff', 'discord_staff', 'partnership_manager'];
 
 function botHeaders(extra = {}) { return { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json', ...extra }; }
 async function discordRest(method, path, body) {
@@ -999,6 +1007,10 @@ function sanitiseBotControl(body) {
       eta: String(m.eta || '').slice(0, 200),
       message: String(m.message || '').slice(0, 500),
     },
+    applications: {
+      enabled: body?.applications?.enabled === undefined ? true : !!body.applications.enabled,
+      disabledTypes: arr(body?.applications?.disabledTypes).filter(t => APPLICATION_TYPE_KEYS.includes(t)),
+    },
   };
 }
 app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner, async (req, res) => {
@@ -1011,6 +1023,7 @@ app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
         disabledTicketTypes: doc?.disabledTicketTypes || [],
         maintenance: doc?.maintenance || { enabled: false, eta: '', message: '' },
         raidMode: doc?.raidMode || { active: false },
+        applications: doc?.applications || { enabled: true, disabledTypes: [] },
       },
       systems: BOT_CONTROL_SYSTEMS,
       commands: BOT_COMMAND_NAMES,
@@ -1132,6 +1145,25 @@ app.post('/api/admin/discord/lock-joins', requireRole(['ownership']), async (req
     await BotControl.findOneAndUpdate({ guildId: GUILD_ID }, { $set: { 'joinLock.locked': false, updatedBy: req.userId, updatedAt: new Date() } }, { upsert: true });
     await writeAudit(req.userId, 'discord.joins_unlocked', 'discord', 'joins', { restoredLevel: prior });
     res.json({ success: true, locked: false, verificationLevel: prior });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// Post an announcement message to a chosen channel (replaces the old
+// Raid Mode card in Administration → Discord; raid toggling lives in the
+// bot's merged /lockdown command now). ping: none | here | everyone.
+app.post('/api/admin/discord/announce', requireRole(['ownership']), async (req, res) => {
+  try {
+    const channelId = String(req.body?.channelId || '');
+    const message = String(req.body?.message || '').trim().slice(0, 2000);
+    const ping = ['none', 'here', 'everyone'].includes(req.body?.ping) ? req.body.ping : 'none';
+    if (!/^d{17,20}$/.test(channelId)) return res.status(400).json({ error: 'Pick a channel first.' });
+    if (!message) return res.status(400).json({ error: 'Write an announcement message first.' });
+    const content = ping === 'here' ? '@here ' + message : ping === 'everyone' ? '@everyone ' + message : message;
+    const sent = await discordRest('POST', '/channels/' + channelId + '/messages', {
+      content,
+      allowed_mentions: { parse: ping === 'none' ? [] : ['everyone'] },
+    });
+    await writeAudit(req.userId, 'discord.announce', 'channel', channelId, { ping, length: message.length });
+    res.json({ success: true, messageId: sent?.id || null });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/admin/discord/channels', requireRole(['ownership']), async (req, res) => {
