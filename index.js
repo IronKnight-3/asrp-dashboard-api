@@ -71,9 +71,22 @@ function fmtDiscordTs(d) {
 }
 
 // Single ER:LC status fetch used by session status, overview, player list.
+let _erlcKeyCache = { at: 0, key: null };
+async function resolveErlcApiKey() {
+  if (ERLC_API_KEY) return ERLC_API_KEY;
+  if (_erlcKeyCache.key && Date.now() - _erlcKeyCache.at < 60e3) return _erlcKeyCache.key;
+  try {
+    const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+    const key = cfg?.settings?.erlcApiKey || null;
+    _erlcKeyCache = { at: Date.now(), key };
+    return key;
+  } catch { return null; }
+}
 async function fetchErlcStatus() {
+  const apiKey = await resolveErlcApiKey();
+  if (!apiKey) throw new Error('ER:LC API key not configured — set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.');
   const r = await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true&Staff=true', {
-    headers: { 'server-key': ERLC_API_KEY },
+    headers: { 'server-key': apiKey },
   });
   const rawText = await r.text();
   if (!r.ok) throw new Error(`ERLC ${r.status}: ${rawText.slice(0, 200)}`);
@@ -110,6 +123,7 @@ const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { 
 const StaffInfraction = mongoose.model('StaffInfraction', new mongoose.Schema({}, { strict: false }));
 const InfractionCounter = mongoose.model('InfractionCounter', new mongoose.Schema({}, { strict: false }));
 const Promotion = mongoose.model('Promotion', new mongoose.Schema({}, { strict: false }));
+const GuildConfig = mongoose.model('GuildConfig', new mongoose.Schema({}, { strict: false })); // bot guildconfigs (settings.erlcApiKey)
 const Quota = mongoose.model('Quota', new mongoose.Schema({}, { strict: false }));
 const AuditLog = mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
 const Ticket = mongoose.model('Ticket', new mongoose.Schema({}, { strict: false }));
@@ -657,7 +671,10 @@ app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const s = await fetchErlcStatus();
     res.json({ players: s.playerList, queue: s.queueList, staff: s.staffList, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
-  } catch (err) { res.status(502).json({ error: err.message }); }
+  } catch (err) {
+    console.error('[ERLC players]', err.message);
+    res.json({ players: [], queue: [], staff: [], isOnline: false, error: err.message });
+  }
 });
 
 app.post('/api/admin/session/start', requireRole(MGMT_ROLES), async (req, res) => {
@@ -2552,20 +2569,39 @@ async function fetchMemberRoleIds(discordId) {
   } catch { return []; }
 }
 
-function promotionContainer(doc) {
-  const lines = [
-    `**Staff Member**\n<@${doc.discordId}>`,
-    `**Promoted By**\n<@${doc.promotedById}>`,
-    `**New Rank**\n${doc.newRankName || doc.newRankId}`,
-  ];
-  if (doc.oldRankName) lines.push(`**Previous Rank**\n${doc.oldRankName}`);
-  lines.push(`**Reason**\n> ${doc.reason || 'No reason provided'}`);
-  if (doc.cooldownOverridden) lines.push('**Cooldown**\n7-day cooldown overridden by Ownership');
-  return C.container(
-    C.text(`### <:staff:1535976101682090005> Staff Promotion\n-# ${doc.oldRankName ? `${doc.oldRankName} → ` : ''}${doc.newRankName || 'New rank'}`),
-    C.separator(),
-    C.text(lines.join('\n\n')),
-  );
+const PROMOTION_BANNER_URL = process.env.PROMOTION_BANNER_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574952528675008/Arkansas-promotions.png?ex=6b0d6b58&is=6b0c19d8&hm=fa6f00310ee13940ec7a77a1c9ff483f11bd319c95271ba87751dd6edb5aad5f&';
+let _promotionBannerCache = { at: 0, url: null };
+async function promotionBannerUrl() {
+  if (_promotionBannerCache.url && Date.now() - _promotionBannerCache.at < 3600e3) return _promotionBannerCache.url;
+  let url = PROMOTION_BANNER_URL;
+  if (!(await _bannerUsable(url))) url = await _findBannerInChannel('Arkansas-promotions.png');
+  const ok = await _bannerUsable(url);
+  _promotionBannerCache = { at: Date.now(), url: ok ? url : null };
+  return _promotionBannerCache.url;
+}
+
+function promotionContainer(doc, banners) {
+  const b = banners === undefined ? { top: PROMOTION_BANNER_URL, bottom: INFRACTION_BOTTOM_BANNER_URL } : banners;
+  const DOT = '<:dot_Blue:1516055559219187732>';
+  const ts = doc.timestamp ? Math.floor(new Date(doc.timestamp).getTime() / 1000) : Math.floor(Date.now() / 1000);
+  const text =
+    `## <:cheers:1515840421727834214>  Staff Promotion\n` +
+    `-# CC: <@${doc.promotedById}> | <@${doc.discordId}>\n` +
+    `-# <t:${ts}:F>\n` +
+    `> We'd like to congratulate <@${doc.discordId}> on being promoted to <@&${doc.newRankId}>\n` +
+    `### Promotion Information:\n` +
+    `${DOT} **Promoted:** <@${doc.discordId}>\n` +
+    `${DOT} **Promoted by:** <@${doc.promotedById}>\n\n` +
+    `> ${DOT} **Old Rank:** ${doc.oldRankId ? `<@&${doc.oldRankId}>` : 'None'}\n` +
+    `> ${DOT} **New Rank:** <@&${doc.newRankId}>\n\n` +
+    `- **Reason:** \`${String(doc.reason || 'No reason provided').slice(0, 500)}\`\n` +
+    `-# Notes: ${doc.notes || 'None provided'}` +
+    (doc.cooldownOverridden ? `\n-# 7-day cooldown overridden by Ownership` : '');
+  const parts = [];
+  if (b.top) parts.push(C.mediaGallery([b.top]), C.separator());
+  parts.push(C.text(text.slice(0, 3900)));
+  if (b.bottom) parts.push(C.separator(), C.mediaGallery([b.bottom]));
+  return C.container(...parts);
 }
 
 app.get('/api/management/rank-roles', requireRole(MGMT_ROLES), async (req, res) => {
@@ -2633,19 +2669,32 @@ app.post('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res)
       timestamp: new Date(),
     });
 
-    const container = promotionContainer(doc);
+    const promoBanners = {
+      top: await promotionBannerUrl().catch(() => null),
+      bottom: (await infractionBanners().catch(() => ({ top: null, bottom: null }))).bottom,
+    };
+    const container = promotionContainer(doc.toObject ? doc.toObject() : doc, promoBanners);
     let announced = false;
+    const deliveryErrors = [];
     try {
-      const msg = await sendChannelMessage(CH.PROMOTION, { components: [container], mentionUsers: [doc.discordId, doc.promotedById] });
+      let msg = await sendChannelMessage(CH.PROMOTION, { components: [container], mentionUsers: [doc.discordId, doc.promotedById] });
+      if (!msg) msg = await sendChannelMessage(CH.PROMOTION, { components: stripMediaGalleries([container]), mentionUsers: [doc.discordId, doc.promotedById] });
+      if (!msg) msg = await sendChannelMessage(CH.PROMOTION, { components: [container] });
       if (msg) {
         announced = true;
         doc = await Promotion.findByIdAndUpdate(doc._id, { $set: { announcementMessageId: msg.id } }, { new: true });
-      }
-    } catch (e) { console.error('[Promotions] announcement failed:', e.message); }
-    await sendDM(doc.discordId, { components: [container] }).catch(() => null);
+      } else deliveryErrors.push('announcement');
+    } catch (e) { console.error('[Promotions] announcement failed:', e.message); deliveryErrors.push('announcement'); }
+    let dmDelivered = false;
+    try {
+      let dm = await sendDM(doc.discordId, { components: [container] });
+      if (!dm) dm = await sendDM(doc.discordId, { components: stripMediaGalleries([container]) });
+      dmDelivered = !!dm;
+      if (!dm) deliveryErrors.push('dm');
+    } catch (e) { console.error('[Promotions] DM failed:', e.message); deliveryErrors.push('dm'); }
 
     await writeAudit(req.userId, 'promotion.create', 'infraction', doc._id.toString(), { discordId: doc.discordId, from: doc.oldRankName, to: doc.newRankName });
-    res.status(201).json({ success: true, promotion: doc, announced });
+    res.status(201).json({ success: true, promotion: doc, announced, dmDelivered, deliveryErrors });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
