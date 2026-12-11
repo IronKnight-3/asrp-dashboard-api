@@ -2619,16 +2619,20 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
       ModCase.find({ guildId: GUILD_ID, userId }).sort({ timestamp: -1 }).limit(25).select('caseId action reason moderatorId timestamp').lean().catch(() => []),
       Appeal.find({ discordId: userId }).sort({ createdAt: -1 }).limit(10).select('type status caseNumber createdAt reviewedAt').lean().catch(() => []),
       TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId }, { discordId: userId }] }).lean().catch(() => null),
-      Verification.findOne({ guildId: GUILD_ID, discordId: userId }).select('robloxId robloxUsername').lean().catch(() => null),
+      Verification.findOne({ discordId: userId }).select('robloxId robloxUsername verifiedAt').lean().catch(() => null),
     ]);
     let roleNames = [];
     if (member && Array.isArray(member.roles) && member.roles.length) {
       const rolesMap = await guildRolesMap().catch(() => new Map());
       roleNames = member.roles.map((id) => rolesMap.get(id)?.name).filter(Boolean);
     }
+    // Bot Verification docs are { discordId, robloxId, verifiedAt } only —
+    // no guildId, no robloxUsername. Resolve the name from the ID instead.
+    if (verification?.robloxId) await robloxNamesForIds([verification.robloxId]).catch(() => null);
+    const linkedRobloxUsername = verification ? (_robloxNameCache.get(String(verification.robloxId)) || verification.robloxUsername || null) : null;
     let erlcBans = [];
-    if (verification?.robloxUsername) {
-      erlcBans = await ErlcPunishment.find({ guildId: GUILD_ID, type: 'ban', status: 'active', robloxUsername: new RegExp(`^${escapeRegExp(String(verification.robloxUsername).trim())}$`, 'i') }).select('punishmentId reason loggedById timestamp').lean().catch(() => []);
+    if (linkedRobloxUsername) {
+      erlcBans = await ErlcPunishment.find({ guildId: GUILD_ID, type: 'ban', status: 'active', robloxUsername: new RegExp(`^${escapeRegExp(String(linkedRobloxUsername).trim())}$`, 'i') }).select('punishmentId reason loggedById timestamp').lean().catch(() => []);
     }
     res.json({
       userId,
@@ -2638,7 +2642,7 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
       modCases: (modCases || []).map((c) => ({ caseId: c.caseId, action: c.action, reason: c.reason || '', moderatorId: c.moderatorId || null, timestamp: c.timestamp || null })),
       appeals: (appealRows || []).map((a) => ({ _id: String(a._id), type: a.type, status: a.status, caseNumber: a.caseNumber || null, createdAt: a.createdAt || null, reviewedAt: a.reviewedAt || null })),
       blacklist: blacklist ? { reason: blacklist.reason || null, blacklistedBy: blacklist.blacklistedBy || null, at: blacklist.createdAt || blacklist.blacklistedAt || null } : null,
-      verification: verification ? { robloxId: verification.robloxId || null, robloxUsername: verification.robloxUsername || null } : null,
+      verification: verification ? { robloxId: verification.robloxId || null, robloxUsername: linkedRobloxUsername } : null,
       erlcBans: (erlcBans || []).map((b) => ({ punishmentId: b.punishmentId, reason: b.reason || '', loggedById: b.loggedById || null, timestamp: b.timestamp || null })),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -2881,8 +2885,9 @@ async function cadInGameMatcher() {
 }
 async function cadRobloxMapForChars(chars) {
   try {
-    const vers = await Verification.find({ guildId: GUILD_ID, discordId: { $in: (chars || []).map((c) => String(c.discordId || '')) } }).select('discordId robloxUsername').lean();
-    return new Map((vers || []).map((v) => [String(v.discordId), String(v.robloxUsername || '').trim().toLowerCase()]));
+    const vers = await Verification.find({ discordId: { $in: (chars || []).map((c) => String(c.discordId || '')) } }).select('discordId robloxId').lean();
+    await robloxNamesForIds((vers || []).map((v) => v.robloxId)).catch(() => null);
+    return new Map((vers || []).map((v) => [String(v.discordId), String(_robloxNameCache.get(String(v.robloxId)) || '').trim().toLowerCase()]));
   } catch { return new Map(); }
 }
 async function cadUnitMatchesInGame(char, matcher, robloxByDiscord) {
@@ -5751,8 +5756,9 @@ async function trainingAccess(req) {
 async function trainingNameMap(ids) {
   const uniq = [...new Set((ids || []).filter(Boolean).map(String))].slice(0, 500);
   if (!uniq.length) return new Map();
-  const vers = await Verification.find({ guildId: GUILD_ID, discordId: { $in: uniq } }).select('discordId robloxUsername').lean().catch(() => []);
-  return new Map(vers.map((v) => [String(v.discordId), v.robloxUsername || null]));
+  const vers = await Verification.find({ discordId: { $in: uniq } }).select('discordId robloxId').lean().catch(() => []);
+  await robloxNamesForIds(vers.map((v) => v.robloxId)).catch(() => null);
+  return new Map(vers.map((v) => [String(v.discordId), _robloxNameCache.get(String(v.robloxId)) || null]));
 }
 app.get('/api/management/trainings', requireMember(), async (req, res) => {
   try {
@@ -6237,9 +6243,13 @@ app.get('/api/management/feedback', requireMember(), async (req, res) => {
       byStaff.get(id).push(f);
     }
     const nameMap = await trainingNameMap([...byStaff.keys()]).catch(() => new Map());
+    const unresolved = [...byStaff.keys()].filter((id) => !staffCacheName(id) && !_discordNameCache.has(id));
+    for (let i = 0; i < unresolved.length; i += 25) {
+      await Promise.all(unresolved.slice(i, i + 25).map((id) => discordUsernameFor(id))).catch(() => null);
+    }
     const staff = [...byStaff.entries()].map(([id, list]) => ({
       discordId: id,
-      name: nameMap.get(id) || staffCacheName(id) || id,
+      name: staffCacheName(id) || _discordNameCache.get(id) || nameMap.get(id) || id,
       ...feedbackStats(list),
     })).sort((a, b) => (b.flagged - a.flagged) || (b.count30d - a.count30d) || (b.count - a.count));
     res.json({ staff, flaggedCount: staff.filter((s) => s.flagged).length });
@@ -6253,7 +6263,7 @@ app.get('/api/management/feedback/:discordId', requireMember(), async (req, res)
     const nameMap = await trainingNameMap([discordId]).catch(() => new Map());
     res.json({
       discordId,
-      name: nameMap.get(discordId) || staffCacheName(discordId) || discordId,
+      name: staffCacheName(discordId) || (await discordUsernameFor(discordId).catch(() => null)) || nameMap.get(discordId) || discordId,
       ...feedbackStats(rows),
       recent: rows.map((f) => ({ rating: f.rating, note: f.note, timestamp: f.timestamp })),
     });
@@ -6287,9 +6297,11 @@ app.get('/api/staff/on-duty', requireMember(), async (req, res) => {
 //  - banned_alt: both (shared account, at least one match banned)
 async function altFlagsForAll() {
   const [verifs, bans] = await Promise.all([
-    Verification.find({ guildId: GUILD_ID }).select('discordId robloxId robloxUsername verifiedAt').lean().catch(() => []),
+    Verification.find({}).select('discordId robloxId verifiedAt').lean().catch(() => []),
     ErlcPunishment.find({ guildId: GUILD_ID, type: 'ban', status: 'active' }).select('robloxId robloxUsername').lean().catch(() => []),
   ]);
+  await robloxNamesForIds(verifs.map((v) => v.robloxId)).catch(() => null);
+  for (const v of verifs) v.robloxUsername = _robloxNameCache.get(String(v.robloxId)) || null;
   const bannedIds = new Set(bans.map((b) => String(b.robloxId || '')).filter(Boolean));
   const bannedNames = new Set(bans.map((b) => String(b.robloxUsername || '').toLowerCase()).filter(Boolean));
   const byRoblox = new Map();
