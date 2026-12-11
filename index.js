@@ -2671,7 +2671,7 @@ async function fetchMemberRoleIds(discordId) {
   } catch { return []; }
 }
 
-const PROMOTION_BANNER_URL = process.env.PROMOTION_BANNER_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574952528675008/Arkansas-promotions.png?ex=6b0d6b58&is=6b0c19d8&hm=fa6f00310ee13940ec7a77a1c9ff483f11bd319c95271ba87751dd6edb5aad5f&';
+const PROMOTION_BANNER_URL = process.env.PROMOTION_BANNER_URL || 'https://i.ibb.co/4RJdhXhj/Arkansas-promotions.png';
 let _promotionBannerCache = { at: 0, url: null };
 async function promotionBannerUrl() {
   if (_promotionBannerCache.url && Date.now() - _promotionBannerCache.at < 3600e3) return _promotionBannerCache.url;
