@@ -44,7 +44,7 @@ async function getUserRole(discordId) {
     if (!res.ok) {
       if (res.status === 404) { cacheSet(discordId, null); return null; }
       console.error(`[Auth] Discord ${res.status} for ${discordId}`);
-      return null;
+      return undefined; // transient failure — caller may fall back to the JWT role
     }
     const member = await res.json();
     const role = roleFromRoles(member.roles || []);
@@ -52,7 +52,7 @@ async function getUserRole(discordId) {
     return role;
   } catch (err) {
     console.error('[Auth] Fetch error:', err.message);
-    return null;
+    return undefined; // transient failure — caller may fall back to the JWT role
   }
 }
 
@@ -75,7 +75,11 @@ function requireRole(allowedTeams) {
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
     try {
       const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
-      const role = decoded.role || (await getUserRole(decoded.sub));
+      // Always re-resolve the role (cached 5 min) so promotions/demotions apply
+      // immediately instead of trusting the 7-day JWT claim. Only fall back to
+      // the JWT role when Discord itself was unreachable (undefined).
+      const fresh = await getUserRole(decoded.sub);
+      const role = fresh === undefined ? decoded.role : fresh;
       if (!role || !allowedTeams.includes(role)) return res.status(403).json({ error: 'Insufficient permissions' });
       req.userRole = role;
       req.userId = decoded.sub;

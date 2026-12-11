@@ -8,7 +8,7 @@ const C = require('./utils/components');
 require('dotenv').config();
 
 const app = express();
-app.use(cors());
+app.use(cors({ origin: process.env.FRONTEND_ORIGIN || '*' }));
 app.use(express.json());
 
 async function connectMongoWithRetry(uri, attempts = 10) {
@@ -55,6 +55,39 @@ const ROLES = {
   SESSION_NOTIF: '1459609014827487417',
 };
 const JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
+
+// Escape user input before using it in a RegExp (search boxes, usernames) —
+// a stray `[` or `(` would otherwise throw / hang the query.
+function escapeRegExp(s) { return String(s ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+function fmtDiscordTs(d) {
+  const t = new Date(d).getTime();
+  return Number.isFinite(t) ? `<t:${Math.floor(t / 1000)}:F>` : '—';
+}
+
+// Single ER:LC status fetch used by session status, overview, player list.
+async function fetchErlcStatus() {
+  const r = await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true&Staff=true', {
+    headers: { 'server-key': ERLC_API_KEY },
+  });
+  const rawText = await r.text();
+  if (!r.ok) throw new Error(`ERLC ${r.status}: ${rawText.slice(0, 200)}`);
+  const d = JSON.parse(rawText);
+  const parse = (arr) => (arr || []).map((p) => { const [u, i] = (p || '').split(':'); return { username: u, robloxId: i }; });
+  return {
+    players: (d.Players || []).length,
+    queue: (d.Queue || []).length,
+    staff: (d.Staff || []).length,
+    maxPlayers: d.MaxPlayers || 40,
+    joinCode: d.JoinKey || 'N/A',
+    // A live-but-empty server still responds with a JoinKey — don't report
+    // it Offline just because nobody is in-game right now.
+    isOnline: (d.Players || []).length > 0 || !!d.JoinKey,
+    playerList: parse(d.Players),
+    queueList: parse(d.Queue),
+    staffList: parse(d.Staff),
+  };
+}
 
 // ─── MODELS ───
 const ErlcPunishment = mongoose.model('ErlcPunishment', new mongoose.Schema({}, { strict: false }));
@@ -208,7 +241,8 @@ app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) =>
 app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) => {
   const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'break' });
   if (!shift) return res.status(400).json({ error: 'Not on break' });
-  shift.totalBreakMs = (shift.totalBreakMs || 0) + (Date.now() - shift.breakStartedAt.getTime());
+  // breakStartedAt can be missing on shifts created by the bot — guard it.
+  shift.totalBreakMs = (shift.totalBreakMs || 0) + (shift.breakStartedAt ? (Date.now() - new Date(shift.breakStartedAt).getTime()) : 0);
   shift.breakStartedAt = null; shift.status = 'active'; await shift.save();
   try {
     await addRole(req.userId, ROLES.ON_DUTY, 'Shift resumed via Dashboard');
@@ -222,9 +256,9 @@ app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
   const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } });
   if (!shift) return res.status(400).json({ error: 'No active shift' });
   const now = new Date();
-  if (shift.status === 'break') shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - shift.breakStartedAt.getTime());
+  if (shift.status === 'break' && shift.breakStartedAt) shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - new Date(shift.breakStartedAt).getTime());
   shift.status = 'ended'; shift.endedAt = now;
-  shift.durationMs = Math.max(0, (now.getTime() - shift.startedAt.getTime()) - (shift.totalBreakMs || 0));
+  shift.durationMs = Math.max(0, (shift.startedAt ? (now.getTime() - new Date(shift.startedAt).getTime()) : 0) - (shift.totalBreakMs || 0));
   await shift.save();
   await removeRole(req.userId, ROLES.ON_DUTY, 'Shift ended via Dashboard');
   await removeRole(req.userId, ROLES.ON_BREAK, 'Shift ended via Dashboard');
@@ -299,7 +333,7 @@ app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req,
   }
 
   await addRole(loa.discordId, ROLES.LOA, 'Approved LOA via Dashboard').catch(err => console.error('addRole LOA:', err.message));
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** <t:${Math.floor(loa.startsAt.getTime()/1000)}:F>\n> **Ends:** <t:${Math.floor(loa.endsAt.getTime()/1000)}:F>`))] });
+  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}`))] });
   await writeAudit(req.userId, 'loa.approve', 'loa', loa._id.toString(), { staffId: loa.discordId });
   res.json({ success: true, loa });
 });
@@ -328,7 +362,7 @@ app.post('/api/erlc/bolo', requireRole(STAFF_ROLES), async (req, res) => {
     const resolved = await resolveRobloxUsername(targetUsername);
     const robloxUsername = resolved?.name || targetUsername;
     const robloxId = resolved?.id || null;
-    const existing = await ErlcPunishment.findOne({ guildId: GUILD_ID, type: 'bolo', status: 'pending', robloxUsername: new RegExp(`^${robloxUsername}$`, 'i') });
+    const existing = await ErlcPunishment.findOne({ guildId: GUILD_ID, type: 'bolo', status: 'pending', robloxUsername: new RegExp(`^${escapeRegExp(robloxUsername)}$`, 'i') });
     if (existing) return res.status(400).json({ error: `A BOLO for ${robloxUsername} is already pending (${existing.punishmentId}).` });
     const doc = await ErlcPunishment.create({
       punishmentId: genPunishmentId('bolo'), guildId: GUILD_ID, type: 'bolo', robloxUsername, robloxId, reason,
@@ -385,14 +419,23 @@ app.get('/api/erlc/punishments', requireRole(STAFF_ROLES), async (req, res) => {
 app.patch('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res) => {
   try {
     const { reason, status } = req.body;
-    const doc = await ErlcPunishment.findByIdAndUpdate(
-      req.params.id,
-      { $set: { reason, status, updatedBy: req.userId, updatedAt: new Date() } },
-      { new: true }
-    );
+    const existing = await ErlcPunishment.findById(req.params.id).catch(() => null);
+    if (!existing) return res.status(404).json({ error: 'Punishment not found' });
+    if (existing.status === 'voided') return res.status(400).json({ error: 'This punishment was voided and cannot be edited' });
+    const updates = { updatedBy: req.userId, updatedAt: new Date() };
+    if (typeof reason === 'string' && reason.trim()) updates.reason = reason.trim();
+    // Only allow status changes to known states — editing a reason must never
+    // silently flip a pending BOLO to active (the old code $set `status`
+    // straight from the body, and the dashboard sent status:'active').
+    const ALLOWED_STATUS = ['active', 'pending', 'approved', 'denied', 'processing'];
+    if (status !== undefined) {
+      if (!ALLOWED_STATUS.includes(status)) return res.status(400).json({ error: `Invalid status: ${status}` });
+      updates.status = status;
+    }
+    const doc = await ErlcPunishment.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true });
     if (!doc) return res.status(404).json({ error: 'Punishment not found' });
     
-    await writeAudit(req.userId, 'punishment.edit', 'punishment', req.params.id, { reason });
+    await writeAudit(req.userId, 'punishment.edit', 'punishment', req.params.id, { reason: updates.reason ?? existing.reason, status: updates.status ?? existing.status, previousStatus: existing.status });
     res.json({ success: true, doc });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -447,24 +490,20 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
 // ─── SESSIONS ───
 app.get('/api/admin/session/status', requireRole(STAFF_ROLES), async (req, res) => {
   try {
-    const url = 'https://api.erlc.gg/v2/server?Players=true&Queue=true&Staff=true';
-    const r = await fetch(url, { headers: { 'server-key': ERLC_API_KEY } });
-    const rawText = await r.text();
-    if (!r.ok) {
-      console.error('[ERLC] status', r.status, rawText.slice(0, 200));
-      return res.status(502).json({ error: `ERLC ${r.status}`, body: rawText.slice(0, 200) });
-    }
-    const d = JSON.parse(rawText);
-    const parse = (arr) => (arr || []).map((p) => { const [u, i] = (p || '').split(':'); return { username: u, robloxId: i }; });
-    res.json({
-      players: (d.Players || []).length, queue: (d.Queue || []).length, staff: (d.Staff || []).length,
-      maxPlayers: d.MaxPlayers || 40, joinCode: d.JoinKey || 'N/A', isOnline: (d.Players || []).length > 0,
-      playerList: parse(d.Players), queueList: parse(d.Queue),
-    });
+    res.json(await fetchErlcStatus());
   } catch (err) {
     console.error('[ERLC] fetch failed:', err.message);
     res.status(502).json({ error: err.message });
   }
+});
+
+// Live player list (used by the Moderation page — this route didn't exist,
+// so that page always showed "No players found")
+app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const s = await fetchErlcStatus();
+    res.json({ players: s.playerList, queue: s.queueList, staff: s.staffList, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
+  } catch (err) { res.status(502).json({ error: err.message }); }
 });
 
 app.post('/api/admin/session/start', requireRole(MGMT_ROLES), async (req, res) => {
@@ -516,9 +555,9 @@ app.post('/api/management/shifts/:id/force-end', requireRole(MGMT_ROLES), async 
   const shift = await Shift.findById(req.params.id);
   if (!shift || !['active', 'break'].includes(shift.status)) return res.status(404).json({ error: 'Shift not found or ended' });
   const now = new Date();
-  if (shift.status === 'break') shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - shift.breakStartedAt.getTime());
+  if (shift.status === 'break' && shift.breakStartedAt) shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - new Date(shift.breakStartedAt).getTime());
   shift.status = 'ended'; shift.endedAt = now;
-  shift.durationMs = Math.max(0, (now.getTime() - shift.startedAt.getTime()) - (shift.totalBreakMs || 0));
+  shift.durationMs = Math.max(0, (shift.startedAt ? (now.getTime() - new Date(shift.startedAt).getTime()) : 0) - (shift.totalBreakMs || 0));
   shift.source = 'admin_force_end'; shift.adjustedBy = req.userId; shift.adjustedReason = req.body.reason || 'Force ended via Dashboard';
   await shift.save();
   await removeRole(shift.discordId, ROLES.ON_DUTY, 'Force end');
@@ -560,19 +599,7 @@ app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) =>
     ]);
 
     let erlc = null;
-    try {
-      const d = await (await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true&Staff=true', {
-        headers: { 'server-key': ERLC_API_KEY },
-      })).json();
-      erlc = {
-        players: (d.Players || []).length,
-        queue: (d.Queue || []).length,
-        staff: (d.Staff || []).length,
-        maxPlayers: d.MaxPlayers || 40,
-        joinCode: d.JoinKey || 'N/A',
-        isOnline: (d.Players || []).length > 0,
-      };
-    } catch (e) { console.error('[overview] ERLC:', e.message); }
+    try { erlc = await fetchErlcStatus(); } catch (e) { console.error('[overview] ERLC:', e.message); }
 
     let discord = null;
     try {
@@ -589,7 +616,15 @@ app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) =>
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const todayPunishments = await ErlcPunishment.countDocuments({ guildId: GUILD_ID, timestamp: { $gte: today } });
 
-    res.json({ openTickets, onDuty, onBreak, pendingLOA, pendingBOLO, activeInfractions, todayPunishments, erlc, discord });
+    // Lists so the Management overview's lower half isn't an empty void
+    const [activeShiftList, pendingLOAs, pendingBOLOs, recentPunishments] = await Promise.all([
+      Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }).limit(12).lean(),
+      LeaveOfAbsence.find({ guildId: GUILD_ID, status: 'pending' }).sort({ requestedAt: -1 }).limit(10).lean(),
+      ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', status: 'pending' }).sort({ timestamp: -1 }).limit(10).lean(),
+      ErlcPunishment.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(6).lean(),
+    ]);
+
+    res.json({ openTickets, onDuty, onBreak, pendingLOA, pendingBOLO, activeInfractions, todayPunishments, erlc, discord, activeShiftList, pendingLOAs, pendingBOLOs, recentPunishments });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -653,7 +688,7 @@ app.get('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res)
     if (type) filter.type = type;
     if (staffId) filter.staffId = staffId;
     if (status) filter.status = status;
-    if (q) filter.$or = [{ staffName: new RegExp(q, 'i') }, { reason: new RegExp(q, 'i') }];
+    if (q) filter.$or = [{ staffName: new RegExp(escapeRegExp(q), 'i') }, { reason: new RegExp(escapeRegExp(q), 'i') }];
     const rows = await Infraction.find(filter).sort({ createdAt: -1 }).limit(200);
     res.json(rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -675,7 +710,12 @@ app.post('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res
 
 app.patch('/api/management/infractions/:id', requireRole(MGMT_ROLES), async (req, res) => {
   try {
-    const doc = await Infraction.findByIdAndUpdate(req.params.id, { $set: { ...req.body, updatedAt: new Date() } }, { new: true });
+    // Whitelist editable fields — spreading req.body let callers overwrite
+    // guildId / staffId / arbitrary fields (mass assignment).
+    const ALLOWED = ['type', 'reason', 'severity', 'status', 'evidenceUrls', 'staffName'];
+    const updates = { updatedAt: new Date() };
+    for (const k of ALLOWED) if (req.body[k] !== undefined) updates[k] = req.body[k];
+    const doc = await Infraction.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true });
     if (!doc) return res.status(404).json({ error: 'Not found' });
     await writeAudit(req.userId, 'infraction.update', 'infraction', doc._id.toString(), req.body);
     res.json({ success: true, infraction: doc });
@@ -750,10 +790,53 @@ app.get('/api/management/audit', requireRole(MGMT_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── STAFF REQUEST (dashboard "Request Staff Help" button — route was missing, always 404) ───
+app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const staffOnDuty = await Shift.countDocuments({ guildId: GUILD_ID, status: 'active' });
+    let playerCount = null;
+    try { playerCount = (await fetchErlcStatus()).players; } catch {}
+    const doc = await StaffRequest.create({
+      guildId: GUILD_ID, discordId: req.userId, type: 'manual', playerCount, staffOnDuty, createdAt: new Date(),
+    }).catch(() => null);
+    const sent = await sendChannelMessage(CH.STAFF_REQUEST, {
+      components: [C.staffRequestContainer({
+        type: 'manual', initiatorId: req.userId, playerCount: playerCount ?? '—',
+        staffOnDuty, joinUrl: JOIN_URL, eligibleRoleId: ROLES.STAFF_ELIGIBLE,
+      })],
+      mentionRoles: [ROLES.STAFF_ELIGIBLE],
+    });
+    await writeAudit(req.userId, 'staff.request', 'staff_request', doc?._id?.toString() || req.userId, { playerCount, staffOnDuty });
+    res.json({ success: true, doc, sent: !!sent });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── WATCHDOG ───
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
   const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(10);
   res.json(alerts);
+});
+
+// Kick / Ban / Dismiss a watchdog alert (route was missing — buttons always failed)
+app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const action = req.body?.action;
+    if (!['kick', 'ban', 'dismiss'].includes(action)) return res.status(400).json({ error: 'Invalid action' });
+    const alert = await WatchdogAlert.findById(req.params.id).catch(() => null);
+    if (!alert) return res.status(404).json({ error: 'Alert not found' });
+    if (alert.status && !['pending', 'open'].includes(alert.status)) return res.status(400).json({ error: `Alert already ${alert.status}` });
+    if (action === 'kick' || action === 'ban') {
+      const ok = await sendErlcCommand(`:${action} ${alert.targetUsername}`);
+      if (!ok) return res.status(502).json({ error: `ER:LC rejected the ${action}; alert left pending` });
+    }
+    alert.status = action === 'dismiss' ? 'dismissed' : 'actioned';
+    alert.actionTaken = action;
+    alert.actionBy = req.userId;
+    alert.actedAt = new Date();
+    await alert.save();
+    await writeAudit(req.userId, 'watchdog.action', 'watchdog', alert._id.toString(), { action, targetUsername: alert.targetUsername });
+    res.json({ success: true, alert });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.get('/', (req, res) => res.json({ message: 'ASRP API Live' }));
