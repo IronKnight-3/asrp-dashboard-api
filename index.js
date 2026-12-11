@@ -365,15 +365,16 @@ app.get('/api/me/role', async (req, res) => {
   const memberRoles = await getMemberRoleIds(me.id).catch(() => []);
   const staffFlags = discordStaffTierFlags(memberRoles, me.id);
   const highRankAccess = await userHighRankAccess(me.id, memberRoles).catch(() => false);
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess });
+  const canAccessTrainings = ['management', 'ownership'].includes(role) || memberRoles.includes(TRAINER_ROLE_ID) || memberRoles.includes(TRAINEE_ROLE_ID);
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess, canAccessTrainings });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(me.id);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess, canAccessTrainings });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess });
+  return res.json({ role: null, isMember: false, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess, canAccessTrainings });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -5676,6 +5677,176 @@ app.get('/api/management/trainings/user/:discordId', requireMember(), async (req
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// ─── Trainings page (write-parity with the bot /training module) ───
+// Same stafftrainings collection + statuses, same notice-channel post
+// (including the bot's own stafftraining_attend_ button, so Discord
+// enrollments and web enrollments land in the same attendees array).
+const TRAINING_NOTICE_CHANNEL_ID = process.env.TRAINING_NOTICE_CHANNEL_ID || '1482131148552536064';
+async function trainingViewer(req) {
+  const isTrainer = await trainingAccess(req).catch(() => false);
+  const isMgmt = await cadIsMgmt(req).catch(() => false);
+  const roles = await memberRoleIdsApi(req.userId).catch(() => []);
+  return { isTrainer, isMgmt, isTrainee: roles.includes(TRAINEE_ROLE_ID) };
+}
+function trainingRow(r, nm, viewerId, viewerIsMgmt) {
+  return {
+    _id: String(r._id), trainingId: r.trainingId, trainerId: String(r.trainerId), trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status,
+    completedAt: r.completedAt || null, cancelledAt: r.cancelledAt || null, capacity: r.capacity, channelId: r.channelId,
+    mine: (r.attendees || []).some((a) => String(a.traineeId) === String(viewerId || '')),
+    canManage: String(r.trainerId) === String(viewerId || '') || !!viewerIsMgmt,
+    attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, isMe: String(a.traineeId) === String(viewerId || ''), name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
+  };
+}
+function trainingAnnouncementContainer(t) {
+  const cancelled = t.status === 'cancelled' || t.status === 'expired';
+  const epoch = Math.floor(new Date(t.startAt).getTime() / 1000);
+  const accepted = Number(t.capacity) || 0;
+  const signedUp = (t.attendees || []).length;
+  const spotsLeft = Math.max(0, accepted - signedUp);
+  const head = cancelled
+    ? `## Staff Training Cancelled\n-# This session is no longer accepting trainees.`
+    : `## Staff Training\n-# CC: <@&${TRAINEE_ROLE_ID}> | <@${t.trainerId}>\n` +
+      `<@${t.trainerId}> has announced a staff training session. Review the details below. The session takes at least one hour, depending on the number of trainees and server conditions. Join the game within **5 minutes** before training starts.\n\n` +
+      `**Information**\n- Trainer: <@${t.trainerId}>\n- Accepted trainees: ${accepted}\n- Spots left: ${spotsLeft}\n- Starts: <t:${epoch}:R>\n\n` +
+      `Not attending or arriving late without a valid reason may result in an infraction or removal from the staff team.`;
+  return C.container(
+    C.text(head),
+    C.separator(),
+    C.actionRow(
+      C.button({ customId: `stafftraining_count_${t.trainingId}`, label: `Trainees: ${signedUp}/${accepted}`, disabled: true }),
+      C.button({ customId: `stafftraining_attend_${t.trainingId}`, label: 'Attend Training', style: C.BTN_STYLE.SUCCESS, disabled: cancelled || signedUp >= accepted }),
+    ),
+  );
+}
+async function postTrainingAnnouncement(t) {
+  const msg = await discordRest('POST', `/channels/${TRAINING_NOTICE_CHANNEL_ID}/messages`, {
+    components: [trainingAnnouncementContainer(t)],
+    flags: C.FLAGS_COMPONENTS_V2,
+    allowed_mentions: { parse: [], roles: [TRAINEE_ROLE_ID], users: [String(t.trainerId)] },
+  });
+  return msg?.id || null;
+}
+async function refreshTrainingAnnouncement(t) {
+  if (!t?.messageId || !t?.channelId) return;
+  await discordRest('PATCH', `/channels/${t.channelId}/messages/${t.messageId}`, {
+    components: [trainingAnnouncementContainer(t)],
+    allowed_mentions: { parse: [] },
+  }).catch(() => null);
+}
+function trainingIdFilter(id) {
+  const clauses = [{ trainingId: String(id) }];
+  if (/^[0-9a-fA-F]{24}$/.test(String(id))) clauses.push({ _id: String(id) });
+  return { guildId: GUILD_ID, $or: clauses };
+}
+app.get('/api/trainings', requireMember(), async (req, res) => {
+  try {
+    const v = await trainingViewer(req);
+    if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'Training Team, trainees, or management only.' });
+    let rows;
+    if (v.isTrainer) {
+      rows = await StaffTraining.find({ guildId: GUILD_ID }).sort({ startAt: -1 }).limit(100).lean().catch(() => []);
+    } else {
+      rows = await StaffTraining.find({ guildId: GUILD_ID, $or: [
+        { status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) } },
+        { 'attendees.traineeId': req.userId },
+      ] }).sort({ startAt: -1 }).limit(100).lean().catch(() => []);
+    }
+    const nameMap = await trainingNameMap(rows.flatMap((r) => [r.trainerId, ...((r.attendees || []).map((a) => a.traineeId))]));
+    const nm = (id) => nameMap.get(String(id)) || null;
+    res.json({ viewer: v, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/trainings', requireMember(), async (req, res) => {
+  try {
+    if (!(await trainingAccess(req).catch(() => false))) return res.status(403).json({ error: 'Training Team or management only.' });
+    const when = new Date(req.body?.startAt);
+    if (isNaN(when.getTime()) || when.getTime() < Date.now() - 60000) return res.status(400).json({ error: 'Pick a future start time.' });
+    const cap = parseInt(req.body?.capacity, 10);
+    if (!cap || cap < 1 || cap > 50) return res.status(400).json({ error: 'Capacity must be between 1 and 50.' });
+    const existing = await StaffTraining.findOne({ guildId: GUILD_ID, trainerId: req.userId, status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) } }).sort({ startAt: -1 }).lean().catch(() => null);
+    if (existing) return res.status(409).json({ error: `You already have an open training announcement (starts ${new Date(existing.startAt).toLocaleString()}). Cancel or complete it before announcing another.` });
+    const st = await fetchErlcStatus().catch(() => null);
+    const playerCount = st?.players ?? null;
+    if (playerCount === null) return res.status(502).json({ error: 'The ER:LC API did not return a player list, so the 30-player minimum cannot be verified (same rule as the bot command).' });
+    if (playerCount < 30) return res.status(400).json({ error: `Training announcements require at least 30 players in ER:LC. The server currently has ${playerCount}.` });
+    const trainingId = crypto.randomBytes(5).toString('hex').toUpperCase();
+    const doc = await StaffTraining.create({ guildId: GUILD_ID, trainingId, trainerId: req.userId, channelId: TRAINING_NOTICE_CHANNEL_ID, startAt: when, capacity: cap, attendees: [], status: 'announced' });
+    let messageId = null;
+    try { messageId = await postTrainingAnnouncement(doc); }
+    catch (e) {
+      await StaffTraining.deleteOne({ _id: doc._id }).catch(() => null);
+      return res.status(502).json({ error: `The training announcement could not be sent: ${e.message}` });
+    }
+    if (messageId) await StaffTraining.updateOne({ _id: doc._id }, { $set: { messageId } }).catch(() => null);
+    await writeAudit(req.userId, 'training_announced', 'training', trainingId, { capacity: cap, startAt: when.toISOString(), players: playerCount }).catch(() => null);
+    const nameMap = await trainingNameMap([req.userId]);
+    const obj = doc.toObject ? doc.toObject() : doc;
+    res.status(201).json({ training: trainingRow({ ...obj, messageId }, (id) => nameMap.get(String(id)) || null, req.userId, await cadIsMgmt(req).catch(() => false)) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/trainings/:id/enroll', requireMember(), async (req, res) => {
+  try {
+    const roles = await memberRoleIdsApi(req.userId).catch(() => []);
+    if (!roles.includes(TRAINEE_ROLE_ID)) return res.status(403).json({ error: 'Only members with the Trainee role may reserve a trainee spot.' });
+    const base = trainingIdFilter(req.params.id);
+    const updated = await StaffTraining.findOneAndUpdate(
+      { ...base, status: 'announced', 'attendees.traineeId': { $ne: req.userId }, $expr: { $lt: [{ $size: '$attendees' }, '$capacity'] } },
+      { $push: { attendees: { traineeId: req.userId, signedUpAt: new Date() } } },
+      { new: true },
+    ).catch(() => null);
+    if (!updated) {
+      const doc = await StaffTraining.findOne(base).lean().catch(() => null);
+      if (!doc) return res.status(404).json({ error: 'Training not found.' });
+      if (doc.status !== 'announced') return res.status(409).json({ error: 'This training is no longer accepting trainees.' });
+      if ((doc.attendees || []).some((a) => String(a.traineeId) === String(req.userId))) return res.status(409).json({ error: 'You already reserved a spot in this training.' });
+      return res.status(409).json({ error: 'This training is full.' });
+    }
+    await refreshTrainingAnnouncement(updated.toObject ? updated.toObject() : updated).catch(() => null);
+    await writeAudit(req.userId, 'training_enroll', 'training', updated.trainingId, {}).catch(() => null);
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
+  try {
+    const v = await trainingViewer(req);
+    if (!v.isTrainer) return res.status(403).json({ error: 'Training Team or management only.' });
+    const doc = await StaffTraining.findOne(trainingIdFilter(req.params.id)).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Training not found.' });
+    if (String(doc.trainerId) !== String(req.userId) && !v.isMgmt) return res.status(403).json({ error: 'Only the hosting trainer or management can do that.' });
+    const action = String(req.body?.action || '');
+    if (action === 'cancel' || action === 'complete') {
+      if (doc.status !== 'announced') return res.status(409).json({ error: `This training is already ${doc.status}.` });
+      const now = new Date();
+      const set = action === 'cancel' ? { status: 'cancelled', cancelledAt: now } : { status: 'completed', completedAt: now };
+      await StaffTraining.updateOne({ _id: doc._id, status: 'announced' }, { $set: set }).catch(() => null);
+      await refreshTrainingAnnouncement({ ...doc, ...set }).catch(() => null);
+      await writeAudit(req.userId, action === 'cancel' ? 'training_cancelled' : 'training_completed', 'training', doc.trainingId, {}).catch(() => null);
+      res.json({ ok: true, status: set.status });
+      return;
+    }
+    if (action === 'attendee') {
+      const traineeId = String(req.body?.traineeId || '');
+      if (!traineeId) return res.status(400).json({ error: 'Missing trainee.' });
+      const scoresIn = req.body?.scores || {};
+      const cleanScores = {};
+      for (const k of ['driving', 'spag', 'modcallHandling', 'professionalism']) {
+        const n = scoresIn[k];
+        cleanScores[k] = (n === null || n === '' || n === undefined) ? null : Math.max(0, Math.min(100, Number(n) || 0));
+      }
+      const cleanResult = ['pass', 'fail'].includes(req.body?.result) ? req.body.result : null;
+      const r = await StaffTraining.updateOne(
+        { _id: doc._id, 'attendees.traineeId': traineeId },
+        { $set: { 'attendees.$[a].result': cleanResult, 'attendees.$[a].scores': cleanScores, 'attendees.$[a].trainerNotes': String(req.body?.notes || '').slice(0, 1000), 'attendees.$[a].resultSubmittedAt': new Date() } },
+        { arrayFilters: [{ 'a.traineeId': traineeId }] },
+      ).catch(() => null);
+      if (!r?.matchedCount) return res.status(404).json({ error: 'Attendee not found on this training.' });
+      await writeAudit(req.userId, 'training_result', 'training', doc.trainingId, { traineeId, result: cleanResult }).catch(() => null);
+      res.json({ ok: true });
+      return;
+    }
+    return res.status(400).json({ error: 'Unknown action.' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 // ─── Management: activity heatmap, member timeline, CAD quota ───
 app.get('/api/management/activity-heatmap', requireRole(MGMT_ROLES), async (req, res) => {
   try {
@@ -5830,6 +6001,10 @@ app.get('/api/admin/member/:discordId', requireRole(['administration', 'ownershi
       }
       shiftMins30 += mins;
     }
+    const [staffNotesRaw, feedback] = await Promise.all([
+      StaffNote.find({ guildId: GUILD_ID, targetId: discordId }).sort({ createdAt: -1 }).limit(50).lean().catch(() => []),
+      feedbackSummaryFor(discordId).catch(() => null),
+    ]);
     res.json({
       profile: {
         discordId,
@@ -5847,11 +6022,122 @@ app.get('/api/admin/member/:discordId', requireRole(['administration', 'ownershi
         ledger,
         loa: loas.map((l) => ({ status: l.status, requestedAt: l.requestedAt || l.createdAt, endsAt: l.endsAt || null })),
         shifts30d: { count: shiftCount30, minutes: Math.round(shiftMins30) },
+        staffNotes: staffNotesRaw.map((n) => ({ _id: String(n._id), authorId: n.authorId, authorName: staffCacheName(n.authorId), text: n.text, createdAt: n.createdAt })),
+        feedback,
       },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Staff notes (Member 360) + staff feedback viewer + on-duty roster ───
+// Feedback is anonymous by design (bot /feedback): submitterId is NEVER
+// selected or returned by any endpoint here.
+function feedbackStats(rows) {
+  const since30 = Date.now() - 30 * 86400000;
+  const r30 = (rows || []).filter((f) => new Date(f.timestamp).getTime() >= since30);
+  const avg = (arr) => (arr.length ? arr.reduce((s, f) => s + Number(f.rating || 0), 0) / arr.length : null);
+  const avg30 = avg(r30);
+  return {
+    count: (rows || []).length,
+    avg: avg(rows || []),
+    count30d: r30.length,
+    avg30d: avg30,
+    flagged: r30.length >= 3 && avg30 !== null && avg30 <= 2.5,
+  };
+}
+async function feedbackSummaryFor(discordId) {
+  const rows = await StaffFeedback.find({ staffId: String(discordId) }).select('rating note timestamp').sort({ timestamp: -1 }).limit(500).lean().catch(() => []);
+  return { ...feedbackStats(rows), recent: rows.slice(0, 20).map((f) => ({ rating: f.rating, note: f.note, timestamp: f.timestamp })) };
+}
+function staffCacheName(id) {
+  return (Array.isArray(staffCache.data) ? staffCache.data.find((s) => String(s.discordId) === String(id))?.username : null) || null;
+}
+async function feedbackAccess(req) {
+  if (await cadIsMgmt(req).catch(() => false)) return true;
+  const roles = await memberRoleIdsApi(req.userId).catch(() => []);
+  return userHighRankAccess(req.userId, roles).catch(() => false);
+}
+app.post('/api/admin/member/:discordId/notes', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const discordId = String(req.params.discordId || '');
+    if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Invalid Discord ID.' });
+    const text = String(req.body?.text || '').trim().slice(0, 1000);
+    if (!text) return res.status(400).json({ error: 'Note text is required.' });
+    const note = await StaffNote.create({ guildId: GUILD_ID, targetId: discordId, authorId: req.userId, text });
+    await writeAudit(req.userId, 'staff_note_added', 'member', discordId, { noteId: String(note._id) }).catch(() => null);
+    res.status(201).json({ note: { _id: String(note._id), authorId: note.authorId, authorName: staffCacheName(note.authorId), text: note.text, createdAt: note.createdAt } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/member/:discordId/notes', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const rows = await StaffNote.find({ guildId: GUILD_ID, targetId: String(req.params.discordId || '') }).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
+    res.json({ notes: rows.map((n) => ({ _id: String(n._id), authorId: n.authorId, authorName: staffCacheName(n.authorId), text: n.text, createdAt: n.createdAt })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/admin/member/:discordId/notes/:noteId', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const note = await StaffNote.findOne({ _id: String(req.params.noteId || ''), guildId: GUILD_ID, targetId: String(req.params.discordId || '') }).lean().catch(() => null);
+    if (!note) return res.status(404).json({ error: 'Note not found.' });
+    if (String(note.authorId) !== String(req.userId) && req.userRole !== 'ownership') return res.status(403).json({ error: 'You can only delete your own notes.' });
+    await StaffNote.deleteOne({ _id: note._id }).catch(() => null);
+    await writeAudit(req.userId, 'staff_note_deleted', 'member', String(req.params.discordId || ''), { noteId: String(note._id) }).catch(() => null);
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/feedback', requireMember(), async (req, res) => {
+  try {
+    if (!(await feedbackAccess(req))) return res.status(403).json({ error: 'Management or High Ranks only.' });
+    const rows = await StaffFeedback.find({}).select('staffId rating note timestamp').sort({ timestamp: -1 }).limit(5000).lean().catch(() => []);
+    const byStaff = new Map();
+    for (const f of rows) {
+      const id = String(f.staffId);
+      if (!byStaff.has(id)) byStaff.set(id, []);
+      byStaff.get(id).push(f);
+    }
+    const nameMap = await trainingNameMap([...byStaff.keys()]).catch(() => new Map());
+    const staff = [...byStaff.entries()].map(([id, list]) => ({
+      discordId: id,
+      name: nameMap.get(id) || staffCacheName(id) || id,
+      ...feedbackStats(list),
+    })).sort((a, b) => (b.flagged - a.flagged) || (b.count30d - a.count30d) || (b.count - a.count));
+    res.json({ staff, flaggedCount: staff.filter((s) => s.flagged).length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/feedback/:discordId', requireMember(), async (req, res) => {
+  try {
+    if (!(await feedbackAccess(req))) return res.status(403).json({ error: 'Management or High Ranks only.' });
+    const discordId = String(req.params.discordId || '');
+    const rows = await StaffFeedback.find({ staffId: discordId }).select('rating note timestamp').sort({ timestamp: -1 }).limit(100).lean().catch(() => []);
+    const nameMap = await trainingNameMap([discordId]).catch(() => new Map());
+    res.json({
+      discordId,
+      name: nameMap.get(discordId) || staffCacheName(discordId) || discordId,
+      ...feedbackStats(rows),
+      recent: rows.map((f) => ({ rating: f.rating, note: f.note, timestamp: f.timestamp })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/staff/on-duty', requireMember(), async (req, res) => {
+  try {
+    const [chars, shifts] = await Promise.all([
+      CadCharacter.find({ guildId: GUILD_ID, available: true, division: { $in: ['le', 'fd', 'dot'] } }).select('discordId name callsign division availableSince').lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).select('discordId userId startedAt startTime status').lean().catch(() => []),
+    ]);
+    const byId = new Map();
+    for (const c of chars) byId.set(String(c.discordId), { discordId: String(c.discordId), name: c.name, callsign: c.callsign || null, division: c.division, source: 'cad', since: c.availableSince || null });
+    for (const s of shifts) {
+      const id = String(s.discordId || s.userId || '');
+      if (!id || byId.has(id)) continue;
+      byId.set(id, { discordId: id, name: null, callsign: null, division: null, source: 'shift', since: s.startedAt || s.startTime || null });
+    }
+    const nameMap = await trainingNameMap([...byId.keys()]).catch(() => new Map());
+    const divRank = { le: 0, fd: 1, dot: 2 };
+    const onDuty = [...byId.values()]
+      .map((p) => ({ ...p, name: p.name || nameMap.get(p.discordId) || staffCacheName(p.discordId) || p.discordId }))
+      .sort((a, b) => ((divRank[a.division] ?? 3) - (divRank[b.division] ?? 3)) || String(a.name).localeCompare(String(b.name)));
+    res.json({ onDuty, count: onDuty.length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 // ─── Role / account audit report (Administration) ──────────────────────
 // rankSync (bot) silently auto-fixes ER:LC perms from Discord roles;
 // this is the visibility report it doesn't provide: unverified staff,
@@ -6207,6 +6493,8 @@ app.get('/api/civ-ledger', requireRole(STAFF_ROLES), async (req, res) => {
 const CadPanic = mongoose.model('CadPanic', new mongoose.Schema({}, { strict: false }));
 const CadBusiness = mongoose.model('CadBusiness', new mongoose.Schema({}, { strict: false }));
 const StaffTraining = mongoose.model('StaffTraining', new mongoose.Schema({}, { strict: false }), 'stafftrainings');
+const StaffNote = mongoose.model('StaffNote', new mongoose.Schema({}, { strict: false }), 'staffnotes');
+const StaffFeedback = mongoose.model('StaffFeedback', new mongoose.Schema({}, { strict: false }), 'stafffeedbacks');
 const ExpungementRequest = mongoose.model('ExpungementRequest', new mongoose.Schema({}, { strict: false }));
 const TRAINER_ROLE_ID = '1509607296421068890'; // bot utils/training.js STAFF_TRAINER_ROLE_ID
 const TRAINEE_ROLE_ID = '1459609014852784441'; // bot utils/training.js TRAINEE_ROLE_ID
