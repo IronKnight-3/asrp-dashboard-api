@@ -2453,6 +2453,39 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Review Queue: pending count + oldest-pending age for every
+// human-reviewed queue, so nothing rots unnoticed. Overdue = the
+// oldest pending item has waited more than 48 hours.
+app.get('/api/management/review-queue', requireRole(MGMT_ROLES), async (req, res) => {
+  const OVERDUE_MS = 48 * 60 * 60 * 1000;
+  const stat = async (model, filter, sort, fields) => {
+    try {
+      const [count, oldest] = await Promise.all([
+        model.countDocuments(filter),
+        model.find(filter).sort(sort).limit(1).lean(),
+      ]);
+      let oldestAt = null;
+      if (oldest && oldest[0]) { for (const f of fields) { if (oldest[0][f]) { oldestAt = new Date(oldest[0][f]); break; } } }
+      const ageMs = oldestAt ? Date.now() - oldestAt.getTime() : null;
+      return { count, oldestAt: oldestAt ? oldestAt.toISOString() : null, ageMs, overdue: ageMs != null && ageMs > OVERDUE_MS };
+    } catch { return { count: null, oldestAt: null, ageMs: null, overdue: false }; }
+  };
+  const [appeals, loa, bolo, applications, reports] = await Promise.all([
+    stat(Appeal, { guildId: GUILD_ID, status: 'pending' }, { createdAt: 1 }, ['createdAt', 'submittedAt']),
+    stat(LeaveOfAbsence, { guildId: GUILD_ID, status: 'pending' }, { requestedAt: 1 }, ['requestedAt', 'createdAt', 'startsAt']),
+    stat(ErlcPunishment, { guildId: GUILD_ID, type: 'bolo', status: 'pending' }, { timestamp: 1 }, ['timestamp', 'createdAt']),
+    stat(ApplicationSubmission, { guildId: GUILD_ID, status: 'submitted' }, { submittedAt: 1 }, ['submittedAt', 'createdAt']),
+    stat(PlayerReport, { guildId: GUILD_ID, status: 'pending' }, { createdAt: 1 }, ['createdAt', 'submittedAt', 'timestamp']),
+  ]);
+  res.json({ generatedAt: new Date().toISOString(), queues: [
+    { key: 'appeals', label: 'Ban appeals', href: '/discord-staff', ...appeals },
+    { key: 'loa', label: 'LOA requests', href: '/staff/loa', ...loa },
+    { key: 'bolo', label: 'BOLOs awaiting decision', href: '/management', ...bolo },
+    { key: 'applications', label: 'Applications', href: '/high-ranks', ...applications },
+    { key: 'reports', label: 'Player reports', href: '/staff', ...reports },
+  ] });
+});
+
 // Administration → Partnerships tracker. Rows come from the bot's
 // Partnership collection (written by /partner when an ad is posted); old
 // rows may have guildId null because the bot schema defaults it that way.
