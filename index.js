@@ -5043,7 +5043,9 @@ app.get('/api/cad/warrants', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
     if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
-    const rows = await CadWarrant.find({ guildId: GUILD_ID, division, status: 'active' }).sort({ createdAt: -1 }).limit(100).lean();
+    const statusQ = String(req.query.status || 'active');
+    const filter = statusQ === 'history' ? { status: { $in: ['active', 'denied'] }, signedById: { $exists: true, $ne: null } } : { status: 'active' };
+    const rows = await CadWarrant.find({ guildId: GUILD_ID, division, ...filter }).sort(statusQ === 'history' ? { signedAt: -1 } : { createdAt: -1 }).limit(100).lean();
     res.json({ warrants: rows });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -5368,8 +5370,13 @@ app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
         : `### Warrant SIGNED by Judge\nA warrant for **${claimed.subjectName}** has been signed by ${signerName} and is now **active** in CAD${claimed.reason ? `.\n\n**Reason**\n> ${claimed.reason}` : '.'}`;
       await sendDM(claimed.issuedById, { components: [C.container(C.text(text))] }).catch(() => null);
     }
-    await writeAudit(req.userId, deny ? 'cad.warrant_deny' : 'cad.warrant_sign', 'cad_warrant', String(claimed._id), { subjectName: claimed.subjectName, division: claimed.division });
-    res.json({ success: true, warrant: claimed });
+    let sentence = null;
+    const sentenceMinutes = Math.min(10080, Math.max(0, Number(req.body?.sentenceMinutes || 0)));
+    if (!deny && sentenceMinutes > 0) {
+      sentence = await CadSentence.create({ guildId: GUILD_ID, division: claimed.division, subjectName: claimed.subjectName, charge: String(req.body?.charge || claimed.reason || 'Court sentence').trim().slice(0, 200), durationMin: sentenceMinutes, status: 'serving', arrestedById: claimed.issuedById || req.userId, arrestedByName: claimed.issuedByName || signerName, jailedById: req.userId, jailedByName: signerName, expiresAt: new Date(Date.now() + sentenceMinutes * 60000), createdAt: new Date() }).catch(() => null);
+    }
+    await writeAudit(req.userId, deny ? 'cad.warrant_deny' : 'cad.warrant_sign', 'cad_warrant', String(claimed._id), { subjectName: claimed.subjectName, division: claimed.division, sentenceMinutes });
+    res.json({ success: true, warrant: claimed, sentence: sentence ? sentence.toObject() : null });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -5414,6 +5421,133 @@ app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
     await sendDM(claimed.discordId, { components: [C.container(C.text(text))] }).catch(() => null);
     await writeAudit(req.userId, `job.${decision}`, 'job_application', String(claimed._id), { job: claimed.job });
     res.json({ success: true, application: claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Jail / prison sentences (CAD) ───
+const CadSentence = mongoose.model('CadSentence', new mongoose.Schema({}, { strict: false }));
+app.post('/api/cad/jail', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'Only LEO board members can jail.' });
+    const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
+    if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
+    const durationMin = Math.min(10080, Math.max(1, Number(req.body?.durationMin || 15)));
+    const doc = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge: String(req.body?.charge || '').trim().slice(0, 200), durationMin, status: 'serving', arrestedById: req.userId, arrestedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, jailedById: req.userId, jailedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, expiresAt: new Date(Date.now() + durationMin * 60000), createdAt: new Date() });
+    res.status(201).json({ success: true, sentence: doc.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/jail', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'No access to the LEO board.' });
+    await CadSentence.updateMany({ guildId: GUILD_ID, status: 'serving', expiresAt: { $lte: new Date() } }, { $set: { status: 'released', releasedAt: new Date(), releaseReason: 'Sentence completed' } }).catch(() => null);
+    const [serving, recent] = await Promise.all([
+      CadSentence.find({ guildId: GUILD_ID, status: 'serving' }).sort({ expiresAt: 1 }).limit(100).lean(),
+      CadSentence.find({ guildId: GUILD_ID, status: 'released' }).sort({ releasedAt: -1 }).limit(20).lean(),
+    ]);
+    res.json({ serving, recent });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/jail/:id/release', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'No access to the LEO board.' });
+    const claimed = await CadSentence.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'serving' }, { $set: { status: 'released', releasedById: req.userId, releasedAt: new Date(), releaseReason: String(req.body?.reason || 'Released by officer').trim().slice(0, 300) } }, { new: true }).lean().catch(() => null);
+    if (!claimed) return res.status(404).json({ error: 'Sentence not found or already released.' });
+    res.json({ success: true, sentence: claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Civilian economy lite (fines + business income ledger) ───
+const CivLedger = mongoose.model('CivLedger', new mongoose.Schema({}, { strict: false }));
+app.post('/api/civ-ledger', requireMember(), async (req, res) => {
+  try {
+    const kind = String(req.body?.kind || '');
+    if (!['fine', 'income', 'expense'].includes(kind)) return res.status(400).json({ error: 'Kind must be fine, income or expense.' });
+    const amount = Math.round(Number(req.body?.amount || 0));
+    if (!(amount >= 1 && amount <= 10000000)) return res.status(400).json({ error: 'Amount must be a whole number between 1 and 10,000,000.' });
+    const reason = String(req.body?.reason || '').trim().slice(0, 300);
+    const robloxName = String(req.body?.robloxName || '').trim().slice(0, 60);
+    const isStaff = STAFF_ROLES.includes(req.userRole || '');
+    let discordId = req.userId;
+    if (kind === 'fine') {
+      if (!isStaff) return res.status(403).json({ error: 'Only staff can issue fines. Business owners record income/expenses instead.' });
+      if (!robloxName) return res.status(400).json({ error: 'Roblox name is required for a fine.' });
+      const target = String(req.body?.targetDiscordId || '');
+      discordId = /^\d{17,20}$/.test(target) ? target : null;
+    } else {
+      const biz = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'business_owner' }).catch(() => 0);
+      if (!biz) return res.status(403).json({ error: 'Only Business Owner job holders can record income/expenses — apply on the Licenses page.' });
+    }
+    const entry = await CivLedger.create({ guildId: GUILD_ID, discordId, robloxName, kind, amount, reason, byId: req.userId, createdAt: new Date() });
+    if (kind === 'fine' && discordId) {
+      await sendDM(discordId, { components: [C.container(C.text(`### Fine issued\nA fine of **$${amount.toLocaleString()}** was issued${robloxName ? ` to **${robloxName}**` : ''}.${reason ? `\n\n**Reason**\n> ${reason}` : ''}\n\nIt shows in your ledger on the Licenses page.`))] }).catch(() => null);
+    }
+    await writeAudit(req.userId, `ledger.${kind}`, 'civ_ledger', String(entry._id), { amount, robloxName });
+    res.status(201).json({ success: true, entry: entry.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/civ-ledger/mine', requireMember(), async (req, res) => {
+  try {
+    const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).select('robloxUsername').lean().catch(() => []);
+    const names = [...new Set(chars.map((c) => c.robloxUsername).filter(Boolean))];
+    const rows = await CivLedger.find({ guildId: GUILD_ID, $or: [{ discordId: req.userId }, ...(names.length ? [{ robloxName: { $in: names } }] : [])] }).sort({ createdAt: -1 }).limit(200).lean();
+    res.json({ entries: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/civ-ledger', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const filter = { guildId: GUILD_ID };
+    if (/^\d{17,20}$/.test(String(req.query.discordId || ''))) filter.discordId = String(req.query.discordId);
+    if (req.query.robloxName) filter.robloxName = new RegExp(escapeRegExp(String(req.query.robloxName)), 'i');
+    const rows = await CivLedger.find(filter).sort({ createdAt: -1 }).limit(200).lean();
+    res.json({ entries: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Uptime history sampler (status graph) ───
+const StatusSample = mongoose.model('StatusSample', new mongoose.Schema({}, { strict: false }));
+async function sampleStatus() {
+  try {
+    const s = await fetchErlcStatus();
+    await StatusSample.create({ at: new Date(), isOnline: !!s.isOnline, players: s.players || 0, queue: s.queue || 0 });
+  } catch {
+    await StatusSample.create({ at: new Date(), isOnline: false, players: 0, queue: 0 }).catch(() => null);
+  }
+  if (Math.random() < 0.03) StatusSample.deleteMany({ at: { $lt: new Date(Date.now() - 7 * 86400000) } }).catch(() => null);
+}
+setTimeout(sampleStatus, 5000);
+setInterval(sampleStatus, 60000);
+app.get('/api/status/history', requireMember(), async (req, res) => {
+  try {
+    const hours = Math.min(168, Math.max(1, Number(req.query.hours || 24)));
+    const since = new Date(Date.now() - hours * 3600000);
+    const samples = await StatusSample.find({ at: { $gte: since } }).sort({ at: 1 }).limit(2000).lean();
+    const online = samples.filter((s) => s.isOnline).length;
+    const avgPlayers = samples.length ? Math.round((samples.reduce((a, s) => a + (s.players || 0), 0) / samples.length) * 10) / 10 : 0;
+    res.json({ hours, samples: samples.map((s) => ({ at: s.at, isOnline: !!s.isOnline, players: s.players || 0, queue: s.queue || 0 })), onlinePct: samples.length ? Math.round((online / samples.length) * 100) : 0, avgPlayers });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Application funnel analytics ───
+app.get('/api/management/funnel', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const funnelFor = async (model, groupField) => {
+      const rows = await model.find({ guildId: GUILD_ID }).select(`${groupField} status createdAt decidedAt`).lean().catch(() => []);
+      const groups = new Map();
+      for (const r of rows) {
+        const key = String(r[groupField] || 'unknown');
+        if (!groups.has(key)) groups.set(key, { key, total: 0, approved: 0, denied: 0, pending: 0, decisionHours: [] });
+        const g = groups.get(key);
+        g.total += 1;
+        if (r.status === 'approved') g.approved += 1; else if (r.status === 'denied') g.denied += 1; else g.pending += 1;
+        if ((r.status === 'approved' || r.status === 'denied') && r.decidedAt && r.createdAt) g.decisionHours.push((new Date(r.decidedAt) - new Date(r.createdAt)) / 3600000);
+      }
+      return [...groups.values()].map((g) => {
+        const hs = g.decisionHours.sort((a, b) => a - b);
+        const decided = g.approved + g.denied;
+        return { key: g.key, total: g.total, approved: g.approved, denied: g.denied, pending: g.pending, approvalRate: decided ? Math.round((g.approved / decided) * 100) : 0, medianDecisionHours: hs.length ? Math.round(hs[Math.floor(hs.length / 2)] * 10) / 10 : null };
+      }).sort((a, b) => b.total - a.total);
+    };
+    res.json({ licenses: await funnelFor(LicenseApplication, 'type'), jobs: await funnelFor(JobApplication, 'job') });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
