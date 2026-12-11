@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const crypto = require('crypto');
 const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember } = require('./middleware/auth');
+const jwt = require('jsonwebtoken');
 const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages } = require('./utils/discord');
 const C = require('./utils/components');
 require('dotenv').config();
@@ -2482,6 +2483,579 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
     res.json(rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+
+// ─── CAD (Computer Aided Dispatch) ───
+// One system, four boards: Law Enforcement, Fire/EMS, DOT, Civilian.
+// Access = Discord login + that division's CAD whitelist role(s)
+// (below; env-overridable) or management tier, which oversees every
+// board. Members log in with an RP character (Anchor-
+// style: character + PIN -> CAD token). Civilians file calls;
+// dispatch assigns and moves them Pending -> Dispatched -> Enroute ->
+// On Scene -> Closed. AI Dispatch = server-side triage: call-type /
+// keyword division routing, keyword priority, auto-assignment of the
+// least-busy available unit. ER:LC emergency calls sync in by polling
+// /v2/server?EmergencyCalls=true (event webhook replaces this later).
+const CadCharacter = mongoose.model('CadCharacter', new mongoose.Schema({}, { strict: false }));
+const CadCall = mongoose.model('CadCall', new mongoose.Schema({}, { strict: false }));
+const CAD_DIVISIONS = ['le', 'fd', 'dot', 'civ'];
+const CAD_DIVISION_LABELS = { le: 'Law Enforcement', fd: 'Fire / EMS', dot: 'DOT', civ: 'Civilian' };
+const CAD_MGMT_TIERS = ['ownership', 'administration', 'management'];
+function cadEnvRoles(envName, fallback) {
+  const v = String(process.env[envName] || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return v.length ? v : fallback;
+}
+// Per-division CAD access roles (defaults = this server's whitelist
+// roles; override via CAD_LE_ROLE_IDS / CAD_FD_ROLE_IDS /
+// CAD_DOT_ROLE_IDS / CAD_CIV_ROLE_IDS env vars, comma-separated).
+const CAD_DIVISION_ROLE_IDS = {
+  le: cadEnvRoles('CAD_LE_ROLE_IDS', ['1459609014823424072', '1459609014823424073', '1490235411954401290']),
+  fd: cadEnvRoles('CAD_FD_ROLE_IDS', ['1459609014823424071']),
+  dot: cadEnvRoles('CAD_DOT_ROLE_IDS', ['1459609014823424074']),
+  civ: cadEnvRoles('CAD_CIV_ROLE_IDS', ['1581053012632404079']),
+};
+const CAD_STATUSES = ['pending', 'dispatched', 'enroute', 'onscene', 'closed'];
+const CAD_STATUS_LABELS = { pending: 'Pending', dispatched: 'Dispatched', enroute: 'Enroute', onscene: 'On Scene', closed: 'Closed' };
+// Arkansas State Police 10-codes (RadioReference ASP listing).
+const CAD_CODES = [
+  { code: '10-1', meaning: 'Receiving poorly', divs: ['le', 'fd', 'dot'] },
+  { code: '10-2', meaning: 'Receiving well', divs: ['le', 'fd', 'dot'] },
+  { code: '10-3', meaning: 'Negative / No', divs: ['le', 'fd', 'dot'] },
+  { code: '10-4', meaning: 'Affirmative / Yes — acknowledged', divs: ['le', 'fd', 'dot'] },
+  { code: '10-6', meaning: 'Busy', divs: ['le', 'fd', 'dot'] },
+  { code: '10-7', meaning: 'Out of service', divs: ['le', 'fd', 'dot'] },
+  { code: '10-8', meaning: 'In service', divs: ['le', 'fd', 'dot'] },
+  { code: '10-9', meaning: 'Repeat last transmission', divs: ['le', 'fd', 'dot'] },
+  { code: '10-11', meaning: 'Send wrecker', divs: ['dot', 'le'] },
+  { code: '10-13', meaning: 'Weather / road report', divs: ['dot', 'le', 'fd'] },
+  { code: '10-14', meaning: 'Escort / convoy', divs: ['le'] },
+  { code: '10-15', meaning: 'Prisoner in custody', divs: ['le'] },
+  { code: '10-16', meaning: 'Send ambulance', divs: ['fd', 'le'] },
+  { code: '10-19', meaning: 'Enroute to (location)', divs: ['le', 'fd', 'dot'] },
+  { code: '10-20', meaning: 'What is your location?', divs: ['le', 'fd', 'dot'] },
+  { code: '10-22', meaning: 'Disregard last information', divs: ['le', 'fd', 'dot'] },
+  { code: '10-23', meaning: 'Stand by', divs: ['le', 'fd', 'dot'] },
+  { code: '10-24', meaning: 'Traffic stop', divs: ['le'] },
+  { code: '10-25', meaning: 'Intoxicated driver (DWI)', divs: ['le'] },
+  { code: '10-26', meaning: 'Reckless driver', divs: ['le'] },
+  { code: '10-27', meaning: 'Armed person', divs: ['le'] },
+  { code: '10-28', meaning: 'Vehicle registration check (plate)', divs: ['le'] },
+  { code: '10-29', meaning: 'Local warrant check (person)', divs: ['le'] },
+  { code: '10-30', meaning: 'Driver license check', divs: ['le'] },
+  { code: '10-33', meaning: 'Emergency traffic — officer needs help', divs: ['le', 'fd'] },
+  { code: '10-37', meaning: 'Pursuit in progress', divs: ['le'] },
+  { code: '10-38', meaning: 'Accident — property damage, road NOT blocked', divs: ['le', 'dot', 'fd'] },
+  { code: '10-39', meaning: 'Accident — property damage, road IS blocked', divs: ['le', 'dot', 'fd'] },
+  { code: '10-41', meaning: 'Beginning tour of duty', divs: ['le', 'fd', 'dot'] },
+  { code: '10-42', meaning: 'Ending tour of duty', divs: ['le', 'fd', 'dot'] },
+  { code: '10-53', meaning: 'Road blocked / hazard', divs: ['dot', 'le', 'fd'] },
+  { code: '10-57', meaning: 'Fight in progress', divs: ['le'] },
+  { code: '10-65', meaning: 'Hit and run — no injury', divs: ['le'] },
+  { code: '10-98', meaning: 'Finished with last assignment', divs: ['le', 'fd', 'dot'] },
+];
+const CAD_CALL_TYPES = [
+  { type: 'Traffic Stop', division: 'le', code10: '10-24' },
+  { type: 'Reckless / DWI Driver', division: 'le', code10: '10-26' },
+  { type: 'Vehicle Accident — Road Clear', division: 'le', code10: '10-38' },
+  { type: 'Vehicle Accident — Road Blocked', division: 'le', code10: '10-39' },
+  { type: 'Hit and Run', division: 'le', code10: '10-65' },
+  { type: 'Pursuit in Progress', division: 'le', code10: '10-37' },
+  { type: 'Disturbance / Fight', division: 'le', code10: '10-57' },
+  { type: 'Armed Person / Weapon', division: 'le', code10: '10-27' },
+  { type: 'Prisoner Transport', division: 'le', code10: '10-15' },
+  { type: 'Escort / Convoy', division: 'le', code10: '10-14' },
+  { type: 'Structure Fire', division: 'fd', code10: null },
+  { type: 'Vehicle Fire', division: 'fd', code10: null },
+  { type: 'Medical Emergency — Ambulance Needed', division: 'fd', code10: '10-16' },
+  { type: 'Fire Alarm / Smoke Investigation', division: 'fd', code10: null },
+  { type: 'Hazmat / Fuel Spill', division: 'fd', code10: null },
+  { type: 'Disabled Vehicle / Stuck', division: 'dot', code10: '10-11' },
+  { type: 'Wrecker / Tow Request', division: 'dot', code10: '10-11' },
+  { type: 'Road Blocked / Debris', division: 'dot', code10: '10-53' },
+  { type: 'Road Hazard / Weather Report', division: 'dot', code10: '10-13' },
+  { type: 'Other', division: 'le', code10: null },
+];
+function cadHashPin(pin) {
+  const salt = crypto.randomBytes(8).toString('hex');
+  return `${salt}:${crypto.scryptSync(String(pin), salt, 32).toString('hex')}`;
+}
+function cadVerifyPin(pin, stored) {
+  if (!stored || !String(stored).includes(':')) return false;
+  const [salt, h] = String(stored).split(':');
+  try {
+    const cand = crypto.scryptSync(String(pin), salt, 32);
+    const orig = Buffer.from(h, 'hex');
+    return cand.length === orig.length && crypto.timingSafeEqual(cand, orig);
+  } catch { return false; }
+}
+function cadPublicChar(c) { if (!c) return c; const { pinHash, ...rest } = c; return rest; }
+async function cadIsMgmt(req) { return CAD_MGMT_TIERS.includes(req.userRole || ''); }
+async function cadHasDivisionRole(discordId, division) {
+  const allowed = CAD_DIVISION_ROLE_IDS[division] || [];
+  if (!allowed.length) return false;
+  const roles = await getMemberRoleIds(discordId).catch(() => []);
+  return roles.some((r) => allowed.includes(String(r)));
+}
+async function cadGateDivision(req, res, division) {
+  if (await cadIsMgmt(req)) return true;
+  if (await cadHasDivisionRole(req.userId, division)) return true;
+  res.status(403).json({ error: `You need the ${CAD_DIVISION_LABELS[division] || 'CAD'} access role to use this board.` });
+  return false;
+}
+// Department heads: one per division, assigned by staff (management)
+// in the CAD admin panel. Heads manage ranks + roster for their own
+// division and act as dispatch on their board. Ranks and roster
+// entries are per-division; a roster entry is a person's department
+// membership + rank + status (optionally linked to their character).
+const CadRank = mongoose.model('CadRank', new mongoose.Schema({}, { strict: false }));
+const CadRosterEntry = mongoose.model('CadRosterEntry', new mongoose.Schema({}, { strict: false }));
+const CadDeptHead = mongoose.model('CadDeptHead', new mongoose.Schema({}, { strict: false }));
+const CAD_ROSTER_STATUSES = ['active', 'leave', 'suspended', 'terminated'];
+async function cadHeadsMap() {
+  const rows = await CadDeptHead.find({ guildId: GUILD_ID }).lean().catch(() => []);
+  const m = {};
+  for (const h of rows) m[h.division] = h.discordId;
+  return m;
+}
+async function cadCanManageDivision(req, division) {
+  if (await cadIsMgmt(req)) return true;
+  const heads = await cadHeadsMap();
+  return heads[division] === req.userId;
+}
+async function cadResolveName(id) {
+  try {
+    const r = await fetch(`${DISCORD_API}/users/${id}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+    if (r.ok) return (await r.json()).username || id;
+  } catch {}
+  return id;
+}
+async function cadEnrichEntry(e, nameCache) {
+  let username = nameCache.get(e.discordId);
+  if (!username) { username = await cadResolveName(e.discordId); nameCache.set(e.discordId, username); }
+  let ch = e.characterId ? await CadCharacter.findById(e.characterId).lean().catch(() => null) : null;
+  if (!ch) ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: e.discordId, division: e.division }).lean().catch(() => null);
+  return { ...e, username, characterName: ch?.name || null, characterCallsign: ch?.callsign || null };
+}
+async function cadAuth(req, res, next) {
+  const tok = req.headers['x-cad-token'];
+  if (!tok) return res.status(401).json({ error: 'Log your CAD character in first.' });
+  try {
+    const p = jwt.verify(tok, process.env.JWT_SECRET);
+    if (p.type !== 'cad') throw new Error('bad token');
+    const ch = await CadCharacter.findOne({ _id: p.cid, guildId: GUILD_ID }).lean();
+    if (!ch) throw new Error('character gone');
+    req.cadChar = ch;
+    return next();
+  } catch { return res.status(401).json({ error: 'CAD session expired — log your character in again.' }); }
+}
+function cadClassifyDivision(text) {
+  const t = String(text || '').toLowerCase();
+  if (/(fire|smoke|burn|alarm|medical|ambulance|injured|unconscious|hazmat|spill|overdose|cardiac)/.test(t)) return 'fd';
+  if (/(tow|wrecker|stuck|disabled vehicle|road ?block|debris|closure|construction|spike|flat tire|out of gas|highway hazard)/.test(t)) return 'dot';
+  return 'le';
+}
+function cadSuggestPriority(text, explicit) {
+  if ([1, 2, 3].includes(Number(explicit))) return Number(explicit);
+  const t = String(text || '').toLowerCase();
+  if (/(gun|weapon|shots|shooting|armed|stab|fight|pursuit|structure fire|explosion|hostage|robber)/.test(t)) return 1;
+  if (/(accident|crash|injured|medical|suspicious|disturbance|alarm)/.test(t)) return 2;
+  return 3;
+}
+async function cadTimeline(callId, by, text) {
+  await CadCall.updateOne({ _id: callId }, { $push: { timeline: { at: new Date(), by, text } }, $set: { updatedAt: new Date() } }).catch(() => null);
+}
+async function cadLeastBusyUnit(division) {
+  const units = await CadCharacter.find({ guildId: GUILD_ID, division, available: true }).lean().catch(() => []);
+  let best = null;
+  for (const u of units) {
+    const active = await CadCall.countDocuments({ guildId: GUILD_ID, assignedCharacterId: String(u._id), status: { $ne: 'closed' } }).catch(() => 0);
+    if (!best || active < best._active) best = { ...u, _active: active };
+  }
+  return best;
+}
+app.get('/api/cad/access', requireMember(), async (req, res) => {
+  const mgmt = await cadIsMgmt(req);
+  const divisionAccess = {};
+  for (const div of CAD_DIVISIONS) divisionAccess[div] = mgmt || await cadHasDivisionRole(req.userId, div);
+  const headsMap = await cadHeadsMap();
+  const headOf = Object.entries(headsMap).filter(([, id]) => id === req.userId).map(([d]) => d);
+  const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: 1 }).lean().catch(() => []);
+  res.json({ configured: true, hasAccess: mgmt || Object.values(divisionAccess).some(Boolean) || headOf.length > 0, isMgmt: mgmt, divisionAccess, headOf, heads: headsMap, characters: chars.map(cadPublicChar) });
+});
+app.get('/api/cad/codes', requireMember(), async (req, res) => {
+  res.json({ codes: CAD_CODES, callTypes: CAD_CALL_TYPES, divisions: CAD_DIVISION_LABELS, statuses: CAD_STATUS_LABELS });
+});
+app.post('/api/cad/characters', requireMember(), async (req, res) => {
+  const { division, name, callsign, pin } = req.body || {};
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Pick a division.' });
+  if (!(await cadGateDivision(req, res, division))) return;
+  try {
+    if (!String(name || '').trim()) return res.status(400).json({ error: 'Character name is required.' });
+    if (!String(callsign || '').trim()) return res.status(400).json({ error: 'Callsign / unit number is required.' });
+    if (!/^\d{4,8}$/.test(String(pin || ''))) return res.status(400).json({ error: 'PIN must be 4-8 digits.' });
+    const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId });
+    if (mine >= 3) return res.status(400).json({ error: 'Maximum of 3 CAD characters per person.' });
+    const cs = String(callsign).trim().toUpperCase().slice(0, 20);
+    const dupe = await CadCharacter.findOne({ guildId: GUILD_ID, division, callsign: cs });
+    if (dupe) return res.status(409).json({ error: `Callsign ${cs} is already taken in ${CAD_DIVISION_LABELS[division]}.` });
+    const ch = await CadCharacter.create({ guildId: GUILD_ID, discordId: req.userId, division, name: String(name).trim().slice(0, 60), callsign: cs, pinHash: cadHashPin(String(pin)), available: false, createdAt: new Date() });
+    res.status(201).json({ success: true, character: cadPublicChar(ch.toObject()) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/cad/characters/:id', requireMember(), async (req, res) => {
+  const ch = await CadCharacter.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+  if (!ch) return res.status(404).json({ error: 'Character not found' });
+  if (ch.discordId !== req.userId && !(await cadIsMgmt(req))) return res.status(403).json({ error: 'Not your character' });
+  await CadCharacter.deleteOne({ _id: ch._id });
+  res.json({ success: true });
+});
+app.post('/api/cad/character/login', requireMember(), async (req, res) => {
+  const { characterId, pin } = req.body || {};
+  const ch = await CadCharacter.findOne({ _id: characterId, guildId: GUILD_ID, discordId: req.userId }).lean().catch(() => null);
+  if (!(await cadGateDivision(req, res, ch?.division))) return;
+  if (!ch || !cadVerifyPin(String(pin || ''), ch.pinHash)) return res.status(401).json({ error: 'Wrong PIN or character not found.' });
+  const token = jwt.sign({ cid: String(ch._id), div: ch.division, sub: req.userId, type: 'cad' }, process.env.JWT_SECRET, { expiresIn: '12h' });
+  res.json({ success: true, token, character: cadPublicChar(ch) });
+});
+app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    const { callType, type, location, description, priority, division } = req.body || {};
+    const typeName = String(callType || type || 'Other').trim().slice(0, 80) || 'Other';
+    const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
+    let div = known?.division || (CAD_DIVISIONS.includes(division) && division !== 'civ' ? division : null) || cadClassifyDivision(`${typeName} ${description || ''}`);
+    if (ch.division !== 'civ') div = ch.division;
+    const call = await CadCall.create({
+      guildId: GUILD_ID, division: div, type: typeName, code10: known?.code10 || null,
+      location: String(location || '').trim().slice(0, 180) || 'Not provided',
+      description: String(description || '').trim().slice(0, 1000),
+      priority: cadSuggestPriority(`${typeName} ${description || ''} ${location || ''}`, priority),
+      status: 'pending', source: ch.division === 'civ' ? 'civilian' : 'manual',
+      createdByCharacterId: String(ch._id), createdByName: `${ch.callsign} · ${ch.name}`,
+      timeline: [{ at: new Date(), by: `${ch.callsign} · ${ch.name}`, text: `Call created (${CAD_STATUS_LABELS.pending})` }],
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    // AI Dispatch: auto-assign the least-busy available unit.
+    let aiAssigned = null;
+    const unit = await cadLeastBusyUnit(div);
+    if (unit) {
+      await CadCall.updateOne({ _id: call._id }, { $set: { assignedCharacterId: String(unit._id), assignedCallsign: unit.callsign, assignedName: unit.name, status: 'dispatched', updatedAt: new Date() } });
+      await cadTimeline(call._id, 'AI Dispatch', `Auto-assigned ${unit.callsign} · ${unit.name} (least-busy available ${CAD_DIVISION_LABELS[div]} unit)`);
+      aiAssigned = unit.callsign;
+    }
+    const out = await CadCall.findById(call._id).lean();
+    res.status(201).json({ success: true, call: out, aiAssigned });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/calls', requireMember(), async (req, res) => {
+  try {
+    const mgmt = await cadIsMgmt(req);
+    const mine = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).select('division _id').lean().catch(() => []);
+    const myDivs = new Set(mine.map((c) => c.division));
+    const heads = await cadHeadsMap();
+    const headDivs = Object.entries(heads).filter(([, id]) => id === req.userId).map(([d]) => d);
+    const isHeadDiv = (d) => headDivs.includes(d);
+    const filter = { guildId: GUILD_ID };
+    if (req.query.mine === '1') {
+      filter.createdByCharacterId = { $in: mine.map((c) => String(c._id)) };
+    } else if (req.query.division) {
+      const div = String(req.query.division);
+      if (!CAD_DIVISIONS.includes(div) || div === 'civ') return res.status(400).json({ error: 'Invalid division board.' });
+      if (!mgmt && !myDivs.has(div) && !isHeadDiv(div)) return res.status(403).json({ error: `You have no ${CAD_DIVISION_LABELS[div]} character on this board.` });
+      filter.division = div;
+      if (req.query.includeClosed !== '1') filter.status = { $ne: 'closed' };
+    } else if (!mgmt) {
+      filter.division = { $in: [...new Set([...myDivs, ...headDivs])].filter((d) => d !== 'civ') };
+    }
+    const calls = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ calls, isMgmt: mgmt, myDivisions: [...myDivs] });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
+  try {
+    const call = await CadCall.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!call) return res.status(404).json({ error: 'Call not found' });
+    const mgmt = await cadIsMgmt(req);
+    let ch = null;
+    const tok = req.headers['x-cad-token'];
+    if (tok) { try { const p = jwt.verify(tok, process.env.JWT_SECRET); if (p.type === 'cad') ch = await CadCharacter.findOne({ _id: p.cid, guildId: GUILD_ID }).lean(); } catch {} }
+    const heads = await cadHeadsMap();
+    const isHead = heads[call.division] === req.userId;
+    if (!mgmt && !ch && !isHead) return res.status(401).json({ error: 'Log your CAD character in first.' });
+    const sameDiv = !!ch && ch.division === call.division;
+    const isAssigned = !!ch && call.assignedCharacterId && String(ch._id) === String(call.assignedCharacterId);
+    if (!mgmt && !sameDiv && !isAssigned && !isHead) return res.status(403).json({ error: 'You cannot act on this call.' });
+    const by = ch ? `${ch.callsign} · ${ch.name}` : 'Management';
+    const { status, assignedCharacterId, note } = req.body || {};
+    const fields = {};
+    const pushes = [];
+    if (note && String(note).trim()) pushes.push({ at: new Date(), by, text: String(note).trim().slice(0, 1000) });
+    if (assignedCharacterId !== undefined) {
+      if (!mgmt && !sameDiv && !isHead) return res.status(403).json({ error: 'Only dispatch (management, department head) or same-division units can assign.' });
+      if (assignedCharacterId) {
+        const unit = await CadCharacter.findOne({ _id: assignedCharacterId, guildId: GUILD_ID, division: call.division }).lean().catch(() => null);
+        if (!unit) return res.status(400).json({ error: 'Unit not found on this division board.' });
+        fields.assignedCharacterId = String(unit._id); fields.assignedCallsign = unit.callsign; fields.assignedName = unit.name;
+        pushes.push({ at: new Date(), by, text: `Assigned ${unit.callsign} · ${unit.name}` });
+        if (call.status === 'pending') fields.status = 'dispatched';
+      } else {
+        fields.assignedCharacterId = null; fields.assignedCallsign = null; fields.assignedName = null;
+        pushes.push({ at: new Date(), by, text: 'Unassigned' });
+        if (call.status === 'dispatched') fields.status = 'pending';
+      }
+    }
+    if (status) {
+      if (!CAD_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+      if (status === 'dispatched' && !fields.assignedCharacterId && !call.assignedCharacterId) return res.status(400).json({ error: 'Assign a unit before dispatching.' });
+      fields.status = status;
+      if (status === 'closed') fields.closedAt = new Date();
+      pushes.push({ at: new Date(), by, text: `Status → ${CAD_STATUS_LABELS[status]}` });
+    }
+    fields.updatedAt = new Date();
+    const update = { $set: fields };
+    if (pushes.length) update.$push = { timeline: { $each: pushes } };
+    await CadCall.updateOne({ _id: call._id }, update);
+    const out = await CadCall.findById(call._id).lean();
+    res.json({ success: true, call: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not take calls.' });
+    const available = !!req.body?.available;
+    await CadCharacter.updateOne({ _id: ch._id }, { $set: { available } });
+    let autoAssigned = null;
+    if (available) {
+      const pending = await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean();
+      if (pending) {
+        await CadCall.updateOne({ _id: pending._id }, { $set: { assignedCharacterId: String(ch._id), assignedCallsign: ch.callsign, assignedName: ch.name, status: 'dispatched', updatedAt: new Date() } });
+        await cadTimeline(pending._id, 'AI Dispatch', `Auto-assigned ${ch.callsign} · ${ch.name} (just went available)`);
+        autoAssigned = pending._id.toString();
+      }
+    }
+    const out = await CadCharacter.findById(ch._id).lean();
+    res.json({ success: true, character: cadPublicChar(out), autoAssigned });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/units', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || '');
+    if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Invalid division.' });
+    const mgmt = await cadIsMgmt(req);
+    const heads = await cadHeadsMap();
+    if (!mgmt && heads[division] !== req.userId) {
+      const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division });
+      if (!mine) return res.status(403).json({ error: 'No character on this board.' });
+    }
+    const units = await CadCharacter.find({ guildId: GUILD_ID, division }).lean().catch(() => []);
+    const out = [];
+    for (const u of units) {
+      const active = await CadCall.countDocuments({ guildId: GUILD_ID, assignedCharacterId: String(u._id), status: { $ne: 'closed' } }).catch(() => 0);
+      out.push({ ...cadPublicChar(u), activeCalls: active });
+    }
+    out.sort((a, b) => (Number(b.available) - Number(a.available)) || (a.activeCalls - b.activeCalls));
+    res.json({ units: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── CAD ADMIN: department heads, ranks, roster ───
+app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
+  const mgmt = await cadIsMgmt(req);
+  const heads = await cadHeadsMap();
+  const headOf = Object.entries(heads).filter(([, id]) => id === req.userId).map(([d]) => d);
+  const headRows = [];
+  for (const div of CAD_DIVISIONS) {
+    const hid = heads[div] || null;
+    headRows.push({ division: div, discordId: hid, username: hid ? await cadResolveName(hid) : null });
+  }
+  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows });
+});
+app.post('/api/cad/admin/heads', requireMember(), async (req, res) => {
+  if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can assign department heads.' });
+  const { division, discordId } = req.body || {};
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Pick a division.' });
+  if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'Enter a valid Discord user ID.' });
+  const id = String(discordId);
+  await CadDeptHead.updateOne({ guildId: GUILD_ID, division }, { $set: { guildId: GUILD_ID, division, discordId: id, assignedBy: req.userId, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+  await writeAudit(req.userId, 'cad.head_assign', 'cad_dept_head', division, { discordId: id });
+  res.json({ success: true, head: { division, discordId: id, username: await cadResolveName(id) } });
+});
+app.delete('/api/cad/admin/heads/:division', requireMember(), async (req, res) => {
+  if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can remove department heads.' });
+  const division = String(req.params.division);
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
+  await CadDeptHead.deleteOne({ guildId: GUILD_ID, division });
+  await writeAudit(req.userId, 'cad.head_remove', 'cad_dept_head', division, {});
+  res.json({ success: true });
+});
+app.get('/api/cad/ranks', requireMember(), async (req, res) => {
+  const division = String(req.query.division || '');
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
+  const mgmt = await cadIsMgmt(req);
+  const hasChar = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division }).catch(() => 0);
+  if (!mgmt && !hasChar && !(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+  const ranks = await CadRank.find({ guildId: GUILD_ID, division }).sort({ level: 1, name: 1 }).lean();
+  res.json({ ranks });
+});
+app.post('/api/cad/ranks', requireMember(), async (req, res) => {
+  const { division, name, level } = req.body || {};
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Pick a division.' });
+  if (!(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'Only management or this department\'s head can manage ranks.' });
+  const nm = String(name || '').trim().slice(0, 60);
+  if (!nm) return res.status(400).json({ error: 'Rank name is required.' });
+  let lvl = parseInt(level, 10);
+  if (!Number.isFinite(lvl)) {
+    const top = await CadRank.findOne({ guildId: GUILD_ID, division }).sort({ level: -1 }).lean().catch(() => null);
+    lvl = (top?.level ?? 0) + 1;
+  }
+  lvl = Math.min(999, Math.max(0, lvl));
+  const rank = await CadRank.create({ guildId: GUILD_ID, division, name: nm, level: lvl, createdAt: new Date() });
+  await writeAudit(req.userId, 'cad.rank_create', 'cad_rank', String(rank._id), { division, name: nm, level: lvl });
+  res.status(201).json({ success: true, rank });
+});
+app.patch('/api/cad/ranks/:id', requireMember(), async (req, res) => {
+  const rank = await CadRank.findOne({ _id: req.params.id, guildId: GUILD_ID });
+  if (!rank) return res.status(404).json({ error: 'Rank not found' });
+  if (!(await cadCanManageDivision(req, rank.division))) return res.status(403).json({ error: 'Only management or this department\'s head can manage ranks.' });
+  const fields = {};
+  if (typeof req.body?.name === 'string' && req.body.name.trim()) fields.name = req.body.name.trim().slice(0, 60);
+  const lvl = parseInt(req.body?.level, 10);
+  if (Number.isFinite(lvl)) fields.level = Math.min(999, Math.max(0, lvl));
+  if (!Object.keys(fields).length) return res.status(400).json({ error: 'Nothing to update.' });
+  await CadRank.updateOne({ _id: rank._id }, { $set: fields });
+  if (fields.name) await CadRosterEntry.updateMany({ guildId: GUILD_ID, rankId: String(rank._id) }, { $set: { rankName: fields.name } }).catch(() => null);
+  await writeAudit(req.userId, 'cad.rank_update', 'cad_rank', String(rank._id), fields);
+  res.json({ success: true, rank: await CadRank.findById(rank._id).lean() });
+});
+app.delete('/api/cad/ranks/:id', requireMember(), async (req, res) => {
+  const rank = await CadRank.findOne({ _id: req.params.id, guildId: GUILD_ID });
+  if (!rank) return res.status(404).json({ error: 'Rank not found' });
+  if (!(await cadCanManageDivision(req, rank.division))) return res.status(403).json({ error: 'Only management or this department\'s head can manage ranks.' });
+  await CadRank.deleteOne({ _id: rank._id });
+  await CadRosterEntry.updateMany({ guildId: GUILD_ID, rankId: String(rank._id) }, { $set: { rankId: null, rankName: null } }).catch(() => null);
+  await writeAudit(req.userId, 'cad.rank_delete', 'cad_rank', String(rank._id), { division: rank.division, name: rank.name });
+  res.json({ success: true });
+});
+app.get('/api/cad/roster', requireMember(), async (req, res) => {
+  const division = String(req.query.division || '');
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
+  if (!(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'Only management or this department\'s head can view the roster.' });
+  const entries = await CadRosterEntry.find({ guildId: GUILD_ID, division }).sort({ createdAt: 1 }).lean();
+  const nameCache = new Map();
+  const out = [];
+  for (const e of entries) out.push(await cadEnrichEntry(e, nameCache));
+  res.json({ entries: out });
+});
+app.post('/api/cad/roster', requireMember(), async (req, res) => {
+  try {
+    const { discordId, division, rankId, status, notes, characterId } = req.body || {};
+    if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Pick a division.' });
+    if (!(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'Only management or this department\'s head can manage the roster.' });
+    if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'Enter a valid Discord user ID.' });
+    const personId = String(discordId);
+    const dup = await CadRosterEntry.findOne({ guildId: GUILD_ID, discordId: personId, division });
+    if (dup) return res.status(409).json({ error: 'This person is already on this division\'s roster.' });
+    let rank = null;
+    if (rankId) { rank = await CadRank.findOne({ _id: rankId, guildId: GUILD_ID, division }).lean().catch(() => null); if (!rank) return res.status(400).json({ error: 'Rank not found on this division.' }); }
+    let ch = null;
+    if (characterId) ch = await CadCharacter.findOne({ _id: characterId, guildId: GUILD_ID, discordId: personId }).lean().catch(() => null);
+    if (!ch) ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: personId, division }).lean().catch(() => null);
+    const entry = await CadRosterEntry.create({
+      guildId: GUILD_ID, discordId: personId, division,
+      rankId: rank ? String(rank._id) : null, rankName: rank?.name || null,
+      status: CAD_ROSTER_STATUSES.includes(status) ? status : 'active',
+      notes: String(notes || '').trim().slice(0, 500) || null,
+      characterId: ch ? String(ch._id) : null,
+      createdBy: req.userId, createdAt: new Date(), updatedAt: new Date(),
+    });
+    await writeAudit(req.userId, 'cad.roster_add', 'cad_roster', String(entry._id), { discordId: personId, division });
+    res.status(201).json({ success: true, entry: await cadEnrichEntry(entry.toObject(), new Map()) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/roster/:id', requireMember(), async (req, res) => {
+  try {
+    const entry = await CadRosterEntry.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!entry) return res.status(404).json({ error: 'Roster entry not found' });
+    const { rankId, status, division: newDiv, notes } = req.body || {};
+    const targetDiv = newDiv && CAD_DIVISIONS.includes(newDiv) ? newDiv : entry.division;
+    const okSource = await cadCanManageDivision(req, entry.division);
+    const okTarget = targetDiv === entry.division || await cadCanManageDivision(req, targetDiv);
+    if (!okSource && !okTarget) return res.status(403).json({ error: 'Only management or this department\'s head can manage the roster.' });
+    const fields = { updatedAt: new Date() };
+    if (targetDiv !== entry.division) {
+      const dup = await CadRosterEntry.findOne({ guildId: GUILD_ID, discordId: entry.discordId, division: targetDiv, _id: { $ne: entry._id } });
+      if (dup) return res.status(409).json({ error: 'This person already has a roster entry on the target division.' });
+      fields.division = targetDiv;
+      const ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: entry.discordId, division: targetDiv }).lean().catch(() => null);
+      fields.characterId = ch ? String(ch._id) : null;
+      fields.rankId = null; fields.rankName = null;
+    }
+    if (rankId !== undefined) {
+      if (rankId) {
+        const rank = await CadRank.findOne({ _id: rankId, guildId: GUILD_ID, division: fields.division || entry.division }).lean().catch(() => null);
+        if (!rank) return res.status(400).json({ error: 'Rank not found on this division.' });
+        fields.rankId = String(rank._id); fields.rankName = rank.name;
+      } else { fields.rankId = null; fields.rankName = null; }
+    }
+    if (status !== undefined) {
+      if (!CAD_ROSTER_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid roster status.' });
+      fields.status = status;
+    }
+    if (typeof notes === 'string') fields.notes = notes.trim().slice(0, 500) || null;
+    const fromDiv = entry.division;
+    await CadRosterEntry.updateOne({ _id: entry._id }, { $set: fields });
+    await writeAudit(req.userId, 'cad.roster_update', 'cad_roster', String(entry._id), { discordId: entry.discordId, from: fromDiv, to: fields.division || fromDiv, ...fields });
+    const out = await CadRosterEntry.findById(entry._id).lean();
+    res.json({ success: true, entry: await cadEnrichEntry(out, new Map()) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/cad/roster/:id', requireMember(), async (req, res) => {
+  const entry = await CadRosterEntry.findOne({ _id: req.params.id, guildId: GUILD_ID });
+  if (!entry) return res.status(404).json({ error: 'Roster entry not found' });
+  if (!(await cadCanManageDivision(req, entry.division))) return res.status(403).json({ error: 'Only management or this department\'s head can manage the roster.' });
+  await CadRosterEntry.deleteOne({ _id: entry._id });
+  await writeAudit(req.userId, 'cad.roster_remove', 'cad_roster', String(entry._id), { discordId: entry.discordId, division: entry.division });
+  res.json({ success: true });
+});
+
+// ER:LC emergency-call sync (poll). GET endpoints work from the API host
+// (only the command endpoint is IP-allowlisted). Set CAD_ERLC_SYNC=0 to
+// disable. Calls that vanish from ER:LC auto-close here.
+async function syncErllcCadCalls() {
+  if (process.env.CAD_ERLC_SYNC === '0') return;
+  const key = await resolveErlcApiKey().catch(() => null);
+  if (!key) return;
+  const r = await fetch('https://api.erlc.gg/v2/server?EmergencyCalls=true', { headers: { 'server-key': key } }).catch(() => null);
+  if (!r || !r.ok) return;
+  const data = await r.json().catch(() => ({}));
+  const erlcCalls = Array.isArray(data.EmergencyCalls) ? data.EmergencyCalls : [];
+  const seen = new Set();
+  for (const c of erlcCalls) {
+    const num = String(c.CallNumber ?? '');
+    if (!num) continue;
+    seen.add(num);
+    const erlcKey = `erlc-${num}-${c.StartedAt}`;
+    const existing = await CadCall.findOne({ erlcKey }).lean().catch(() => null);
+    if (existing) continue;
+    const team = String(c.Team || '');
+    const div = /(fire|ems|medic|ambulance)/i.test(team) ? 'fd' : /(dot|tow|transport)/i.test(team) ? 'dot' : 'le';
+    const started = c.StartedAt ? new Date(Number(c.StartedAt) * 1000) : new Date();
+    await CadCall.create({
+      guildId: GUILD_ID, division: div, type: String(c.Description || 'ER:LC Emergency Call').slice(0, 80),
+      code10: null, location: String(c.PositionDescriptor || '').slice(0, 180) || 'ER:LC map', description: `ER:LC call #${num} · Team: ${team}`,
+      priority: 2, status: 'pending', source: 'erlc', erlcCallNumber: num, erlcKey,
+      createdByName: 'ER:LC', timeline: [{ at: new Date(), by: 'ER:LC', text: `Imported ER:LC call #${num}` }],
+      createdAt: isNaN(started.getTime()) ? new Date() : started, updatedAt: new Date(),
+    }).catch(() => null);
+  }
+  const open = await CadCall.find({ guildId: GUILD_ID, source: 'erlc', status: { $ne: 'closed' } }).lean().catch(() => []);
+  for (const oc of open) {
+    if (!seen.has(String(oc.erlcCallNumber))) {
+      await CadCall.updateOne({ _id: oc._id }, { $set: { status: 'closed', closedAt: new Date(), updatedAt: new Date() }, $push: { timeline: { at: new Date(), by: 'ER:LC', text: 'Cleared in ER:LC — auto-closed' } } }).catch(() => null);
+    }
+  }
+}
+setInterval(() => { syncErllcCadCalls().catch(() => null); }, 30000);
+setTimeout(() => { syncErllcCadCalls().catch(() => null); }, 8000);
 
 // Review Queue: pending count + oldest-pending age for every
 // human-reviewed queue, so nothing rots unnoticed. Overdue = the
