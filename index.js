@@ -93,11 +93,32 @@ async function fetchErlcStatus() {
   const d = JSON.parse(rawText);
   // ER:LC v2 returns player OBJECTS ({ Player, RobloxId, DiscordId, Team });
   // v1 returned "username:id" strings. Handle both shapes.
-  const parse = (arr) => (arr || []).map((p) => {
+  // Normalise whatever shape comes back: arrays (normal), a wrapping
+  // {Players:[...]} object, a username->entry map, or a bare array body.
+  // (A non-array slip-through here previously crashed the player list.)
+  const asArray = (v, key) => {
+    if (Array.isArray(v)) return v;
+    if (v && typeof v === 'object') {
+      if (Array.isArray(v[key])) return v[key];
+      if (Array.isArray(v[key.toLowerCase()])) return v[key.toLowerCase()];
+      const entries = Object.entries(v);
+      if (entries.length && entries.every(([, x]) => x && typeof x === 'object')) {
+        console.warn(`[ERLC] ${key} arrived as an object map — normalising ${entries.length} entries.`);
+        return entries.map(([k, val]) => ({ Player: val.Player || val.Username || val.username || k, ...val }));
+      }
+      console.warn(`[ERLC] Unexpected ${key} shape:`, JSON.stringify(v).slice(0, 200));
+    }
+    return [];
+  };
+  const root = Array.isArray(d) ? { Players: d } : (d || {});
+  const playersArr = asArray(root.Players ?? root.players ?? root.data?.Players, 'Players');
+  const queueArr = asArray(root.Queue ?? root.queue ?? root.data?.Queue, 'Queue');
+  const staffArr = asArray(root.Staff ?? root.staff ?? root.data?.Staff, 'Staff');
+  const parse = (arr) => asArray(arr, 'Players').map((p) => {
     if (p && typeof p === 'object') {
-      const rid = p.RobloxId ?? p.robloxId ?? p.UserId ?? p.Id ?? p.id;
+      const rid = p.RobloxId ?? p.robloxId ?? p.UserId ?? p.userId ?? p.Id ?? p.id;
       return {
-        username: p.Player || p.Username || p.username || p.Name || 'Unknown',
+        username: p.Player || p.player || p.Username || p.username || p.Name || p.name || 'Unknown',
         robloxId: rid !== undefined && rid !== null && rid !== '' ? String(rid) : undefined,
         discordId: p.DiscordId || p.discordId || undefined,
         team: p.Team || p.team || undefined,
@@ -107,17 +128,17 @@ async function fetchErlcStatus() {
     return { username: u, robloxId: i || undefined };
   });
   return {
-    players: (d.Players || []).length,
-    queue: (d.Queue || []).length,
-    staff: (d.Staff || []).length,
-    maxPlayers: d.MaxPlayers || 40,
-    joinCode: d.JoinKey || 'N/A',
+    players: playersArr.length,
+    queue: queueArr.length,
+    staff: staffArr.length,
+    maxPlayers: root.MaxPlayers || root.maxPlayers || 40,
+    joinCode: root.JoinKey || root.joinKey || 'N/A',
     // A live-but-empty server still responds with a JoinKey — don't report
     // it Offline just because nobody is in-game right now.
-    isOnline: (d.Players || []).length > 0 || !!d.JoinKey,
-    playerList: parse(d.Players),
-    queueList: parse(d.Queue),
-    staffList: parse(d.Staff),
+    isOnline: playersArr.length > 0 || !!(root.JoinKey || root.joinKey),
+    playerList: parse(playersArr),
+    queueList: parse(queueArr),
+    staffList: parse(staffArr),
   };
 }
 
@@ -508,7 +529,7 @@ app.get('/api/management/loa', requireRole(MGMT_ROLES), async (req, res) => {
 // footer, buttons removed. Returns true when the edit landed; throws on
 // Discord errors so callers can surface requestMessageUpdated=false.
 async function updateLoaRequestMessage(loa) {
-  if (!loa.requestChannelId || !loa.requestMessageId) return false;
+  if (!loa.requestChannelId) return false;
   const fmt = (d) => { const t = Math.floor(new Date(d).getTime() / 1000); return `<t:${t}:F> (<t:${t}:R>)`; };
   const label = loa.forceEndReason ? 'Force Ended' : loa.status === 'approved' ? 'Approved' : loa.status === 'denied' ? 'Denied' : loa.status === 'cancelled' ? 'Cancelled by requester' : 'Reviewed';
   const suffix = loa.denyReason || loa.forceEndReason;
@@ -520,10 +541,30 @@ async function updateLoaRequestMessage(loa) {
       { type: 10, content: `-# **${label}** by <@${loa.reviewerId}>${suffix ? ` — ${suffix}` : ''}` },
     ],
   };
-  await discordRest('PATCH', `/channels/${loa.requestChannelId}/messages/${loa.requestMessageId}`, {
-    components: [container], allowed_mentions: { parse: [] },
-  });
-  return true;
+  const body = { components: [container], allowed_mentions: { parse: [] } };
+  if (loa.requestMessageId) {
+    try {
+      await discordRest('PATCH', `/channels/${loa.requestChannelId}/messages/${loa.requestMessageId}`, body);
+      return true;
+    } catch (e) {
+      if (!/→\s*404\b/.test(e.message || '')) {
+        console.error('LOA message update failed:', e.message);
+        return false;
+      }
+      // Request message was deleted in Discord — fall through and
+      // re-post a fresh resolved copy so the decision still lands and
+      // approve/deny can never be blocked by a missing message.
+    }
+  }
+  try {
+    const sent = await discordRest('POST', `/channels/${loa.requestChannelId}/messages`, body);
+    if (sent?.id) {
+      loa.requestMessageId = sent.id;
+      await loa.save().catch(() => null);
+      return true;
+    }
+  } catch (e) { console.error('LOA message re-post failed:', e.message); }
+  return false;
 }
 
 app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req, res) => {
@@ -536,7 +577,7 @@ app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req,
   try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA approve message update failed:', e.message); }
 
   await addRole(loa.discordId, ROLES.LOA, 'Approved LOA via Dashboard').catch(err => console.error('addRole LOA:', err.message));
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}\n\nYou're exempt from shift quota and can't clock into a shift while this is active.`))] });
+  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}\n\nYou're exempt from shift quota and can't clock into a shift while this is active.`))] }).catch(() => null);
   await writeAudit(req.userId, 'loa.approve', 'loa', loa._id.toString(), { staffId: loa.discordId });
   res.json({ success: true, loa, requestMessageUpdated });
 });
@@ -550,7 +591,7 @@ app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, re
   let requestMessageUpdated = false;
   try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA deny message update failed:', e.message); }
 
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:xmark:1482372774684000306> LOA Denied\nDenied by <@${req.userId}>.${loa.denyReason ? `\n\n> **Reason:** ${loa.denyReason}` : ''}`))] });
+  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:xmark:1482372774684000306> LOA Denied\nDenied by <@${req.userId}>.${loa.denyReason ? `\n\n> **Reason:** ${loa.denyReason}` : ''}`))] }).catch(() => null);
   await writeAudit(req.userId, 'loa.deny', 'loa', loa._id.toString(), { staffId: loa.discordId, denyReason: loa.denyReason });
   res.json({ success: true, loa, requestMessageUpdated });
 });
