@@ -2596,6 +2596,44 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Discord Staff: user lookup — one card with everything staff need before
+// deciding an appeal or acting: Discord account + membership/roles, bot
+// mod-case history, prior appeals, ticket-blacklist and active ER:LC ban.
+app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
+  try {
+    const userId = String(req.query.userId || '').trim().replace(/^<@!?/, '').replace(/>$/, '').trim();
+    if (!/^\d{17,20}$/.test(userId)) return res.status(400).json({ error: 'Enter a valid Discord user ID (or paste a mention like <@123...>).' });
+    const [me, member, modCases, appealRows, blacklist, verification] = await Promise.all([
+      fetchDiscordUserById(userId).catch(() => null),
+      discordRest('GET', `/guilds/${GUILD_ID}/members/${userId}`).catch(() => null),
+      ModCase.find({ guildId: GUILD_ID, userId }).sort({ timestamp: -1 }).limit(25).select('caseId action reason moderatorId timestamp').lean().catch(() => []),
+      Appeal.find({ discordId: userId }).sort({ createdAt: -1 }).limit(10).select('type status caseNumber createdAt reviewedAt').lean().catch(() => []),
+      TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId }, { discordId: userId }] }).lean().catch(() => null),
+      Verification.findOne({ guildId: GUILD_ID, discordId: userId }).select('robloxId robloxUsername').lean().catch(() => null),
+    ]);
+    let roleNames = [];
+    if (member && Array.isArray(member.roles) && member.roles.length) {
+      const rolesMap = await guildRolesMap().catch(() => new Map());
+      roleNames = member.roles.map((id) => rolesMap.get(id)?.name).filter(Boolean);
+    }
+    let erlcBans = [];
+    if (verification?.robloxUsername) {
+      erlcBans = await ErlcPunishment.find({ guildId: GUILD_ID, type: 'ban', status: 'active', robloxUsername: new RegExp(`^${escapeRegExp(String(verification.robloxUsername).trim())}$`, 'i') }).select('punishmentId reason loggedById timestamp').lean().catch(() => []);
+    }
+    res.json({
+      userId,
+      accountCreatedAt: snowflakeCreatedAt(userId),
+      user: me ? { username: me.username || null, globalName: me.global_name || null, avatar: me.avatar || null, bot: !!me.bot } : null,
+      member: member ? { inGuild: true, joinedAt: member.joined_at || null, roleNames } : { inGuild: false },
+      modCases: (modCases || []).map((c) => ({ caseId: c.caseId, action: c.action, reason: c.reason || '', moderatorId: c.moderatorId || null, timestamp: c.timestamp || null })),
+      appeals: (appealRows || []).map((a) => ({ _id: String(a._id), type: a.type, status: a.status, caseNumber: a.caseNumber || null, createdAt: a.createdAt || null, reviewedAt: a.reviewedAt || null })),
+      blacklist: blacklist ? { reason: blacklist.reason || null, blacklistedBy: blacklist.blacklistedBy || null, at: blacklist.createdAt || blacklist.blacklistedAt || null } : null,
+      verification: verification ? { robloxId: verification.robloxId || null, robloxUsername: verification.robloxUsername || null } : null,
+      erlcBans: (erlcBans || []).map((b) => ({ punishmentId: b.punishmentId, reason: b.reason || '', loggedById: b.loggedById || null, timestamp: b.timestamp || null })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── CAD (Computer Aided Dispatch) ───
 // One system, four boards: Law Enforcement, Fire/EMS, DOT, Civilian.
 // Access = Discord login + that division's CAD whitelist role(s)
@@ -2686,6 +2724,12 @@ const CAD_CALL_TYPES = [
   { type: 'Road Hazard / Weather Report', division: 'dot', code10: '10-13' },
   { type: 'Other', division: 'le', code10: null },
 ];
+// "Paris" was removed from CAD places entirely: scrub it from call
+// locations on the way in and out so datalist picks / old calls never show it.
+function cadCleanLocation(loc) {
+  const s = String(loc || '').slice(0, 180).replace(/\bParis\b/gi, '').replace(/\s{2,}/g, ' ').replace(/,\s*,/g, ',').replace(/^[\s,·\-]+|[\s,·\-]+$/g, '').trim();
+  return s || 'Unknown location';
+}
 function cadHashPin(pin) {
   const salt = crypto.randomBytes(8).toString('hex');
   return `${salt}:${crypto.scryptSync(String(pin), salt, 32).toString('hex')}`;
@@ -2873,7 +2917,7 @@ app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
     if (ch.division !== 'civ') div = ch.division;
     const call = await CadCall.create({
       guildId: GUILD_ID, division: div, type: typeName, code10: known?.code10 || null,
-      location: String(location || '').trim().slice(0, 180) || 'Not provided',
+      location: String(location || '').trim() ? cadCleanLocation(location) : 'Not provided',
       description: String(description || '').trim().slice(0, 1000),
       priority: cadSuggestPriority(`${typeName} ${description || ''} ${location || ''}`, priority),
       status: 'pending', subjectName: String(req.body?.subjectName || '').trim().slice(0, 80) || null, source: ch.division === 'civ' ? 'civilian' : 'manual',
@@ -2932,7 +2976,8 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
     } else if (!mgmt) {
       filter.division = { $in: [...new Set([...myDivs, ...headDivs, ...dispDivs])].filter((d) => d !== 'civ') };
     }
-    const calls = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    const callsRaw = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    const calls = callsRaw.map((c) => ({ ...c, location: cadCleanLocation(c.location) }));
     res.json({ calls, isMgmt: mgmt, myDivisions: [...myDivs] });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -3266,7 +3311,7 @@ app.post('/api/cad/radio/call', requireMember(), async (req, res) => {
     const div = known?.division && known.division !== 'civ' ? division : division;
     const call = await CadCall.create({
       guildId: GUILD_ID, division: div, type: typeName, code10: known?.code10 || code10 || null,
-      location: String(location || '').trim().slice(0, 180) || 'Not provided',
+      location: String(location || '').trim() ? cadCleanLocation(location) : 'Not provided',
       description: String(description || '').trim().slice(0, 1000),
       priority: cadSuggestPriority(`${typeName} ${description || ''} ${location || ''}`, priority),
       status: 'pending', source: 'manual',
@@ -3403,7 +3448,7 @@ async function syncErllcCadCalls() {
     const started = c.StartedAt ? new Date(Number(c.StartedAt) * 1000) : new Date();
     await CadCall.create({
       guildId: GUILD_ID, division: div, type: String(c.Description || 'ER:LC Emergency Call').slice(0, 80),
-      code10: null, location: String(c.PositionDescriptor || '').slice(0, 180) || 'ER:LC map', description: `ER:LC call #${num} · Team: ${team}`,
+      code10: null, location: cadCleanLocation(c.PositionDescriptor || ''), description: `ER:LC call #${num} · Team: ${team}`,
       priority: 2, status: 'pending', source: 'erlc', erlcCallNumber: num, erlcKey,
       createdByName: 'ER:LC', timeline: [{ at: new Date(), by: 'ER:LC', text: `Imported ER:LC call #${num}` }],
       createdAt: isNaN(started.getTime()) ? new Date() : started, updatedAt: new Date(),
