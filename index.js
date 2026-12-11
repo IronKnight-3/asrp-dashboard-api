@@ -475,7 +475,19 @@ function finalizeShiftDoc(shift, now, extra = {}) {
   return shift;
 }
 async function getOpenShifts(discordId) {
-  return Shift.find({ guildId: GUILD_ID, discordId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
+  // Match BOTH id field spellings (some older/bot-created docs carry the
+  // user in `userId`, not `discordId`) and tolerate a missing guildId on
+  // legacy docs. A strict guildId+discordId query misses those docs
+  // entirely — they still show in the guild-wide On Duty list, but End
+  // can never find them, which is exactly the “stuck on duty” symptom.
+  const id = String(discordId);
+  return Shift.find({
+    status: { $in: ['active', 'break'] },
+    $and: [
+      { $or: [{ discordId: id }, { userId: id }] },
+      { $or: [{ guildId: GUILD_ID }, { guildId: { $exists: false } }, { guildId: null }] },
+    ],
+  }).sort({ startedAt: -1 });
 }
 async function endOpenShiftDocs(discordId, { keepId = null, keepNewest = false, extra = {} } = {}) {
   const open = await getOpenShifts(discordId);
@@ -489,13 +501,22 @@ async function endOpenShiftDocs(discordId, { keepId = null, keepNewest = false, 
     ended.push(s);
   }
   for (const s of ended) await s.save();
-  return { open, kept: open.find((s) => !ended.includes(s)) || null, ended };
+  const kept = open.find((s) => !ended.includes(s)) || null;
+  if (kept) {
+    // Heal legacy field shapes on the surviving doc so every strict
+    // query finds it from now on.
+    let healed = false;
+    if (!kept.discordId && (kept.userId || discordId)) { kept.discordId = String(kept.userId || discordId); healed = true; }
+    if (!kept.guildId) { kept.guildId = GUILD_ID; healed = true; }
+    if (healed) await kept.save().catch(() => null);
+  }
+  return { open, kept, ended };
 }
 app.get('/api/staff/shift/me', requireRole(STAFF_ROLES), async (req, res) => {
   // Self-heal duplicates on read: keep only the newest open shift.
   let shift = null;
   try { ({ kept: shift } = await endOpenShiftDocs(req.userId, { keepNewest: true })); }
-  catch { shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }); }
+  catch { const open = await getOpenShifts(req.userId).catch(() => []); shift = open[0] || null; }
   res.json({ shift });
 });
 
@@ -520,9 +541,10 @@ app.post('/api/staff/shift/start', requireRole(STAFF_ROLES), async (req, res) =>
 });
 
 app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) => {
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'active' }).sort({ startedAt: -1 });
+  const shift = (await getOpenShifts(req.userId).catch(() => [])).find((s) => s.status === 'active') || null;
   if (!shift) return res.status(400).json({ error: 'No active shift' });
   await endOpenShiftDocs(req.userId, { keepId: shift._id }).catch(() => null);
+  if (!shift.discordId) shift.discordId = req.userId;
   shift.status = 'break'; shift.breakStartedAt = new Date(); await shift.save();
   try {
     await addRole(req.userId, ROLES.ON_BREAK, 'Shift break via Dashboard');
@@ -533,9 +555,10 @@ app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) =>
 });
 
 app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) => {
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'break' }).sort({ startedAt: -1 });
+  const shift = (await getOpenShifts(req.userId).catch(() => [])).find((s) => s.status === 'break') || null;
   if (!shift) return res.status(400).json({ error: 'Not on break' });
   await endOpenShiftDocs(req.userId, { keepId: shift._id }).catch(() => null);
+  if (!shift.discordId) shift.discordId = req.userId;
   // breakStartedAt can be missing on shifts created by the bot — guard it.
   shift.totalBreakMs = (shift.totalBreakMs || 0) + (shift.breakStartedAt ? (Date.now() - new Date(shift.breakStartedAt).getTime()) : 0);
   shift.breakStartedAt = null; shift.status = 'active'; await shift.save();
@@ -550,6 +573,7 @@ app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) =
 app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
   // End ALL of this user's open shifts (duplicates included) — ending
   // just the newest one is what left people stuck “on duty” forever.
+  try {
   const { ended } = await endOpenShiftDocs(req.userId, {});
   if (!ended.length) return res.status(400).json({ error: 'No active shift' });
   const shift = ended[0];
@@ -563,7 +587,9 @@ app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
   else if (mins > 0) dur = `${mins}m ${secs}s`;
   else dur = `${secs}s`;
   await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'end', [`> **Duration:** ${dur}`])] });
-  res.json({ success: true, shift });
+  const remaining = await getOpenShifts(req.userId).catch(() => []);
+  res.json({ success: true, shift, remainingOpen: remaining.length });
+  } catch (e) { console.error('[Shift] end failed:', e.message); res.status(500).json({ error: `Could not end shift: ${e.message}` }); }
 });
 
 // Personal weekly quota progress (Staff Panel progress bar). Mirrors the
@@ -1197,7 +1223,7 @@ app.get('/api/shifts/on-duty', requireRole(STAFF_ROLES), async (req, res) => {
       const uid = s.discordId || s.userId;
       if (!uid) continue;
       if (_seenUsers.has(uid)) { finalizeShiftDoc(s, _now); await s.save().catch(() => null); }
-      else _seenUsers.add(uid);
+      else { _seenUsers.add(uid); if (!s.discordId || !s.guildId) { s.discordId = s.discordId || uid; s.guildId = s.guildId || GUILD_ID; await s.save().catch(() => null); } }
     }
     const shifts = rawShifts.filter((s) => s.status !== 'ended').map((s) => s.toObject());
     const enriched = await Promise.all(shifts.map(async (sh) => {
