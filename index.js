@@ -3226,9 +3226,11 @@ const APPLICATION_QUESTIONS_API = {
     { key: 'requirements', label: 'If a server does not meet our requirements, what would you do?' },
   ],
 };
-const APPLICATION_RESULT_TOP = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574951362920591/Arkansas-results.png?ex=6b0d6b57&is=6b0c19d7&hm=03d3100aea6b9b1e7d4a38b6badb2423306d5af9e4e4ef9ec2bf9695ded52c52&';
-const APPLICATION_TOP_BANNER = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574950536515824/Arkansas-application.png?ex=6b0d6b57&is=6b0c19d7&hm=bebed77999d90ee0af350c05337eff9d5f8479bac8c5244783ce69b776b999c2&';
-const FOOTER_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
+// Non-expiring imgbb direct links (Discord CDN attachment URLs are signed
+// and expire — the old defaults broke application banners). Env overrides win.
+const APPLICATION_RESULT_TOP = process.env.APPLICATION_RESULT_TOP_URL || 'https://i.ibb.co/wFRtRH4p/Arkansas-results.png';
+const APPLICATION_TOP_BANNER = process.env.APPLICATION_TOP_BANNER_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574950536515824/Arkansas-application.png?ex=6b0d6b57&is=6b0c19d7&hm=bebed77999d90ee0af350c05337eff9d5f8479bac8c5244783ce69b776b999c2&';
+const FOOTER_BANNER_URL = process.env.FOOTER_BANNER_URL || 'https://i.ibb.co/m5zMgn6K/Arkansas-footer.png';
 
 async function buildApplicationResultContainerApi({ approved, applicantId, reviewerId, typeLabel }) {
   const body = approved
