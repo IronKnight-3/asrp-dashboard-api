@@ -234,6 +234,28 @@ async function resolveRobloxUsername(username) {
 // MUST resolve the key the same way status does (env → bot /config
 // fallback): using only the env var made every command silently fail
 // whenever ERLC_API_KEY wasn't set on the API, even with a valid key.
+// DM the banned player (via their linked Discord account) BEFORE the
+// ER:LC ban fires, with the appeal-site link — same copy as the bot.
+async function dmErlcBanNotice({ robloxUsername, robloxId, reason, caseId }) {
+  try {
+    if (!robloxId && !robloxUsername) return;
+    let verif = robloxId ? await Verification.findOne({ robloxId: String(robloxId) }).lean().catch(() => null) : null;
+    if (!verif && robloxUsername) verif = await Verification.findOne({ robloxUsername: new RegExp(`^${escapeRegExp(robloxUsername)}$`, 'i') }).lean().catch(() => null);
+    if (!verif?.discordId) return;
+    const url = sitePageUrl('/appeals');
+    const lines = [
+      '### You have been banned from the ER:LC server',
+      `**Reason:** ${reason || 'No reason provided'}`,
+      ...(caseId ? [`**Case ID:** \`${caseId}\``] : []),
+      '',
+      'If you believe this ban was a mistake, you can appeal it on our website — choose **ER:LC ban appeal**, enter your Roblox username, and explain what happened. If a High Rank+ approves it, you will be automatically unbanned.',
+      ...(url ? [`Appeal here: ${url}`] : []),
+    ];
+    const parts = [C.text(lines.join('\n'))];
+    if (url) parts.push(C.actionRow(C.button({ label: 'Appeal your ER:LC ban', style: C.BTN_STYLE.LINK, url })));
+    await sendDM(verif.discordId, { components: [C.container(...parts)] }).catch(() => null);
+  } catch {}
+}
 async function runErlcCommand(command) {
   // Primary path: relay through the Discord bot via the shared Mongo
   // queue. ER:LC only authorizes allowlisted IPs to run commands
@@ -860,6 +882,7 @@ app.post('/api/management/bolo/:id/approve', requireRole(BAN_ROLES), async (req,
     { $set: { status: 'processing', discordApproverId: req.userId } }, { new: true },
   );
   if (!doc) return res.status(404).json({ error: 'BOLO not found' });
+  await dmErlcBanNotice({ robloxUsername: doc.robloxUsername, robloxId: doc.robloxId, reason: doc.reason, caseId: doc.punishmentId });
   const _banRun = await runErlcCommand(`:ban ${doc.robloxUsername}`);
   if (!_banRun.ok) {
     await ErlcPunishment.updateOne({ punishmentId: doc.punishmentId }, { $set: { status: 'pending', discordApproverId: null } });
@@ -976,6 +999,7 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
     const robloxUsername = resolved?.name || targetUsername;
     const robloxId = resolved?.id || null;
     if (type === 'kick' || type === 'ban') {
+      if (type === 'ban') await dmErlcBanNotice({ robloxUsername, robloxId, reason });
       const _run = await runErlcCommand(`:${type} ${robloxUsername} ${reason}`);
       if (!_run.ok) return res.status(500).json({ error: `ER:LC rejected the ${type}: ${_run.message}` });
     }
@@ -2033,7 +2057,7 @@ app.get('/api/admin/analytics', requireRole(['ownership']), async (req, res) => 
 const APPEAL_LOG_CHANNEL_ID = '1525513570219987095';
 const DISCORD_STAFF_ROLE_ID = '1459609014865236030';
 const APPEAL_REVIEWER_ROLE_IDS = ['1482018691439923374', '1482018254158565416', '1482018777347395766'];
-const APPEAL_TYPES = { ban: 'Ban Appeal', kick: 'Kick Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Other Appeal' };
+const APPEAL_TYPES = { ban: 'Ban Appeal', erlc_ban: 'ER:LC Ban Appeal', kick: 'Kick Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Other Appeal' };
 
 const memberRolesCache = new Map();
 async function getMemberRoleIds(discordId) {
@@ -2179,6 +2203,16 @@ async function appealEligibility(discordId, type, robloxUsername) {
     }
     return { ok: false, error: "We couldn't find an active ban for your account, so a ban appeal isn't available. If you think that's a mistake, choose 'Something else' below and explain — Discord Staff will look into it." };
   }
+  if (type === 'erlc_ban') {
+    const name = String(robloxUsername || '').trim();
+    if (!name) return { ok: false, error: 'Enter your Roblox username exactly as it was banned in the ER:LC server, so we can find your ban.' };
+    const b = await ErlcPunishment.findOne({
+      guildId: GUILD_ID, type: 'ban', status: 'active',
+      robloxUsername: new RegExp(`^${escapeRegExp(name)}$`, 'i'),
+    }).lean().catch(() => null);
+    if (b) return { ok: true };
+    return { ok: false, error: "We couldn't find an active ER:LC ban for that Roblox username. Double-check the spelling, or choose 'Something else' below and explain — staff will look into it." };
+  }
   if (type === 'kick') {
     const k = await ModCase.findOne({ userId: discordId, action: 'kick' }).lean().catch(() => null);
     if (k) return { ok: true };
@@ -2200,10 +2234,14 @@ app.get('/api/appeals/context', async (req, res) => {
   try {
     const discordId = getJwtDiscordId(req);
     if (!discordId) return res.status(401).json({ error: 'Sign in with Discord first.' });
-    const [me, latestCase, banEligibility, kickEligibility, blacklistEligibility] = await Promise.all([
+    const [me, latestCase, banEligibility, erlcEligibility, kickEligibility, blacklistEligibility] = await Promise.all([
       fetchDiscordUserById(discordId),
       getLatestModCase(discordId, 'ban').catch(() => null),
       appealEligibility(discordId, 'ban').catch(() => ({ ok: true })),
+      (async () => {
+        const verif = await Verification.findOne({ discordId }).lean().catch(() => null);
+        return verif?.robloxUsername ? appealEligibility(discordId, 'erlc_ban', verif.robloxUsername).catch(() => ({ ok: true })) : { ok: false };
+      })(),
       appealEligibility(discordId, 'kick').catch(() => ({ ok: true })),
       appealEligibility(discordId, 'ticket_blacklist').catch(() => ({ ok: true })),
     ]);
@@ -2214,7 +2252,7 @@ app.get('/api/appeals/context', async (req, res) => {
       avatar: me?.avatar || null,
       accountCreatedAt: created ? created.toISOString() : null,
       latestCase,
-      eligibility: { ban: banEligibility.ok !== false, kick: kickEligibility.ok !== false, ticket_blacklist: blacklistEligibility.ok !== false },
+      eligibility: { ban: banEligibility.ok !== false, erlc_ban: erlcEligibility.ok !== false, kick: kickEligibility.ok !== false, ticket_blacklist: blacklistEligibility.ok !== false },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -2252,7 +2290,11 @@ app.post('/api/appeals', async (req, res) => {
     const eligibility = await appealEligibility(discordId, type, robloxUsername);
     if (!eligibility.ok) return res.status(400).json({ error: eligibility.error });
 
-    const latestModCase = await getLatestModCase(discordId, type).catch(() => null);
+    let latestModCase = await getLatestModCase(discordId, type).catch(() => null);
+    if (type === 'erlc_ban' && robloxUsername) {
+      const eb = await ErlcPunishment.findOne({ guildId: GUILD_ID, type: 'ban', status: 'active', robloxUsername: new RegExp(`^${escapeRegExp(String(robloxUsername).trim())}$`, 'i') }).sort({ timestamp: -1 }).lean().catch(() => null);
+      if (eb) latestModCase = { caseId: eb.punishmentId, action: 'ban', reason: eb.reason, timestamp: eb.timestamp, moderatorId: eb.loggedById || null };
+    }
     let blacklistSnapshot = null;
     if (type === 'ticket_blacklist') {
       const bl = await TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId: discordId }, { discordId }] }).lean().catch(() => null);
@@ -2266,7 +2308,7 @@ app.post('/api/appeals', async (req, res) => {
       discordAccountCreatedAt: snowflakeCreatedAt(discordId),
       type,
       robloxUsername: String(robloxUsername || '').trim().slice(0, 64) || null,
-      caseNumber: /^\d{1,8}$/.test(String(caseNumber || '').trim()) ? String(caseNumber).trim() : null,
+      caseNumber: type === 'erlc_ban' ? (String(caseNumber || '').trim().slice(0, 64) || null) : (/^\d{1,8}$/.test(String(caseNumber || '').trim()) ? String(caseNumber).trim() : null),
       whyBanned: why,
       bannedWhen: when,
       whatWouldYouDo: wouldDo,
@@ -2383,14 +2425,19 @@ app.get('/api/discord-staff/appeals', requireDiscordStaff, async (req, res) => {
     if (['pending', 'approved', 'denied'].includes(status)) filter.status = status;
     const rows = await Appeal.find(filter).sort({ createdAt: -1 }).limit(100).lean();
     const _isOwner = req.userId === (await getGuildOwnerId().catch(() => null));
-    res.json({ appeals: rows, canReviewAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals });
+    res.json({ appeals: rows, canReviewAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals, canReviewErlcAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals || await userHighRankAccess(req.userId).catch(() => false) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res) => {
   try {
     const _isOwner = req.userId === (await getGuildOwnerId().catch(() => null));
-    if (!_isOwner && !discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals) {
+    const _canReview = _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals;
+    // ER:LC ban appeals may also be decided by High Rank+ (they own
+    // ER:LC bans); everything else stays reviewer-roles-only.
+    const _peek = await Appeal.findOne({ _id: req.params.id, guildId: GUILD_ID }).select('type').lean().catch(() => null);
+    const _canErlc = _peek?.type === 'erlc_ban' && await userHighRankAccess(req.userId).catch(() => false);
+    if (!_canReview && !_canErlc) {
       return res.status(403).json({ error: 'Only Ownership and the appeal reviewer roles can approve or deny appeals.' });
     }
     const status = String(req.body?.status || '');
@@ -2412,6 +2459,37 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
     const effects = [];
     if (status === 'approved' && appeal.type === 'ban') {
       await discordRest('DELETE', `/guilds/${GUILD_ID}/bans/${appeal.discordId}`).then(() => effects.push('unbanned')).catch(() => {});
+      // Remove the ban record entirely (ModCase + ER:LC ban docs).
+      const caseKey = appeal.caseNumber || appeal.latestModCase?.caseId;
+      if (caseKey) {
+        const del = await ModCase.deleteOne({ caseId: String(caseKey) }).catch(() => null);
+        if (del?.deletedCount) effects.push('ban record removed');
+      }
+      if (appeal.robloxUsername) {
+        const del2 = await ErlcPunishment.deleteMany({ guildId: GUILD_ID, robloxUsername: appeal.robloxUsername, type: 'ban' }).catch(() => null);
+        if (del2?.deletedCount && !effects.includes('ban record removed')) effects.push('ban record removed');
+      }
+    }
+    if (status === 'approved' && appeal.type === 'erlc_ban') {
+      // Lift the in-game ER:LC ban and remove its record.
+      if (appeal.robloxUsername) {
+        const r = await runErlcCommand(`:unban ${appeal.robloxUsername}`).catch(() => null);
+        if (r?.ok) effects.push('ER:LC unbanned');
+        const del = await ErlcPunishment.deleteMany({ guildId: GUILD_ID, robloxUsername: appeal.robloxUsername, type: 'ban' }).catch(() => null);
+        if (del?.deletedCount) effects.push('ban record removed');
+      }
+      const caseKey = appeal.caseNumber || appeal.latestModCase?.caseId;
+      if (caseKey && !String(caseKey).startsWith('PUN')) {
+        const del = await ModCase.deleteOne({ caseId: String(caseKey) }).catch(() => null);
+        if (del?.deletedCount && !effects.includes('ban record removed')) effects.push('ban record removed');
+      }
+    }
+    if (status === 'approved' && appeal.type === 'kick') {
+      const caseKey = appeal.caseNumber || appeal.latestModCase?.caseId;
+      if (caseKey) {
+        const del = await ModCase.deleteOne({ caseId: String(caseKey) }).catch(() => null);
+        if (del?.deletedCount) effects.push('kick record removed');
+      }
     }
     if (status === 'approved' && appeal.type === 'ticket_blacklist') {
       await TicketBlacklist.deleteOne({ guildId: GUILD_ID, $or: [{ userId: appeal.discordId }, { discordId: appeal.discordId }] }).then(() => effects.push('blacklist removed')).catch(() => {});
@@ -2640,6 +2718,39 @@ async function cadCanManageDivision(req, division) {
   const heads = await cadHeadsMap();
   return heads[division] === req.userId;
 }
+const CadDispatcher = mongoose.model('CadDispatcher', new mongoose.Schema({}, { strict: false }));
+const CadConfig = mongoose.model('CadConfig', new mongoose.Schema({}, { strict: false }));
+const CadBodycam = mongoose.model('CadBodycam', new mongoose.Schema({}, { strict: false }));
+async function cadDispatchersMap() {
+  const rows = await CadDispatcher.find({ guildId: GUILD_ID }).lean().catch(() => []);
+  const m = {};
+  for (const d of rows) { (m[d.division] = m[d.division] || []).push(d.discordId); }
+  return m;
+}
+async function cadIsDispatcherOf(req, division) {
+  const map = await cadDispatchersMap();
+  return (map[division] || []).includes(req.userId);
+}
+async function cadViewerRankLevel(req, division) {
+  const e = await CadRosterEntry.findOne({ guildId: GUILD_ID, discordId: req.userId, division }).lean().catch(() => null);
+  if (!e || e.status === 'terminated' || e.status === 'suspended') return null;
+  if (!e.rankId) return 0;
+  const r = await CadRank.findById(e.rankId).lean().catch(() => null);
+  return r ? Number(r.level) || 0 : 0;
+}
+async function cadBodycamMinLevel(division) {
+  const c = await CadConfig.findOne({ guildId: GUILD_ID, division }).lean().catch(() => null);
+  return c ? (c.bodycamMinLevel ?? null) : null;
+}
+async function cadCanViewBodycam(req, division) {
+  if (await cadCanManageDivision(req, division)) return true;
+  const min = await cadBodycamMinLevel(division);
+  if (min == null) return false;
+  const lvl = await cadViewerRankLevel(req, division);
+  return lvl != null && lvl >= min;
+}
+function cadBodycamChannelId() { return String(process.env.CAD_BODYCAM_CHANNEL_ID || '').trim(); }
+const _bodycamUploads = new Map();
 async function cadResolveName(id) {
   try {
     const r = await fetch(`${DISCORD_API}/users/${id}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
@@ -2697,8 +2808,10 @@ app.get('/api/cad/access', requireMember(), async (req, res) => {
   for (const div of CAD_DIVISIONS) divisionAccess[div] = mgmt || await cadHasDivisionRole(req.userId, div);
   const headsMap = await cadHeadsMap();
   const headOf = Object.entries(headsMap).filter(([, id]) => id === req.userId).map(([d]) => d);
+  const dispMap = await cadDispatchersMap();
+  const dispatchOf = CAD_DIVISIONS.filter((d) => (dispMap[d] || []).includes(req.userId));
   const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: 1 }).lean().catch(() => []);
-  res.json({ configured: true, hasAccess: mgmt || Object.values(divisionAccess).some(Boolean) || headOf.length > 0, isMgmt: mgmt, divisionAccess, headOf, heads: headsMap, characters: chars.map(cadPublicChar) });
+  res.json({ configured: true, hasAccess: mgmt || Object.values(divisionAccess).some(Boolean) || headOf.length > 0 || dispatchOf.length > 0, isMgmt: mgmt, divisionAccess, headOf, dispatchOf, heads: headsMap, characters: chars.map(cadPublicChar) });
 });
 app.get('/api/cad/codes', requireMember(), async (req, res) => {
   res.json({ codes: CAD_CODES, callTypes: CAD_CALL_TYPES, divisions: CAD_DIVISION_LABELS, statuses: CAD_STATUS_LABELS });
@@ -2773,17 +2886,20 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
     const heads = await cadHeadsMap();
     const headDivs = Object.entries(heads).filter(([, id]) => id === req.userId).map(([d]) => d);
     const isHeadDiv = (d) => headDivs.includes(d);
+    const dispMap = await cadDispatchersMap();
+    const dispDivs = CAD_DIVISIONS.filter((d) => (dispMap[d] || []).includes(req.userId));
+    const isDispDiv = (d) => dispDivs.includes(d);
     const filter = { guildId: GUILD_ID };
     if (req.query.mine === '1') {
       filter.createdByCharacterId = { $in: mine.map((c) => String(c._id)) };
     } else if (req.query.division) {
       const div = String(req.query.division);
       if (!CAD_DIVISIONS.includes(div) || div === 'civ') return res.status(400).json({ error: 'Invalid division board.' });
-      if (!mgmt && !myDivs.has(div) && !isHeadDiv(div)) return res.status(403).json({ error: `You have no ${CAD_DIVISION_LABELS[div]} character on this board.` });
+      if (!mgmt && !myDivs.has(div) && !isHeadDiv(div) && !isDispDiv(div)) return res.status(403).json({ error: `You have no ${CAD_DIVISION_LABELS[div]} character on this board.` });
       filter.division = div;
       if (req.query.includeClosed !== '1') filter.status = { $ne: 'closed' };
     } else if (!mgmt) {
-      filter.division = { $in: [...new Set([...myDivs, ...headDivs])].filter((d) => d !== 'civ') };
+      filter.division = { $in: [...new Set([...myDivs, ...headDivs, ...dispDivs])].filter((d) => d !== 'civ') };
     }
     const calls = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
     res.json({ calls, isMgmt: mgmt, myDivisions: [...myDivs] });
@@ -2798,7 +2914,7 @@ app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
     const tok = req.headers['x-cad-token'];
     if (tok) { try { const p = jwt.verify(tok, process.env.JWT_SECRET); if (p.type === 'cad') ch = await CadCharacter.findOne({ _id: p.cid, guildId: GUILD_ID }).lean(); } catch {} }
     const heads = await cadHeadsMap();
-    const isHead = heads[call.division] === req.userId;
+    const isHead = heads[call.division] === req.userId || await cadIsDispatcherOf(req, call.division);
     if (!mgmt && !ch && !isHead) return res.status(401).json({ error: 'Log your CAD character in first.' });
     const sameDiv = !!ch && ch.division === call.division;
     const isAssigned = !!ch && call.assignedCharacterId && String(ch._id) === String(call.assignedCharacterId);
@@ -2862,7 +2978,7 @@ app.get('/api/cad/units', requireMember(), async (req, res) => {
     if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Invalid division.' });
     const mgmt = await cadIsMgmt(req);
     const heads = await cadHeadsMap();
-    if (!mgmt && heads[division] !== req.userId) {
+    if (!mgmt && heads[division] !== req.userId && !(await cadIsDispatcherOf(req, division))) {
       const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division });
       if (!mine) return res.status(403).json({ error: 'No character on this board.' });
     }
@@ -2886,7 +3002,21 @@ app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
     const hid = heads[div] || null;
     headRows.push({ division: div, discordId: hid, username: hid ? await cadResolveName(hid) : null });
   }
-  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows });
+  const dispRowsAll = await CadDispatcher.find({ guildId: GUILD_ID }).lean().catch(() => []);
+  const dispNameCache = new Map();
+  const dispatcherRows = {};
+  for (const div of CAD_DIVISIONS) {
+    dispatcherRows[div] = [];
+    for (const row of dispRowsAll.filter((r) => r.division === div)) {
+      const pid = row.discordId;
+      let un = dispNameCache.get(pid);
+      if (!un) { un = await cadResolveName(pid); dispNameCache.set(pid, un); }
+      dispatcherRows[div].push({ _id: String(row._id), discordId: pid, username: un });
+    }
+  }
+  const bodycamMinLevels = {};
+  for (const div of CAD_DIVISIONS) bodycamMinLevels[div] = await cadBodycamMinLevel(div);
+  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamConfigured: !!cadBodycamChannelId() });
 });
 app.post('/api/cad/admin/heads', requireMember(), async (req, res) => {
   if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can assign department heads.' });
@@ -3033,6 +3163,166 @@ app.delete('/api/cad/roster/:id', requireMember(), async (req, res) => {
   if (!(await cadCanManageDivision(req, entry.division))) return res.status(403).json({ error: 'Only management or this department\'s head can manage the roster.' });
   await CadRosterEntry.deleteOne({ _id: entry._id });
   await writeAudit(req.userId, 'cad.roster_remove', 'cad_roster', String(entry._id), { discordId: entry.discordId, division: entry.division });
+  res.json({ success: true });
+});
+
+// ─── CAD HUMAN DISPATCHERS + RADIO-LOG (VC ten-codes) + BODYCAM ───
+app.post('/api/cad/admin/dispatchers', requireMember(), async (req, res) => {
+  const { division, discordId } = req.body || {};
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Pick a division.' });
+  if (!(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'Only management or this department\'s head can assign dispatchers.' });
+  if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'Enter a valid Discord user ID.' });
+  const pid = String(discordId);
+  const dup = await CadDispatcher.findOne({ guildId: GUILD_ID, division, discordId: pid });
+  if (dup) return res.status(409).json({ error: 'That person is already a dispatcher for this division.' });
+  const row = await CadDispatcher.create({ guildId: GUILD_ID, division, discordId: pid, assignedBy: req.userId, createdAt: new Date() });
+  await writeAudit(req.userId, 'cad.dispatcher_add', 'cad_dispatcher', String(row._id), { division, discordId: pid });
+  res.status(201).json({ success: true, dispatcher: { division, discordId: pid, username: await cadResolveName(pid) } });
+});
+app.delete('/api/cad/admin/dispatchers/:id', requireMember(), async (req, res) => {
+  const row = await CadDispatcher.findOne({ _id: req.params.id, guildId: GUILD_ID });
+  if (!row) return res.status(404).json({ error: 'Dispatcher not found' });
+  if (!(await cadCanManageDivision(req, row.division))) return res.status(403).json({ error: 'Only management or this department\'s head can remove dispatchers.' });
+  await CadDispatcher.deleteOne({ _id: row._id });
+  await writeAudit(req.userId, 'cad.dispatcher_remove', 'cad_dispatcher', String(row._id), { division: row.division, discordId: row.discordId });
+  res.json({ success: true });
+});
+app.patch('/api/cad/admin/bodycam-access', requireMember(), async (req, res) => {
+  const { division, minLevel } = req.body || {};
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Pick a division.' });
+  if (!(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'Only management or this department\'s head can change bodycam access.' });
+  let lvl = null;
+  if (minLevel !== null && minLevel !== undefined && minLevel !== '') {
+    lvl = parseInt(minLevel, 10);
+    if (!Number.isFinite(lvl)) return res.status(400).json({ error: 'Minimum rank level must be a number (or blank for heads/management only).' });
+    lvl = Math.min(999, Math.max(0, lvl));
+  }
+  await CadConfig.updateOne({ guildId: GUILD_ID, division }, { $set: { guildId: GUILD_ID, division, bodycamMinLevel: lvl, updatedAt: new Date() } }, { upsert: true });
+  await writeAudit(req.userId, 'cad.bodycam_access', 'cad_config', division, { bodycamMinLevel: lvl });
+  res.json({ success: true, division, bodycamMinLevel: lvl });
+});
+async function cadRadioAuthority(req, res, division) {
+  if (await cadIsMgmt(req)) return true;
+  if (await cadCanManageDivision(req, division)) return true;
+  if (await cadIsDispatcherOf(req, division)) return true;
+  res.status(403).json({ error: 'Only management, the department head, or an assigned dispatcher can do that on this board.' });
+  return false;
+}
+app.post('/api/cad/radio/call', requireMember(), async (req, res) => {
+  try {
+    const { division, type, location, description, priority, code10 } = req.body || {};
+    if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Invalid division.' });
+    if (!(await cadRadioAuthority(req, res, division))) return;
+    const typeName = String(type || 'Other').trim().slice(0, 80) || 'Other';
+    const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
+    const div = known?.division && known.division !== 'civ' ? division : division;
+    const call = await CadCall.create({
+      guildId: GUILD_ID, division: div, type: typeName, code10: known?.code10 || code10 || null,
+      location: String(location || '').trim().slice(0, 180) || 'Not provided',
+      description: String(description || '').trim().slice(0, 1000),
+      priority: cadSuggestPriority(`${typeName} ${description || ''} ${location || ''}`, priority),
+      status: 'pending', source: 'manual',
+      createdByCharacterId: null, createdByName: 'Radio dispatch (VC)',
+      timeline: [{ at: new Date(), by: 'Radio dispatch', text: `Call created via VC radio${code10 ? ` (${code10})` : ''}` }],
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    let aiAssigned = null;
+    const unit = await cadLeastBusyUnit(div);
+    if (unit) {
+      await CadCall.updateOne({ _id: call._id }, { $set: { assignedCharacterId: String(unit._id), assignedCallsign: unit.callsign, assignedName: unit.name, status: 'dispatched', updatedAt: new Date() } });
+      await cadTimeline(call._id, 'AI Dispatch', `Auto-assigned ${unit.callsign} · ${unit.name} (least-busy available ${CAD_DIVISION_LABELS[div]} unit)`);
+      aiAssigned = unit.callsign;
+    }
+    res.status(201).json({ success: true, call: await CadCall.findById(call._id).lean(), aiAssigned });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/radio/availability', requireMember(), async (req, res) => {
+  try {
+    const { characterId, available } = req.body || {};
+    const ch = await CadCharacter.findOne({ _id: characterId, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!ch) return res.status(404).json({ error: 'Unit not found.' });
+    if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not take calls.' });
+    if (!(await cadRadioAuthority(req, res, ch.division))) return;
+    await CadCharacter.updateOne({ _id: ch._id }, { $set: { available: !!available } });
+    let autoAssigned = null;
+    if (available) {
+      const pending = await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean();
+      if (pending) {
+        await CadCall.updateOne({ _id: pending._id }, { $set: { assignedCharacterId: String(ch._id), assignedCallsign: ch.callsign, assignedName: ch.name, status: 'dispatched', updatedAt: new Date() } });
+        await cadTimeline(pending._id, 'Radio dispatch', `Auto-assigned ${ch.callsign} · ${ch.name} (came in service via radio)`);
+        autoAssigned = pending._id.toString();
+      }
+    }
+    await writeAudit(req.userId, 'cad.radio_availability', 'cad_character', String(ch._id), { available: !!available });
+    res.json({ success: true, character: cadPublicChar(await CadCharacter.findById(ch._id).lean()), autoAssigned });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/bodycam', requireMember(), async (req, res) => {
+  const division = String(req.query.division || '');
+  if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
+  const minLevel = await cadBodycamMinLevel(division);
+  const canView = await cadCanViewBodycam(req, division);
+  if (!canView) return res.json({ canView: false, minLevel, configured: !!cadBodycamChannelId(), recordings: [] });
+  const recordings = await CadBodycam.find({ guildId: GUILD_ID, division }).sort({ createdAt: -1 }).limit(50).lean();
+  res.json({ canView: true, minLevel, configured: !!cadBodycamChannelId(), recordings });
+});
+app.post('/api/cad/bodycam/chunk', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const { recordId, dataBase64 } = req.body || {};
+    if (!recordId || !dataBase64) return res.status(400).json({ error: 'Missing upload chunk.' });
+    const ch = req.cadChar;
+    const now = Date.now();
+    for (const [k, v] of _bodycamUploads) { if (now - v.at > 30 * 60 * 1000) _bodycamUploads.delete(k); }
+    let up = _bodycamUploads.get(recordId);
+    if (!up) { up = { chunks: [], size: 0, div: ch.division, characterId: String(ch._id), callsign: ch.callsign, name: ch.name, discordId: req.userId, at: now }; _bodycamUploads.set(recordId, up); }
+    const buf = Buffer.from(String(dataBase64), 'base64');
+    up.chunks.push(buf); up.size += buf.length; up.at = now;
+    if (up.size > 60 * 1024 * 1024) { _bodycamUploads.delete(recordId); return res.status(413).json({ error: 'Recording segment is too large (60MB max per segment).' }); }
+    res.json({ success: true, received: up.size });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/bodycam/finish', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const { recordId, title } = req.body || {};
+    const up = _bodycamUploads.get(recordId);
+    if (!up) return res.status(404).json({ error: 'Upload not found (it may have expired — record again).' });
+    const channelId = cadBodycamChannelId();
+    if (!channelId) { _bodycamUploads.delete(recordId); return res.status(503).json({ error: 'Bodycam storage channel is not set yet. Staff: create a private footage channel and set CAD_BODYCAM_CHANNEL_ID on the API.' }); }
+    const all = Buffer.concat(up.chunks);
+    _bodycamUploads.delete(recordId);
+    if (!all.length) return res.status(400).json({ error: 'Empty recording.' });
+    const PART = 24 * 1024 * 1024;
+    const rows = [];
+    for (let i = 0, off = 0; off < all.length; i++, off += PART) {
+      const part = all.subarray(off, Math.min(all.length, off + PART));
+      const safeCall = String(up.callsign || 'unit').replace(/[^A-Za-z0-9-]/g, '').slice(0, 16) || 'unit';
+      const filename = `bodycam-${safeCall}-${Date.now()}-${i}.webm`;
+      const fd = new FormData();
+      fd.append('payload_json', JSON.stringify({ content: `**Bodycam** ${String(title || '').slice(0, 120)} · ${up.callsign} · ${up.name} (${CAD_DIVISION_LABELS[up.div]})`, allowed_mentions: { parse: [] } }));
+      fd.append('files[0]', new Blob([part], { type: 'video/webm' }), filename);
+      const r = await fetch(`${DISCORD_API}/channels/${channelId}/messages`, { method: 'POST', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` }, body: fd });
+      if (!r.ok) { const t = await r.text().catch(() => ''); return res.status(502).json({ error: `Discord rejected the bodycam upload (${r.status}). ${t.slice(0, 200)}` }); }
+      const msg = await r.json().catch(() => null);
+      const att = msg?.attachments?.[0];
+      if (!att) return res.status(502).json({ error: 'Discord did not return the uploaded file.' });
+      const row = await CadBodycam.create({
+        guildId: GUILD_ID, division: up.div, title: String(title || '').trim().slice(0, 160) || 'Bodycam recording',
+        filename: att.filename || filename, url: att.url || null, proxyUrl: att.proxy_url || null, size: att.size || part.length,
+        characterId: up.characterId, callsign: up.callsign, characterName: up.name, discordId: up.discordId,
+        groupId: String(recordId), part: i, channelId, messageId: msg.id, createdAt: new Date(),
+      });
+      rows.push(row);
+    }
+    await writeAudit(req.userId, 'cad.bodycam_upload', 'cad_bodycam', String(recordId), { division: up.div, parts: rows.length });
+    res.status(201).json({ success: true, recordings: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/cad/bodycam/:id', requireMember(), async (req, res) => {
+  const row = await CadBodycam.findOne({ _id: req.params.id, guildId: GUILD_ID });
+  if (!row) return res.status(404).json({ error: 'Recording not found' });
+  if (!(await cadCanManageDivision(req, row.division))) return res.status(403).json({ error: 'Only management or this department\'s head can delete recordings.' });
+  await CadBodycam.deleteOne({ _id: row._id });
+  await writeAudit(req.userId, 'cad.bodycam_delete', 'cad_bodycam', String(row._id), { division: row.division });
   res.json({ success: true });
 });
 
@@ -3189,6 +3479,51 @@ app.get('/api/admin/partnerships', requireRole(['ownership']), async (req, res) 
       });
     }
     res.json(out);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Terminate a partnership — mirrors the bot's termination flow
+// (buttons/partnerships.js + modals/partnerships.js exactly): reason
+// required, record deleted, public ad removed, log card flipped to
+// Terminated (buttons gone), representative role removed when they
+// have no partnerships left, representative DM'd the reason.
+const PARTNERSHIP_REP_ROLE_ID = '1509268564870168687';
+app.post('/api/admin/partnerships/:id/terminate', requireRole(['ownership']), async (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (reason.length < 3) return res.status(400).json({ error: 'Please enter a termination reason (at least 3 characters).' });
+    const key = String(req.params.id);
+    const record = await Partnership.findOne({ $or: [{ _id: key }, { partnershipId: key }] }).catch(() => null)
+      || await Partnership.findOne({ partnershipId: key }).catch(() => null);
+    if (!record) return res.status(404).json({ error: 'Partnership not found (already terminated?).' });
+    const removed = await Partnership.findOneAndDelete({ _id: record._id }).lean().catch(() => null);
+    if (!removed) return res.status(409).json({ error: 'This partnership was already terminated.' });
+    let listingRemoved = true;
+    if (removed.channelId && removed.messageId) {
+      try { await discordRest('DELETE', `/channels/${removed.channelId}/messages/${removed.messageId}`); }
+      catch (e) { if (!String(e?.message || '').includes('404') && !String(e?.message || '').includes('10008')) { listingRemoved = false; console.error('[Partnerships] could not remove public listing:', e.message); } }
+    }
+    if (removed.logChannelId && removed.logMessageId) {
+      const container = {
+        type: 17,
+        components: [
+          { type: 10, content: '### <:partnerships:1516048354449031281> Partnership Log\n-# Terminated' },
+          { type: 14, divider: true, spacing: 1 },
+          { type: 10, content: `**Partner server**\n${removed.serverName}\n\n**Representative**\n<@${removed.representativeId}>\n\n**Created by**\n${removed.managerId ? `<@${removed.managerId}>` : 'Previously recorded'}\n\n**Partnership ID**\n\`${removed.partnershipId}\`\n\n**Closed by**\n<@${req.userId}>\n\n**Reason**\n> ${reason}` },
+        ],
+      };
+      await editChannelMessage(removed.logChannelId, removed.logMessageId, { components: [container] }).catch(() => null);
+    }
+    if (removed.representativeId) {
+      const remaining = await Partnership.countDocuments({ representativeId: removed.representativeId, $or: [{ guildId: GUILD_ID }, { guildId: null }] }).catch(() => 0);
+      if (remaining === 0) await removeRole(removed.representativeId, PARTNERSHIP_REP_ROLE_ID, `Partnership ${removed.partnershipId} terminated`).catch(() => null);
+    }
+    let notified = false;
+    if (removed.representativeId) {
+      notified = !!(await sendDM(removed.representativeId, { components: [C.container(C.text(`### <:partnerships:1516048354449031281> Partnership Terminated\nYour partnership listing for **${removed.serverName}** has been terminated by <@${req.userId}>.\n\n**Reason**\n> ${reason}\n\n**Partnership ID**\n\`${removed.partnershipId}\``))] }).catch(() => null));
+    }
+    await writeAudit(req.userId, 'partnership.terminate', 'partnership', removed.partnershipId || String(removed._id), { serverName: removed.serverName, representativeId: removed.representativeId, reason, listingRemoved, notified });
+    res.json({ success: true, listingRemoved, notified, partnershipId: removed.partnershipId });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4295,6 +4630,7 @@ async function executeReportPunishment(req, report, type, reason) {
   const robloxUsername = report.reportedRobloxName;
   const robloxId = report.reportedRobloxId && report.reportedRobloxId !== 'Unknown' ? report.reportedRobloxId : null;
   if (type === 'kick' || type === 'ban') {
+    if (type === 'ban') await dmErlcBanNotice({ robloxUsername, robloxId, reason });
     const _run = await runErlcCommand(`:${type} ${robloxUsername} ${reason}`);
     if (!_run.ok) throw new Error(`ER:LC rejected the ${type}: ${_run.message}`);
   }
