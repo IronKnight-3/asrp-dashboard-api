@@ -112,6 +112,8 @@ async function fetchErlcStatus() {
     return [];
   };
   const root = Array.isArray(d) ? { Players: d } : (d || {});
+  const _panel = await SessionPanel.findOne({ guildId: GUILD_ID }).select('statusOverride').lean().catch(() => null);
+  const _sessionOverride = _panel?.statusOverride || null;
   const playersArr = asArray(root.Players ?? root.players ?? root.data?.Players, 'Players');
   const queueArr = asArray(root.Queue ?? root.queue ?? root.data?.Queue, 'Queue');
   const staffArr = asArray(root.Staff ?? root.staff ?? root.data?.Staff, 'Staff');
@@ -134,9 +136,12 @@ async function fetchErlcStatus() {
     staff: staffArr.length,
     maxPlayers: root.MaxPlayers || root.maxPlayers || 40,
     joinCode: root.JoinKey || root.joinKey || 'N/A',
-    // A live-but-empty server still responds with a JoinKey — don't report
-    // it Offline just because nobody is in-game right now.
-    isOnline: playersArr.length > 0 || !!(root.JoinKey || root.joinKey),
+    // Mirror the bot's session panel logic exactly: an explicit override
+    // (Discord /session start|shutdown, or the web buttons) wins;
+    // otherwise online only when players are actually in-game. The
+    // ER:LC API returns JoinKey/Staff even with no session running, so
+    // the old "JoinKey present = online" check was always true.
+    isOnline: _sessionOverride === 'online' ? true : _sessionOverride === 'offline' ? false : playersArr.length > 0,
     playerList: parse(playersArr),
     queueList: parse(queueArr),
     staffList: parse(staffArr),
@@ -5028,7 +5033,9 @@ app.post('/api/cad/warrants', requireMember(), async (req, res) => {
     if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
     const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
     if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
-    const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, reason: String(req.body?.reason || '').trim().slice(0, 500), status: 'active', issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
+    const headsNow = await cadHeadsMap().catch(() => ({}));
+    const directSign = (await cadIsMgmt(req)) || headsNow[division] === req.userId;
+    const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, reason: String(req.body?.reason || '').trim().slice(0, 500), status: directSign ? 'active' : 'requested', signedById: directSign ? req.userId : null, signedByName: directSign ? (req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null) : null, signedAt: directSign ? new Date() : null, issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
     res.status(201).json({ success: true, warrant: w.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -5327,6 +5334,87 @@ app.get('/api/status', async (req, res) => {
   } catch {}
   _statusCache = { at: Date.now(), data };
   res.json(data);
+});
+
+// ─── Judges sign warrants (civilian job) ───
+async function cadIsJudge(req, division) {
+  if (await cadIsMgmt(req)) return true;
+  const heads = await cadHeadsMap().catch(() => ({}));
+  if (heads[division] === req.userId) return true;
+  const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).catch(() => 0);
+  return n > 0;
+}
+app.get('/api/cad/warrants/pending', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    if (!(await cadIsJudge(req, division))) return res.status(403).json({ error: 'Only judges (and LE heads/management) can see warrant requests.' });
+    const rows = await CadWarrant.find({ guildId: GUILD_ID, division, status: 'requested' }).sort({ createdAt: 1 }).limit(100).lean();
+    res.json({ warrants: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
+  try {
+    const current = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!current) return res.status(404).json({ error: 'Warrant not found.' });
+    if (!(await cadIsJudge(req, current.division))) return res.status(403).json({ error: 'Only a judge can sign warrants. Apply for the Judge job from the Licenses page.' });
+    const deny = String(req.body?.decision || '') === 'deny';
+    const judgeChar = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).lean().catch(() => null);
+    const signerName = judgeChar ? `${judgeChar.callsign} · ${judgeChar.name} (Judge)` : 'Management';
+    const claimed = await CadWarrant.findOneAndUpdate({ _id: current._id, status: 'requested' }, { $set: { status: deny ? 'denied' : 'active', signedById: req.userId, signedByName: signerName, signedAt: new Date(), denyReason: deny ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!claimed) return res.status(409).json({ error: 'This warrant was already decided.' });
+    if (claimed.issuedById) {
+      const text = deny
+        ? `### Warrant DENIED by Judge\nThe warrant request for **${claimed.subjectName}** was denied by ${signerName}.${claimed.denyReason ? `\n\n**Reason**\n> ${claimed.denyReason}` : ''}`
+        : `### Warrant SIGNED by Judge\nA warrant for **${claimed.subjectName}** has been signed by ${signerName} and is now **active** in CAD${claimed.reason ? `.\n\n**Reason**\n> ${claimed.reason}` : '.'}`;
+      await sendDM(claimed.issuedById, { components: [C.container(C.text(text))] }).catch(() => null);
+    }
+    await writeAudit(req.userId, deny ? 'cad.warrant_deny' : 'cad.warrant_sign', 'cad_warrant', String(claimed._id), { subjectName: claimed.subjectName, division: claimed.division });
+    res.json({ success: true, warrant: claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Civilian jobs (apply on web, staff approve, CAD character gets the job) ───
+const JobApplication = mongoose.model('JobApplication', new mongoose.Schema({}, { strict: false }));
+const JOB_TYPES = ['judge', 'lawyer', 'mechanic', 'tow_operator', 'trucker', 'taxi_driver', 'reporter', 'farmer', 'business_owner', 'real_estate_agent'];
+app.post('/api/jobs', requireMember(), async (req, res) => {
+  try {
+    const job = String(req.body?.job || '');
+    if (!JOB_TYPES.includes(job)) return res.status(400).json({ error: 'Unknown job.' });
+    const pending = await JobApplication.findOne({ guildId: GUILD_ID, discordId: req.userId, job, status: 'pending' }).catch(() => null);
+    if (pending) return res.status(400).json({ error: 'You already have a pending application for this job.' });
+    const held = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job }).catch(() => null);
+    if (held) return res.status(400).json({ error: `One of your characters already works as ${job.replace(/_/g, ' ')}.` });
+    const doc = await JobApplication.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: String(req.body?.robloxName || '').trim().slice(0, 60), characterName: String(req.body?.characterName || '').trim().slice(0, 80), job, reason: String(req.body?.reason || '').trim().slice(0, 1000), status: 'pending', createdAt: new Date(), updatedAt: new Date() });
+    res.status(201).json({ success: true, application: doc.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/jobs/mine', requireMember(), async (req, res) => {
+  const rows = await JobApplication.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).lean().catch(() => []);
+  const held = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId, division: 'civ' }).select('callsign name job').lean().catch(() => []);
+  res.json({ applications: rows, characters: held });
+});
+app.get('/api/jobs', requireRole(STAFF_ROLES), async (req, res) => {
+  const status = String(req.query.status || 'pending');
+  const rows = await JobApplication.find({ guildId: GUILD_ID, ...(status !== 'all' ? { status } : {}) }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []);
+  res.json({ applications: rows });
+});
+app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const decision = String(req.body?.status || '');
+    if (!['approved', 'denied'].includes(decision)) return res.status(400).json({ error: 'Decision must be approved or denied.' });
+    const claimed = await JobApplication.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status: decision, decidedById: req.userId, decidedAt: new Date(), denyReason: decision === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!claimed) return res.status(404).json({ error: 'Application not found or already decided.' });
+    if (decision === 'approved') {
+      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId, division: 'civ' }, { $set: { job: claimed.job } }).catch(() => null);
+    }
+    const label = claimed.job.replace(/_/g, ' ');
+    const text = decision === 'approved'
+      ? `### Job application approved\nYou are now a **${label}** — it shows on your civilian CAD character(s). Log your character back in to pick it up.${claimed.job === 'judge' ? '\n\nAs a judge you can sign or deny warrant requests from LEO in the civilian CAD.' : ''}`
+      : `### Job application DENIED\nYour **${label}** application was denied.${claimed.denyReason ? `\n\n**Reason**\n> ${claimed.denyReason}` : ''}`;
+    await sendDM(claimed.discordId, { components: [C.container(C.text(text))] }).catch(() => null);
+    await writeAudit(req.userId, `job.${decision}`, 'job_application', String(claimed._id), { job: claimed.job });
+    res.json({ success: true, application: claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
