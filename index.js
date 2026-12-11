@@ -2983,11 +2983,28 @@ app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
     res.json({ success: true, call: out });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+async function maybeSendDutySummary(ch) {
+  try {
+    if (!ch || ch.division === 'civ' || !ch.availableSince || !ch.discordId) return;
+    const start = new Date(ch.availableSince);
+    const mins = Math.floor((Date.now() - start.getTime()) / 60000);
+    if (mins < 15) return;
+    const [calls, fines, wages] = await Promise.all([
+      CadCall.countDocuments({ guildId: GUILD_ID, assignedCharacterId: String(ch._id), createdAt: { $gte: start } }).catch(() => 0),
+      CivLedger.find({ guildId: GUILD_ID, byId: ch.discordId, kind: 'fine', createdAt: { $gte: start } }).select('amount').lean().catch(() => []),
+      CivLedger.find({ guildId: GUILD_ID, discordId: ch.discordId, kind: 'income', createdAt: { $gte: start } }).select('amount').lean().catch(() => []),
+    ]);
+    const fineTotal = fines.reduce((a, f) => a + (f.amount || 0), 0);
+    const wageTotal = wages.reduce((a, w) => a + (w.amount || 0), 0);
+    await sendDM(ch.discordId, { components: [C.container(C.text(`### Shift summary — ${ch.callsign} · ${ch.name}\n⏱️ On duty **${Math.floor(mins / 60)}h ${mins % 60}m**\n🚨 Calls handled: **${calls}**\n💵 Wages earned: **$${wageTotal.toLocaleString()}**\n🧾 Fines issued: **${fines.length}** ($${fineTotal.toLocaleString()})\n\nThanks for your service. 🫡`))] }).catch(() => null);
+  } catch {}
+}
 app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
     if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not take calls.' });
     const available = !!req.body?.available;
+    if (!available && ch.available) maybeSendDutySummary(ch).catch(() => null);
     await CadCharacter.updateOne({ _id: ch._id }, { $set: { available, availableSince: available ? new Date() : null } });
     let autoAssigned = null;
     if (available) {
@@ -3283,6 +3300,7 @@ app.post('/api/cad/radio/availability', requireMember(), async (req, res) => {
         autoAssigned = pending._id.toString();
       }
     }
+    if (!available && ch.available) maybeSendDutySummary(ch).catch(() => null);
     await writeAudit(req.userId, 'cad.radio_availability', 'cad_character', String(ch._id), { available: !!available });
     res.json({ success: true, character: cadPublicChar(await CadCharacter.findById(ch._id).lean()), autoAssigned });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -3343,6 +3361,10 @@ app.post('/api/cad/bodycam/finish', requireMember(), cadAuth, async (req, res) =
       });
       rows.push(row);
     }
+    try {
+      const linkedCall = await CadCall.findOne({ guildId: GUILD_ID, assignedCharacterId: up.characterId, status: { $nin: ['closed'] } }).sort({ createdAt: -1 }).lean().catch(() => null);
+      if (linkedCall && rows.length) await cadTimeline(linkedCall._id, `${up.callsign} bodycam`, `Footage uploaded${rows.length > 1 ? ` (${rows.length} parts)` : ''}: ${rows[0].stageUrl || rows[0].url || rows[0].proxyUrl || ''}`);
+    } catch {}
     await writeAudit(req.userId, 'cad.bodycam_upload', 'cad_bodycam', String(recordId), { division: up.div, parts: rows.length });
     res.status(201).json({ success: true, recordings: rows });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -5252,6 +5274,8 @@ app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, 
 
 // ─── CAD warrants + record checks + flags ───
 const CadWarrant = mongoose.model('CadWarrant', new mongoose.Schema({}, { strict: false }));
+const WARRANT_EXPIRY_DAYS = Math.max(1, Number(process.env.WARRANT_EXPIRY_DAYS || 14));
+const warrantExpiryDate = () => new Date(Date.now() + WARRANT_EXPIRY_DAYS * 86400000);
 async function cadBoardAuthority(req, division) {
   if (await cadIsMgmt(req)) return true;
   const heads = await cadHeadsMap();
@@ -5269,7 +5293,7 @@ app.post('/api/cad/warrants', requireMember(), async (req, res) => {
     if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
     const headsNow = await cadHeadsMap().catch(() => ({}));
     const directSign = (await cadIsMgmt(req)) || headsNow[division] === req.userId;
-    const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, reason: String(req.body?.reason || '').trim().slice(0, 500), status: directSign ? 'active' : 'requested', signedById: directSign ? req.userId : null, signedByName: directSign ? (req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null) : null, signedAt: directSign ? new Date() : null, issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
+    const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, reason: String(req.body?.reason || '').trim().slice(0, 500), status: directSign ? 'active' : 'requested', signedById: directSign ? req.userId : null, signedByName: directSign ? (req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null) : null, signedAt: directSign ? new Date() : null, expiresAt: directSign ? warrantExpiryDate() : null, issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
     res.status(201).json({ success: true, warrant: w.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -5278,7 +5302,7 @@ app.get('/api/cad/warrants', requireMember(), async (req, res) => {
     const division = String(req.query.division || 'le');
     if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
     const statusQ = String(req.query.status || 'active');
-    const filter = statusQ === 'history' ? { status: { $in: ['active', 'denied'] }, signedById: { $exists: true, $ne: null } } : { status: 'active' };
+    const filter = statusQ === 'history' ? { status: { $in: ['active', 'denied', 'expired'] }, signedById: { $exists: true, $ne: null } } : { status: 'active' };
     const rows = await CadWarrant.find({ guildId: GUILD_ID, division, ...filter }).sort(statusQ === 'history' ? { signedAt: -1 } : { createdAt: -1 }).limit(100).lean();
     res.json({ warrants: rows });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -5300,7 +5324,7 @@ app.get('/api/cad/flags', requireMember(), async (req, res) => {
       CadWarrant.find({ guildId: GUILD_ID, division, status: 'active' }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []),
       ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []),
     ]);
-    res.json({ warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, _id: String(w._id) })), bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId })) });
+    res.json({ warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, _id: String(w._id), createdAt: w.createdAt || null, expiresAt: w.expiresAt || null, hearingAt: w.hearingAt || null })), bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/check', requireMember(), async (req, res) => {
@@ -5318,7 +5342,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       CadSentence.find({ guildId: GUILD_ID, subjectName: rx }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []),
     ]);
     res.json({
-      characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: !!c.license_drivers, firearms: !!c.license_firearms, business: !!c.license_business, watercraft: !!c.license_watercraft, pilot: !!c.license_pilot } })),
+      characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft'), pilot: licValid(c, 'pilot') } })),
       bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
@@ -5448,6 +5472,19 @@ setInterval(() => { sendNextHint().catch(() => null); }, Math.max(1, Number(proc
 // ─── Licenses (apply on web, staff approve, CAD characters get flagged) ───
 const LicenseApplication = mongoose.model('LicenseApplication', new mongoose.Schema({}, { strict: false }));
 const LICENSE_TYPES = ['drivers', 'firearms', 'business', 'watercraft', 'pilot'];
+const LICENSE_FEES = { drivers: 250, firearms: 500, business: 500, watercraft: 300, pilot: 750 };
+const LICENSE_VALIDITY_DAYS = Math.max(1, Number(process.env.LICENSE_VALIDITY_DAYS || 30));
+const licValid = (c, t) => !!c[`license_${t}`] && (!c[`license_${t}Expires`] || new Date(c[`license_${t}Expires`]) > new Date());
+async function heldLicensesFor(userId) {
+  const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: userId }).lean().catch(() => []);
+  const robloxName = (chars.find((c) => c.robloxUsername) || {}).robloxUsername || '';
+  return LICENSE_TYPES.map((type) => {
+    const has = chars.some((c) => c[`license_${type}`]);
+    let exp = null;
+    for (const c of chars) { const e = c[`license_${type}Expires`]; if (e && (!exp || new Date(e) > new Date(exp))) exp = e; }
+    return { type, held: has, expiresAt: exp ? new Date(exp).toISOString() : null, valid: has && (!exp || new Date(exp) > new Date()), robloxName };
+  }).filter((h) => h.held);
+}
 app.post('/api/licenses', requireMember(), async (req, res) => {
   try {
     const type = String(req.body?.type || 'drivers');
@@ -5455,14 +5492,37 @@ app.post('/api/licenses', requireMember(), async (req, res) => {
     const pending = await LicenseApplication.findOne({ guildId: GUILD_ID, discordId: req.userId, type, status: 'pending' }).catch(() => null);
     if (pending) return res.status(400).json({ error: 'You already have a pending application for this license.' });
     const approved = await LicenseApplication.findOne({ guildId: GUILD_ID, discordId: req.userId, type, status: 'approved' }).catch(() => null);
-    if (approved) return res.status(400).json({ error: `You already hold a ${type} license.` });
+    if (approved) {
+      const heldNow = await heldLicensesFor(req.userId);
+      const h = heldNow.find((x) => x.type === type);
+      if (h && h.valid) return res.status(400).json({ error: `You already hold a valid ${type} license${h.expiresAt ? ` (until ${new Date(h.expiresAt).toLocaleDateString()})` : ''}. Renew it from this page when it expires.` });
+    }
     const appDoc = await LicenseApplication.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: String(req.body?.robloxName || '').trim().slice(0, 60), characterName: String(req.body?.characterName || '').trim().slice(0, 80), type, reason: String(req.body?.reason || '').trim().slice(0, 1000), status: 'pending', createdAt: new Date(), updatedAt: new Date() });
     res.status(201).json({ success: true, application: appDoc.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/licenses/mine', requireMember(), async (req, res) => {
   const rows = await LicenseApplication.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).lean().catch(() => []);
-  res.json({ applications: rows });
+  res.json({ applications: rows, held: await heldLicensesFor(req.userId), fees: LICENSE_FEES, validityDays: LICENSE_VALIDITY_DAYS });
+});
+app.post('/api/licenses/renew', requireMember(), async (req, res) => {
+  try {
+    const type = String(req.body?.type || '');
+    if (!LICENSE_TYPES.includes(type)) return res.status(400).json({ error: 'Unknown license type.' });
+    const heldNow = await heldLicensesFor(req.userId);
+    const h = heldNow.find((x) => x.type === type);
+    if (!h) return res.status(400).json({ error: 'You do not hold this license yet — apply for it first.' });
+    if (h.valid && h.expiresAt && new Date(h.expiresAt) > new Date(Date.now() + 7 * 86400000)) return res.status(400).json({ error: `Your ${type} license is valid until ${new Date(h.expiresAt).toLocaleDateString()} — renewal opens 7 days before expiry.` });
+    const fee = LICENSE_FEES[type] || 250;
+    const rows = await civLedgerFor(req.userId);
+    const { balance } = ledgerBalance(rows);
+    if (balance < fee) return res.status(400).json({ error: `Renewal costs $${fee.toLocaleString()} but your balance is $${balance.toLocaleString()}. Earn wages first (in-game with a job).` });
+    const expiresAt = new Date(Date.now() + LICENSE_VALIDITY_DAYS * 86400000);
+    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: h.robloxName || '', kind: 'expense', amount: fee, reason: `License renewal — ${type}`, byId: req.userId, createdAt: new Date() });
+    await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: req.userId }, { $set: { [`license_${type}`]: true, [`license_${type}Expires`]: expiresAt, [`licenseRemind_${type}`]: null } }).catch(() => null);
+    await writeAudit(req.userId, 'license.renew', 'cad_character', req.userId, { type, fee });
+    res.json({ success: true, expiresAt });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/licenses', requireRole(STAFF_ROLES), async (req, res) => {
   const status = String(req.query.status || 'pending');
@@ -5476,7 +5536,7 @@ app.patch('/api/licenses/:id', requireRole(STAFF_ROLES), async (req, res) => {
     const claimed = await LicenseApplication.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status: decision, decidedById: req.userId, decidedAt: new Date(), denyReason: decision === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Application not found or already decided.' });
     if (decision === 'approved') {
-      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId }, { $set: { [`license_${claimed.type}`]: true } }).catch(() => null);
+      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId }, { $set: { [`license_${claimed.type}`]: true, [`license_${claimed.type}Expires`]: new Date(Date.now() + LICENSE_VALIDITY_DAYS * 86400000), [`licenseRemind_${claimed.type}`]: null } }).catch(() => null);
     }
     const label = { drivers: "Driver's License", firearms: 'Firearm License', business: 'Business License', watercraft: 'Watercraft License', pilot: "Pilot's License" }[claimed.type] || claimed.type;
     const text = decision === 'approved'
@@ -5776,7 +5836,7 @@ app.get('/api/admin/member/:discordId', requireRole(['administration', 'ownershi
         discordUsername: staffEntry?.username || verif?.discordUsername || null,
         roles,
         verification: verif ? { robloxId: String(verif.robloxId), robloxUsername: _robloxNameCache.get(String(verif.robloxId)) || null, verifiedAt: verif.verifiedAt || null } : null,
-        characters: chars.map((c) => ({ name: c.name, callsign: c.callsign, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, available: !!c.available, licenses: { drivers: !!c.license_drivers, firearms: !!c.license_firearms, business: !!c.license_business, watercraft: !!c.license_watercraft, pilot: !!c.license_pilot } })),
+        characters: chars.map((c) => ({ name: c.name, callsign: c.callsign, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, available: !!c.available, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft'), pilot: licValid(c, 'pilot') } })),
         infractions: infractions.map((i) => ({ type: i.type, status: i.status, caseNumber: i.caseNumber, reason: i.reason, issuedById: i.issuedById, createdAt: i.createdAt, endsAt: i.endsAt || null })),
         infractionCounts: infCounts,
         issuedCount,
@@ -5901,6 +5961,23 @@ app.get('/api/cad/warrants/pending', requireMember(), async (req, res) => {
     res.json({ warrants: rows });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.patch('/api/cad/warrants/:id/hearing', requireMember(), async (req, res) => {
+  try {
+    const w = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!w) return res.status(404).json({ error: 'Warrant not found.' });
+    if (!(await cadIsJudge(req, w.division))) return res.status(403).json({ error: 'Only a judge can set hearing dates.' });
+    const raw = req.body?.hearingAt;
+    const hearingAt = raw ? new Date(raw) : null;
+    if (raw && isNaN(hearingAt)) return res.status(400).json({ error: 'Invalid hearing date.' });
+    await CadWarrant.updateOne({ _id: w._id }, { $set: { hearingAt, hearingReminded: false, updatedAt: new Date() } });
+    await writeAudit(req.userId, 'cad.warrant_hearing', 'cad_warrant', String(w._id), { subjectName: w.subjectName, hearingAt: hearingAt ? hearingAt.toISOString() : null });
+    if (hearingAt) {
+      const ch = await CadCharacter.findOne({ guildId: GUILD_ID, $or: [{ name: w.subjectName }, { robloxUsername: w.subjectName }] }).lean().catch(() => null);
+      if (ch?.discordId) await sendDM(ch.discordId, { components: [C.container(C.text(`### Court hearing scheduled\nA court hearing for **${w.subjectName}** is scheduled for **${hearingAt.toLocaleString()}**.\n\nShow up in-game or you may face failure-to-appear charges.`))] }).catch(() => null);
+    }
+    res.json({ success: true, hearingAt });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
   try {
     const current = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
@@ -5909,7 +5986,7 @@ app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
     const deny = String(req.body?.decision || '') === 'deny';
     const judgeChar = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).lean().catch(() => null);
     const signerName = judgeChar ? `${judgeChar.callsign} · ${judgeChar.name} (Judge)` : 'Management';
-    const claimed = await CadWarrant.findOneAndUpdate({ _id: current._id, status: 'requested' }, { $set: { status: deny ? 'denied' : 'active', signedById: req.userId, signedByName: signerName, signedAt: new Date(), denyReason: deny ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    const claimed = await CadWarrant.findOneAndUpdate({ _id: current._id, status: 'requested' }, { $set: { status: deny ? 'denied' : 'active', signedById: req.userId, signedByName: signerName, signedAt: new Date(), expiresAt: deny ? null : warrantExpiryDate(), hearingAt: (!deny && req.body?.hearingAt && !isNaN(new Date(req.body.hearingAt))) ? new Date(req.body.hearingAt) : null, hearingReminded: false, denyReason: deny ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(409).json({ error: 'This warrant was already decided.' });
     if (claimed.issuedById) {
       const text = deny
@@ -6333,6 +6410,29 @@ async function checkQueueBacklog() {
     await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## ⚠️ ER:LC relay backlog\nThe bot command queue has a command waiting over **${Math.round(ageMin)} minutes**: \`${String(oldest.command || '').slice(0, 120)}\`. The bot may be offline or stuck — ER:LC commands (hints, bans, permissions) will fail until it recovers.`))] }).catch(() => null);
   }
 }
+let _lastSweepAt = 0;
+async function runCadSweeps() {
+  if (Date.now() - _lastSweepAt < 300000) return;
+  _lastSweepAt = Date.now();
+  await CadWarrant.updateMany({ guildId: GUILD_ID, status: 'active', expiresAt: { $lt: new Date(), $ne: null } }, { $set: { status: 'expired', expiredAt: new Date() } }).catch(() => null);
+  const soon = new Date(Date.now() + 65 * 60000);
+  const hearings = await CadWarrant.find({ guildId: GUILD_ID, status: 'active', hearingAt: { $gte: new Date(), $lte: soon }, hearingReminded: { $ne: true } }).limit(20).lean().catch(() => []);
+  for (const w of hearings) {
+    await CadWarrant.updateOne({ _id: w._id }, { $set: { hearingReminded: true } }).catch(() => null);
+    const ch = await CadCharacter.findOne({ guildId: GUILD_ID, $or: [{ name: w.subjectName }, { robloxUsername: w.subjectName }] }).lean().catch(() => null);
+    if (ch?.discordId) await sendDM(ch.discordId, { components: [C.container(C.text(`### Court hearing soon\nYour court hearing (${w.subjectName}) is at **${new Date(w.hearingAt).toLocaleString()}** — less than an hour away. Head in-game and be ready.`))] }).catch(() => null);
+  }
+  const licSoon = new Date(Date.now() + 72 * 3600000);
+  const licChars = await CadCharacter.find({ guildId: GUILD_ID, $or: LICENSE_TYPES.map((t) => ({ [`license_${t}Expires`]: { $gte: new Date(), $lte: licSoon } })) }).lean().catch(() => []);
+  for (const c of licChars) {
+    const expiring = LICENSE_TYPES.filter((t) => c[`license_${t}Expires`] && new Date(c[`license_${t}Expires`]) >= new Date() && new Date(c[`license_${t}Expires`]) <= licSoon && String(c[`licenseRemind_${t}`] || '') !== new Date(c[`license_${t}Expires`]).toISOString());
+    if (!expiring.length || !c.discordId) continue;
+    const set = {};
+    for (const t of expiring) set[`licenseRemind_${t}`] = new Date(c[`license_${t}Expires`]).toISOString();
+    await CadCharacter.updateOne({ _id: c._id }, { $set: set }).catch(() => null);
+    await sendDM(c.discordId, { components: [C.container(C.text(`### License expiring soon\nYour **${expiring.join(', ')}** license${expiring.length > 1 ? 's expire' : ' expires'} within 72 hours (${expiring.map((t) => `${t}: ${new Date(c[`license_${t}Expires`]).toLocaleDateString()}`).join(' · ')}).\n\nRenew instantly from the Licenses page before it lapses.`))] }).catch(() => null);
+  }
+}
 let _lastWageAt = 0;
 async function sampleStatus() {
   try {
@@ -6362,6 +6462,7 @@ async function sampleStatus() {
       }
     }
   } catch {}
+  try { await runCadSweeps(); } catch {}
   // Hourly hygiene (deterministic, not random): prune uptime samples
   // past the 7-day history window + finished relay docs, and watch
   // for a stuck bot relay queue.
@@ -6374,6 +6475,23 @@ async function sampleStatus() {
 }
 setTimeout(sampleStatus, 5000);
 setInterval(sampleStatus, 60000);
+app.get('/api/leaderboards', async (req, res) => {
+  try {
+    const since7 = new Date(Date.now() - 7 * 86400000), since30 = new Date(Date.now() - 30 * 86400000);
+    const [units, earners, compliant, richest] = await Promise.all([
+      CadCall.aggregate([{ $match: { guildId: GUILD_ID, createdAt: { $gte: since7 }, assignedCallsign: { $ne: null } } }, { $group: { _id: '$assignedCallsign', n: { $sum: 1 } } }, { $sort: { n: -1 } }, { $limit: 5 }]).catch(() => []),
+      CivLedger.aggregate([{ $match: { guildId: GUILD_ID, kind: 'income', createdAt: { $gte: since30 }, robloxName: { $nin: ['', null] } } }, { $group: { _id: '$robloxName', total: { $sum: '$amount' } } }, { $sort: { total: -1 } }, { $limit: 5 }]).catch(() => []),
+      CivLedger.aggregate([{ $match: { guildId: GUILD_ID, kind: 'fine', status: 'paid', createdAt: { $gte: since30 }, robloxName: { $nin: ['', null] } } }, { $group: { _id: '$robloxName', n: { $sum: 1 }, total: { $sum: '$amount' } } }, { $sort: { n: -1 } }, { $limit: 5 }]).catch(() => []),
+      (async () => {
+        const rows = await CivLedger.find({ guildId: GUILD_ID, robloxName: { $nin: ['', null] } }).select('robloxName kind amount status').lean().catch(() => []);
+        const m = new Map();
+        for (const r of rows) { let d = 0; if (r.kind === 'income') d = r.amount || 0; else if (r.kind === 'expense') d = -(r.amount || 0); else if (r.kind === 'fine' && r.status === 'paid') d = -(r.amount || 0); m.set(r.robloxName, (m.get(r.robloxName) || 0) + d); }
+        return [...m.entries()].map(([_id, bal]) => ({ _id, bal })).sort((a, b) => b.bal - a.bal).slice(0, 5);
+      })(),
+    ]);
+    res.json({ units: units.map((u) => ({ name: u._id, count: u.n })), earners: earners.map((e) => ({ name: e._id, total: e.total })), compliant: compliant.map((c) => ({ name: c._id, count: c.n, total: c.total })), richest: richest.map((b) => ({ name: b._id, balance: b.bal })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/status/history', requireMember(), async (req, res) => {
   try {
     const hours = Math.min(168, Math.max(1, Number(req.query.hours || 24)));
