@@ -2861,7 +2861,7 @@ app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
       location: String(location || '').trim().slice(0, 180) || 'Not provided',
       description: String(description || '').trim().slice(0, 1000),
       priority: cadSuggestPriority(`${typeName} ${description || ''} ${location || ''}`, priority),
-      status: 'pending', source: ch.division === 'civ' ? 'civilian' : 'manual',
+      status: 'pending', subjectName: String(req.body?.subjectName || '').trim().slice(0, 80) || null, source: ch.division === 'civ' ? 'civilian' : 'manual',
       createdByCharacterId: String(ch._id), createdByName: `${ch.callsign} · ${ch.name}`,
       timeline: [{ at: new Date(), by: `${ch.callsign} · ${ch.name}`, text: `Call created (${CAD_STATUS_LABELS.pending})` }],
       createdAt: new Date(), updatedAt: new Date(),
@@ -2958,7 +2958,7 @@ app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => 
     const ch = req.cadChar;
     if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not take calls.' });
     const available = !!req.body?.available;
-    await CadCharacter.updateOne({ _id: ch._id }, { $set: { available } });
+    await CadCharacter.updateOne({ _id: ch._id }, { $set: { available, availableSince: available ? new Date() : null } });
     let autoAssigned = null;
     if (available) {
       const pending = await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean();
@@ -3243,7 +3243,7 @@ app.post('/api/cad/radio/availability', requireMember(), async (req, res) => {
     if (!ch) return res.status(404).json({ error: 'Unit not found.' });
     if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not take calls.' });
     if (!(await cadRadioAuthority(req, res, ch.division))) return;
-    await CadCharacter.updateOne({ _id: ch._id }, { $set: { available: !!available } });
+    await CadCharacter.updateOne({ _id: ch._id }, { $set: { available: !!available, availableSince: available ? new Date() : null } });
     let autoAssigned = null;
     if (available) {
       const pending = await CadCall.findOne({ guildId: GUILD_ID, division: ch.division, status: 'pending' }).sort({ priority: 1, createdAt: 1 }).lean();
@@ -5010,5 +5010,323 @@ app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+
+// ─── CAD warrants + record checks + flags ───
+const CadWarrant = mongoose.model('CadWarrant', new mongoose.Schema({}, { strict: false }));
+async function cadBoardAuthority(req, division) {
+  if (await cadIsMgmt(req)) return true;
+  const heads = await cadHeadsMap();
+  if (heads[division] === req.userId) return true;
+  if (await cadIsDispatcherOf(req, division)) return true;
+  const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division }).catch(() => 0);
+  return mine > 0;
+}
+app.post('/api/cad/warrants', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.body?.division || 'le');
+    if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Warrants are issued from a department board.' });
+    if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+    const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
+    if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
+    const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, reason: String(req.body?.reason || '').trim().slice(0, 500), status: 'active', issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
+    res.status(201).json({ success: true, warrant: w.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/warrants', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+    const rows = await CadWarrant.find({ guildId: GUILD_ID, division, status: 'active' }).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ warrants: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/cad/warrants/:id', requireMember(), async (req, res) => {
+  try {
+    const w = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!w) return res.status(404).json({ error: 'Warrant not found.' });
+    if (!(await cadBoardAuthority(req, w.division))) return res.status(403).json({ error: 'No access to this board.' });
+    await CadWarrant.updateOne({ _id: w._id }, { $set: { status: 'cleared', clearedById: req.userId, clearedAt: new Date() } });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/flags', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+    const [warrants, bolos] = await Promise.all([
+      CadWarrant.find({ guildId: GUILD_ID, division, status: 'active' }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []),
+      ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []),
+    ]);
+    res.json({ warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, _id: String(w._id) })), bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/check', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    if (!q) return res.status(400).json({ error: 'Enter a name, callsign or Roblox username to check.' });
+    if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+    const rx = new RegExp(escapeRegExp(q), 'i');
+    const [characters, bolos, warrants, calls] = await Promise.all([
+      CadCharacter.find({ guildId: GUILD_ID, $or: [{ name: rx }, { callsign: rx }, { robloxUsername: rx }, { discordName: rx }] }).limit(10).lean().catch(() => []),
+      ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', robloxUsername: rx, status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).limit(10).lean().catch(() => []),
+      CadWarrant.find({ guildId: GUILD_ID, division, status: 'active', subjectName: rx }).limit(10).lean().catch(() => []),
+      CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: rx }, { description: rx }] }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
+    ]);
+    res.json({
+      characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: !!c.license_drivers, business: !!c.license_business, watercraft: !!c.license_watercraft, pilot: !!c.license_pilot } })),
+      bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
+      warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
+      calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, createdAt: c.createdAt })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Live bodycam (WebRTC signaling relay stored in Mongo) ───
+const CadLiveSession = mongoose.model('CadLiveSession', new mongoose.Schema({}, { strict: false }));
+app.post('/api/cad/bodycam/live/start', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not broadcast bodycam.' });
+    await CadLiveSession.updateMany({ guildId: GUILD_ID, characterId: String(ch._id), status: 'live' }, { $set: { status: 'ended', updatedAt: new Date() } }).catch(() => null);
+    const s = await CadLiveSession.create({ guildId: GUILD_ID, division: ch.division, characterId: String(ch._id), callsign: ch.callsign, name: ch.name, status: 'live', viewers: [], signals: [], startedAt: new Date(), updatedAt: new Date() });
+    res.status(201).json({ success: true, sessionId: String(s._id) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/bodycam/live/:id/heartbeat', requireMember(), cadAuth, async (req, res) => {
+  const s = await CadLiveSession.findOne({ _id: req.params.id, guildId: GUILD_ID, characterId: String(req.cadChar._id) }).catch(() => null);
+  if (!s) return res.status(404).json({ error: 'Live session not found.' });
+  await CadLiveSession.updateOne({ _id: s._id }, { $set: { status: 'live', updatedAt: new Date() } });
+  res.json({ success: true });
+});
+app.post('/api/cad/bodycam/live/:id/stop', requireMember(), cadAuth, async (req, res) => {
+  const s = await CadLiveSession.findOne({ _id: req.params.id, guildId: GUILD_ID, characterId: String(req.cadChar._id) }).catch(() => null);
+  if (!s) return res.status(404).json({ error: 'Live session not found.' });
+  await CadLiveSession.updateOne({ _id: s._id }, { $set: { status: 'ended', updatedAt: new Date() } });
+  res.json({ success: true });
+});
+app.get('/api/cad/bodycam/live', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || '');
+    if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
+    const canView = await cadCanViewBodycam(req, division);
+    if (!canView) return res.json({ canView: false, sessions: [] });
+    const sessions = await CadLiveSession.find({ guildId: GUILD_ID, division, status: 'live', updatedAt: { $gte: new Date(Date.now() - 90000) } }).sort({ startedAt: -1 }).limit(20).lean();
+    res.json({ canView: true, sessions: sessions.map((s) => ({ _id: String(s._id), callsign: s.callsign, name: s.name, startedAt: s.startedAt, updatedAt: s.updatedAt })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/bodycam/live/:id/join', requireMember(), async (req, res) => {
+  try {
+    const s = await CadLiveSession.findOne({ _id: req.params.id, guildId: GUILD_ID, status: 'live' }).lean().catch(() => null);
+    if (!s) return res.status(404).json({ error: 'That broadcast has ended.' });
+    if (!(await cadCanViewBodycam(req, s.division))) return res.status(403).json({ error: 'Your rank cannot view this division\'s bodycam.' });
+    const peerId = `v-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    const viewers = [...(s.viewers || []), { peerId, at: new Date() }].slice(-50);
+    await CadLiveSession.updateOne({ _id: s._id }, { $set: { viewers, updatedAt: new Date() } });
+    res.json({ success: true, peerId, callsign: s.callsign });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/bodycam/live/:id/signal', requireMember(), async (req, res) => {
+  try {
+    const s = await CadLiveSession.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!s) return res.status(404).json({ error: 'Live session not found.' });
+    const entry = { from: String(req.body?.peerId || 'viewer').slice(0, 60), kind: String(req.body?.kind || 'ice').slice(0, 20), target: req.body?.target ? String(req.body.target).slice(0, 60) : null, payload: req.body?.payload ?? null, at: new Date() };
+    const signals = [...(s.signals || []), entry].slice(-300);
+    await CadLiveSession.updateOne({ _id: s._id }, { $set: { signals, updatedAt: new Date() } });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/bodycam/live/:id/signals', requireMember(), async (req, res) => {
+  try {
+    const s = await CadLiveSession.findOne({ _id: req.params.id, guildId: GUILD_ID }).select('signals status division').lean().catch(() => null);
+    if (!s) return res.status(404).json({ error: 'Live session not found.' });
+    const since = Number(req.query.since || 0);
+    const peerId = String(req.query.peerId || '');
+    const signals = (s.signals || []).filter((x) => new Date(x.at).getTime() > since && (!peerId || !x.target || x.target === peerId || x.from === peerId));
+    res.json({ status: s.status, signals });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── ER:LC rotating :hint announcements (Administration) ───
+const ErlcHint = mongoose.model('ErlcHint', new mongoose.Schema({}, { strict: false }));
+let hintCursor = 0;
+async function sendNextHint() {
+  const hints = await ErlcHint.find({ guildId: GUILD_ID, enabled: true }).sort({ createdAt: 1 }).lean().catch(() => []);
+  if (!hints.length) return { sent: false };
+  const h = hints[hintCursor % hints.length];
+  hintCursor += 1;
+  const r = await runErlcCommand(`:hint ${h.text}`).catch((e) => ({ ok: false, message: e.message }));
+  await ErlcHint.updateOne({ _id: h._id }, { $set: { lastSentAt: new Date(), lastResult: r?.ok ? 'ok' : String(r?.message || 'failed').slice(0, 200) } }).catch(() => null);
+  return { sent: !!r?.ok, hint: h, result: r };
+}
+app.get('/api/admin/erlc-hints', requireRole(['ownership']), async (req, res) => {
+  const rows = await ErlcHint.find({ guildId: GUILD_ID }).sort({ createdAt: 1 }).lean().catch(() => []);
+  const intervalMin = Math.max(1, Number(process.env.HINT_INTERVAL_MIN || 3));
+  res.json({ hints: rows, intervalMin });
+});
+app.post('/api/admin/erlc-hints', requireRole(['ownership']), async (req, res) => {
+  try {
+    const text = String(req.body?.text || '').trim().slice(0, 200);
+    if (!text) return res.status(400).json({ error: 'Hint text is required.' });
+    const h = await ErlcHint.create({ guildId: GUILD_ID, text, enabled: req.body?.enabled !== false, createdAt: new Date() });
+    res.status(201).json({ success: true, hint: h.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/admin/erlc-hints/:id', requireRole(['ownership']), async (req, res) => {
+  try {
+    const h = await ErlcHint.findOne({ _id: req.params.id, guildId: GUILD_ID }).catch(() => null);
+    if (!h) return res.status(404).json({ error: 'Hint not found.' });
+    const $set = {};
+    if (req.body?.text !== undefined) $set.text = String(req.body.text).trim().slice(0, 200);
+    if (req.body?.enabled !== undefined) $set.enabled = !!req.body.enabled;
+    if ($set.text === '') return res.status(400).json({ error: 'Hint text cannot be empty.' });
+    await ErlcHint.updateOne({ _id: h._id }, { $set });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/admin/erlc-hints/:id', requireRole(['ownership']), async (req, res) => {
+  const h = await ErlcHint.deleteOne({ _id: req.params.id, guildId: GUILD_ID }).catch(() => null);
+  if (!h?.deletedCount) return res.status(404).json({ error: 'Hint not found.' });
+  res.json({ success: true });
+});
+app.post('/api/admin/erlc-hints/send-now', requireRole(['ownership']), async (req, res) => {
+  const out = await sendNextHint().catch((e) => ({ sent: false, result: { message: e.message } }));
+  if (!out.sent) return res.status(400).json({ error: out.result?.message || 'No enabled hints to send (or the bot could not deliver it).' });
+  res.json({ success: true, text: out.hint.text });
+});
+setInterval(() => { sendNextHint().catch(() => null); }, Math.max(1, Number(process.env.HINT_INTERVAL_MIN || 3)) * 60 * 1000);
+
+// ─── Licenses (apply on web, staff approve, CAD characters get flagged) ───
+const LicenseApplication = mongoose.model('LicenseApplication', new mongoose.Schema({}, { strict: false }));
+const LICENSE_TYPES = ['drivers', 'business', 'watercraft', 'pilot'];
+app.post('/api/licenses', requireMember(), async (req, res) => {
+  try {
+    const type = String(req.body?.type || 'drivers');
+    if (!LICENSE_TYPES.includes(type)) return res.status(400).json({ error: 'Unknown license type.' });
+    const pending = await LicenseApplication.findOne({ guildId: GUILD_ID, discordId: req.userId, type, status: 'pending' }).catch(() => null);
+    if (pending) return res.status(400).json({ error: 'You already have a pending application for this license.' });
+    const approved = await LicenseApplication.findOne({ guildId: GUILD_ID, discordId: req.userId, type, status: 'approved' }).catch(() => null);
+    if (approved) return res.status(400).json({ error: `You already hold a ${type} license.` });
+    const appDoc = await LicenseApplication.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: String(req.body?.robloxName || '').trim().slice(0, 60), characterName: String(req.body?.characterName || '').trim().slice(0, 80), type, reason: String(req.body?.reason || '').trim().slice(0, 1000), status: 'pending', createdAt: new Date(), updatedAt: new Date() });
+    res.status(201).json({ success: true, application: appDoc.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/licenses/mine', requireMember(), async (req, res) => {
+  const rows = await LicenseApplication.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).lean().catch(() => []);
+  res.json({ applications: rows });
+});
+app.get('/api/licenses', requireRole(STAFF_ROLES), async (req, res) => {
+  const status = String(req.query.status || 'pending');
+  const rows = await LicenseApplication.find({ guildId: GUILD_ID, ...(status !== 'all' ? { status } : {}) }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []);
+  res.json({ applications: rows });
+});
+app.patch('/api/licenses/:id', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const decision = String(req.body?.status || '');
+    if (!['approved', 'denied'].includes(decision)) return res.status(400).json({ error: 'Decision must be approved or denied.' });
+    const claimed = await LicenseApplication.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status: decision, decidedById: req.userId, decidedAt: new Date(), denyReason: decision === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!claimed) return res.status(404).json({ error: 'Application not found or already decided.' });
+    if (decision === 'approved') {
+      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId }, { $set: { [`license_${claimed.type}`]: true } }).catch(() => null);
+    }
+    const label = { drivers: "Driver's License", business: 'Business License', watercraft: 'Watercraft License', pilot: "Pilot's License" }[claimed.type] || claimed.type;
+    const text = decision === 'approved'
+      ? `### License approved\nYour **${label}** application has been approved. It now shows on your CAD character(s).\n\n**Application ID**\n\`${claimed._id}\``
+      : `### License DENIED\nYour **${label}** application was denied.${claimed.denyReason ? `\n\n**Reason**\n> ${claimed.denyReason}` : ''}\n\n**Application ID**\n\`${claimed._id}\``;
+    await sendDM(claimed.discordId, { components: [C.container(C.text(text))] }).catch(() => null);
+    await writeAudit(req.userId, `license.${decision}`, 'license_application', String(claimed._id), { type: claimed.type });
+    res.json({ success: true, application: claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Management: activity heatmap, member timeline, CAD quota ───
+app.get('/api/management/activity-heatmap', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const days = Math.min(90, Math.max(1, Number(req.query.days || 30)));
+    const since = new Date(Date.now() - days * 86400000);
+    const grid = Array.from({ length: 7 }, () => Array(24).fill(0));
+    let total = 0;
+    const bucket = (d) => { const dt = new Date(d); if (isNaN(dt)) return; grid[dt.getDay()][dt.getHours()] += 1; total += 1; };
+    const shifts = await Shift.find({ createdAt: { $gte: since } }).select('createdAt clockInAt startTime').lean().catch(() => []);
+    for (const s of shifts) bucket(s.clockInAt || s.startTime || s.createdAt);
+    const calls = await CadCall.find({ createdAt: { $gte: since } }).select('timeline').lean().catch(() => []);
+    for (const c of calls) for (const t of (c.timeline || [])) bucket(t.at);
+    res.json({ days, grid, total, note: 'Rows are Sunday→Saturday (local server time). Sources: shift clock-ins + CAD call activity.' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/cad-quota', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const days = Math.min(90, Math.max(1, Number(req.query.days || 7)));
+    const since = new Date(Date.now() - days * 86400000);
+    const calls = await CadCall.find({ guildId: GUILD_ID, status: 'closed', updatedAt: { $gte: since }, assignedCharacterId: { $exists: true, $ne: null } }).select('assignedCharacterId division').lean().catch(() => []);
+    const byChar = new Map();
+    for (const c of calls) byChar.set(c.assignedCharacterId, (byChar.get(c.assignedCharacterId) || 0) + 1);
+    const out = [];
+    for (const [cid, handled] of byChar.entries()) {
+      const ch = await CadCharacter.findById(cid).select('discordId callsign name division').lean().catch(() => null);
+      if (!ch) continue;
+      out.push({ characterId: cid, discordId: ch.discordId, callsign: ch.callsign, name: ch.name, division: ch.division, callsHandled: handled });
+    }
+    out.sort((a, b) => b.callsHandled - a.callsHandled);
+    const byUser = {};
+    for (const r of out) byUser[r.discordId] = (byUser[r.discordId] || 0) + r.callsHandled;
+    res.json({ days, rows: out, byUser });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/timeline/:discordId', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const id = String(req.params.discordId || '');
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord user ID.' });
+    const entries = [];
+    const run = async (model, fields, map) => {
+      try {
+        const rows = await model.find({ $or: fields.map((f) => ({ [f]: id })) }).limit(100).lean();
+        for (const r of rows) { const e = map(r); if (e) entries.push(e); }
+      } catch {}
+    };
+    const at = (r) => r.timestamp || r.createdAt || r.decidedAt || r.closedAt || null;
+    await run(ModCase, ['targetId', 'userId', 'discordId', 'targetDiscordId'], (r) => ({ at: at(r), type: 'Discord moderation', label: `${r.action || r.type || 'Case'}${r.caseId ? ` · ${r.caseId}` : ''}`, detail: r.reason || r.notes || null, status: r.status || null }));
+    await run(ErlcPunishment, ['loggedById', 'discordId', 'targetId'], (r) => ({ at: at(r), type: 'ER:LC punishment', label: `${r.type || 'Punishment'} · ${r.robloxUsername || 'player'}${r.punishmentId ? ` · ${r.punishmentId}` : ''}`, detail: r.reason || null, status: r.status || null }));
+    await run(Appeal, ['discordId', 'authorId', 'userId', 'submittedBy'], (r) => ({ at: at(r), type: 'Appeal', label: `Appeal (${r.type || 'ban'}) · ${r.robloxName || ''}`, detail: r.reason || null, status: r.status || null }));
+    await run(Ticket, ['authorId', 'userId', 'createdBy', 'openedBy'], (r) => ({ at: at(r), type: 'Ticket', label: `Ticket ${r.ticketId || r._id}`, detail: r.subject || r.title || null, status: r.status || null }));
+    await run(LeaveOfAbsence, ['discordId', 'userId'], (r) => ({ at: at(r), type: 'LOA', label: `LOA ${r.loaId || ''}`, detail: r.reason || null, status: r.status || null }));
+    await run(Partnership, ['representativeId', 'managerId'], (r) => ({ at: at(r), type: 'Partnership', label: `Partnership · ${r.serverName || ''}`, detail: r.partnershipId || null, status: 'active' }));
+    await run(Suggestion, ['authorId', 'userId', 'discordId'], (r) => ({ at: at(r), type: 'Suggestion', label: `Suggestion ${r.sugId || r.suggestionId || ''}`, detail: String(r.content || r.text || '').slice(0, 200) || null, status: r.status || null }));
+    await run(PlayerReport, ['reporterId', 'targetId', 'reportedId', 'targetDiscordId'], (r) => ({ at: at(r), type: 'Player report', label: `Report · ${r.robloxUsername || r.targetName || ''}`, detail: r.reason || r.description || null, status: r.status || null }));
+    await run(LicenseApplication, ['discordId'], (r) => ({ at: at(r), type: 'License', label: `${r.type} license application`, detail: r.denyReason || null, status: r.status || null }));
+    entries.sort((a, b2) => new Date(b2.at || 0) - new Date(a.at || 0));
+    res.json({ discordId: id, entries: entries.slice(0, 250) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Ownership: full data export (Bot Control) ───
+app.get('/api/admin/export', requireRole(['ownership']), async (req, res) => {
+  try {
+    const out = { exportedAt: new Date(), guildId: GUILD_ID, collections: {} };
+    for (const name of mongoose.modelNames()) {
+      if (['CadLiveSession', 'ErlcCommandQueue'].includes(name)) continue;
+      try { out.collections[name] = await mongoose.model(name).find({}).limit(5000).lean(); } catch {}
+    }
+    res.setHeader('Content-Disposition', `attachment; filename="aksrp-export-${Date.now()}.json"`);
+    res.json(out);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Public status widget data (ER:LC players + API health) ───
+let _statusCache = { at: 0, data: null };
+app.get('/api/status', async (req, res) => {
+  if (Date.now() - _statusCache.at < 20000 && _statusCache.data) return res.json(_statusCache.data);
+  const data = { ok: true, at: new Date(), apiUptimeSec: Math.round(process.uptime()), mongoConnected: mongoose.connection.readyState === 1, erlc: null };
+  try {
+    const r = await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true', { headers: { 'server-key': process.env.ERLC_API_KEY || process.env.ERLC_SERVER_KEY || '' } });
+    if (r.ok) {
+      const j = await r.json().catch(() => ({}));
+      const players = Array.isArray(j.Players) ? j.Players.length : (j.PlayerCount ?? j.playerCount ?? null);
+      data.erlc = { name: j.Name || j.ServerName || null, players, maxPlayers: j.MaxPlayers ?? j.maxPlayers ?? null, queue: j.QueueCount ?? j.queueCount ?? (Array.isArray(j.Queue) ? j.Queue.length : null) };
+    }
+  } catch {}
+  _statusCache = { at: Date.now(), data };
+  res.json(data);
+});
 
 app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
