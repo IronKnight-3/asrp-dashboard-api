@@ -6257,6 +6257,19 @@ app.get('/api/management/onboarding', requireRole(MGMT_ROLES), async (req, res) 
     res.json({ members, counts, total: members.length });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Discord username resolver with cache. staffCacheName() only works once
+// the staff-list endpoint has warmed staffCache, so leaderboard rows
+// otherwise fell back to raw Discord IDs.
+const _discordNameCache = new Map();
+async function discordUsernameFor(id) {
+  const k = String(id || '');
+  if (!k) return null;
+  if (_discordNameCache.has(k)) return _discordNameCache.get(k);
+  const me = await fetchDiscordUserById(k).catch(() => null);
+  const name = me ? (me.global_name || me.username || null) : null;
+  if (name) _discordNameCache.set(k, name);
+  return name;
+}
 app.get('/api/staff/leaderboard', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const days = req.query.days === 'all' ? 0 : Math.max(1, Math.min(365, parseInt(req.query.days, 10) || 30));
@@ -6278,13 +6291,21 @@ app.get('/api/staff/leaderboard', requireRole(STAFF_ROLES), async (req, res) => 
     for (const f of feedback) { const r = row(f.staffId); if (r) { r.feedbackSum += Number(f.rating || 0); r.feedbackCount += 1; } }
     for (const i of infractions) { const r = row(i.issuedById); if (r) r.infractionsIssued += 1; }
     const nameMap = await trainingNameMap([...rows.keys()]).catch(() => new Map());
-    const out = [...rows.values()].map((r) => ({
-      discordId: r.discordId,
-      name: staffCacheName(r.discordId) || nameMap.get(r.discordId) || r.discordId,
-      shiftMinutes: Math.round(r.shiftMinutes), calls: r.calls, tickets: r.tickets,
-      feedbackAvg: r.feedbackCount ? +(r.feedbackSum / r.feedbackCount).toFixed(2) : null, feedbackCount: r.feedbackCount,
-      infractionsIssued: r.infractionsIssued,
-    }));
+    const unresolved = [...rows.keys()].filter((id) => !staffCacheName(id) && !_discordNameCache.has(id));
+    for (let i = 0; i < unresolved.length; i += 25) {
+      await Promise.all(unresolved.slice(i, i + 25).map((id) => discordUsernameFor(id))).catch(() => null);
+    }
+    const out = [...rows.values()].map((r) => {
+      const discordName = staffCacheName(r.discordId) || _discordNameCache.get(r.discordId) || null;
+      return {
+        discordId: r.discordId,
+        username: discordName,
+        name: discordName || nameMap.get(r.discordId) || r.discordId,
+        shiftMinutes: Math.round(r.shiftMinutes), calls: r.calls, tickets: r.tickets,
+        feedbackAvg: r.feedbackCount ? +(r.feedbackSum / r.feedbackCount).toFixed(2) : null, feedbackCount: r.feedbackCount,
+        infractionsIssued: r.infractionsIssued,
+      };
+    });
     out.sort((a, b) => b.shiftMinutes - a.shiftMinutes);
     res.json({ days: days || 'all', rows: out });
   } catch (err) { res.status(500).json({ error: err.message }); }
