@@ -6005,6 +6005,7 @@ app.get('/api/admin/member/:discordId', requireRole(['administration', 'ownershi
       StaffNote.find({ guildId: GUILD_ID, targetId: discordId }).sort({ createdAt: -1 }).limit(50).lean().catch(() => []),
       feedbackSummaryFor(discordId).catch(() => null),
     ]);
+    const altFlag = (await altFlagsForAll().catch(() => [])).find((f) => f.discordId === discordId) || null;
     res.json({
       profile: {
         discordId,
@@ -6024,6 +6025,7 @@ app.get('/api/admin/member/:discordId', requireRole(['administration', 'ownershi
         shifts30d: { count: shiftCount30, minutes: Math.round(shiftMins30) },
         staffNotes: staffNotesRaw.map((n) => ({ _id: String(n._id), authorId: n.authorId, authorName: staffCacheName(n.authorId), text: n.text, createdAt: n.createdAt })),
         feedback,
+        altFlag,
       },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -6136,6 +6138,155 @@ app.get('/api/staff/on-duty', requireMember(), async (req, res) => {
       .map((p) => ({ ...p, name: p.name || nameMap.get(p.discordId) || staffCacheName(p.discordId) || p.discordId }))
       .sort((a, b) => ((divRank[a.division] ?? 3) - (divRank[b.division] ?? 3)) || String(a.name).localeCompare(String(b.name)));
     res.json({ onDuty, count: onDuty.length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── Alt-account flags + onboarding tracker + staff leaderboard ───
+// Alt flags are computed live from Verification + active ER:LC bans:
+//  - shared_roblox: same Roblox account linked to 2+ Discord accounts
+//  - banned_roblox: linked Roblox account has an active ER:LC ban
+//  - banned_alt: both (shared account, at least one match banned)
+async function altFlagsForAll() {
+  const [verifs, bans] = await Promise.all([
+    Verification.find({ guildId: GUILD_ID }).select('discordId robloxId robloxUsername verifiedAt').lean().catch(() => []),
+    ErlcPunishment.find({ guildId: GUILD_ID, type: 'ban', status: 'active' }).select('robloxId robloxUsername').lean().catch(() => []),
+  ]);
+  const bannedIds = new Set(bans.map((b) => String(b.robloxId || '')).filter(Boolean));
+  const bannedNames = new Set(bans.map((b) => String(b.robloxUsername || '').toLowerCase()).filter(Boolean));
+  const byRoblox = new Map();
+  for (const v of verifs) {
+    if (!v.robloxId || !v.discordId) continue;
+    const k = String(v.robloxId);
+    if (!byRoblox.has(k)) byRoblox.set(k, []);
+    byRoblox.get(k).push(v);
+  }
+  const out = [];
+  for (const v of verifs) {
+    if (!v.robloxId || !v.discordId) continue;
+    const k = String(v.robloxId);
+    const others = (byRoblox.get(k) || []).filter((o) => String(o.discordId) !== String(v.discordId));
+    const banned = bannedIds.has(k) || bannedNames.has(String(v.robloxUsername || '').toLowerCase());
+    if (!others.length && !banned) continue;
+    out.push({
+      discordId: String(v.discordId),
+      robloxId: k,
+      robloxUsername: v.robloxUsername || null,
+      reason: banned ? (others.length ? 'banned_alt' : 'banned_roblox') : 'shared_roblox',
+      matched: others.map((o) => ({ discordId: String(o.discordId), robloxUsername: o.robloxUsername || null })),
+      verifiedAt: v.verifiedAt || null,
+    });
+  }
+  const sev = { banned_alt: 0, banned_roblox: 1, shared_roblox: 2 };
+  return out.sort((a, b) => ((sev[a.reason] ?? 9) - (sev[b.reason] ?? 9)) || String(a.robloxUsername || '').localeCompare(String(b.robloxUsername || '')));
+}
+app.get('/api/admin/alt-flags', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const flags = await altFlagsForAll();
+    const withNames = flags.map((f) => ({
+      ...f,
+      discordUsername: staffCacheName(f.discordId) || null,
+      matched: f.matched.map((m) => ({ ...m, discordUsername: staffCacheName(m.discordId) || null })),
+    }));
+    res.json({ flags: withNames, count: withNames.length, bannedCount: withNames.filter((f) => f.reason !== 'shared_roblox').length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/onboarding', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const staff = (Array.isArray(staffCache.data) ? staffCache.data : []).map((s) => ({ discordId: String(s.discordId), username: s.username || null }));
+    const ids = staff.map((s) => s.discordId);
+    const idOr = [{ discordId: { $in: ids } }, { userId: { $in: ids } }];
+    const [verifs, trainings, shifts] = await Promise.all([
+      Verification.find({ discordId: { $in: ids } }).select('discordId verifiedAt').lean().catch(() => []),
+      StaffTraining.find({ guildId: GUILD_ID, 'attendees.traineeId': { $in: ids } }).select('startAt attendees').lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, $or: idOr }).select('discordId userId startedAt').lean().catch(() => []),
+    ]);
+    const verMap = new Map(verifs.map((v) => [String(v.discordId), v.verifiedAt || null]));
+    const trainInfo = new Map();
+    for (const t of trainings) {
+      for (const a of (t.attendees || [])) {
+        const id = String(a.traineeId);
+        if (!trainInfo.has(id)) trainInfo.set(id, { attendedAt: null, passedAt: null });
+        const info = trainInfo.get(id);
+        const su = a.signedUpAt ? new Date(a.signedUpAt).getTime() : NaN;
+        if (!isNaN(su) && (!info.attendedAt || su < info.attendedAt)) info.attendedAt = su;
+        if (a.result === 'pass') {
+          const st = new Date(t.startAt).getTime();
+          if (!isNaN(st) && (!info.passedAt || st < info.passedAt)) info.passedAt = st;
+        }
+      }
+    }
+    const shiftInfo = new Map();
+    for (const s of shifts) {
+      const id = String(s.discordId || s.userId || '');
+      if (!id) continue;
+      if (!shiftInfo.has(id)) shiftInfo.set(id, { firstAt: null, count: 0 });
+      const info = shiftInfo.get(id);
+      info.count += 1;
+      const st = new Date(s.startedAt || s.createdAt).getTime();
+      if (!isNaN(st) && (!info.firstAt || st < info.firstAt)) info.firstAt = st;
+    }
+    const now = Date.now();
+    const members = staff.map((s) => {
+      const verifiedAt = verMap.get(s.discordId) || null;
+      const ti = trainInfo.get(s.discordId) || {};
+      const si = shiftInfo.get(s.discordId) || {};
+      const attendedAt = ti.attendedAt || null;
+      const passedAt = ti.passedAt || null;
+      const firstShiftAt = si.firstAt || null;
+      const shiftsCount = si.count || 0;
+      let stage = 0;
+      if (verifiedAt) stage = 1;
+      if (attendedAt) stage = 2;
+      if (passedAt) stage = 3;
+      if (firstShiftAt) stage = 4;
+      if (firstShiftAt && (now - firstShiftAt >= 30 * 86400000 || shiftsCount >= 14)) stage = 5;
+      const stepTimes = [null, verifiedAt, attendedAt, passedAt, firstShiftAt, firstShiftAt];
+      const lastProgressAt = stage > 0 ? (stepTimes[stage] ? new Date(stepTimes[stage]).toISOString() : null) : null;
+      const lastMs = lastProgressAt ? new Date(lastProgressAt).getTime() : (verifiedAt ? new Date(verifiedAt).getTime() : null);
+      return {
+        discordId: s.discordId, username: s.username, stage, shiftsCount,
+        verifiedAt: verifiedAt ? new Date(verifiedAt).toISOString() : null,
+        attendedAt: attendedAt ? new Date(attendedAt).toISOString() : null,
+        passedAt: passedAt ? new Date(passedAt).toISOString() : null,
+        firstShiftAt: firstShiftAt ? new Date(firstShiftAt).toISOString() : null,
+        lastProgressAt,
+        stuckDays: stage < 5 && lastMs ? Math.floor((now - lastMs) / 86400000) : null,
+      };
+    }).sort((a, b) => (a.stage - b.stage) || ((b.stuckDays || 0) - (a.stuckDays || 0)));
+    const counts = {};
+    for (const m of members) counts[m.stage] = (counts[m.stage] || 0) + 1;
+    res.json({ members, counts, total: members.length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/staff/leaderboard', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const days = req.query.days === 'all' ? 0 : Math.max(1, Math.min(365, parseInt(req.query.days, 10) || 30));
+    const since = days ? new Date(Date.now() - days * 86400000) : new Date(0);
+    const [shifts, calls, tickets, feedback, infractions, allChars] = await Promise.all([
+      Shift.find({ guildId: GUILD_ID, startedAt: { $gte: since } }).select('discordId userId startedAt createdAt clockOutAt endedAt durationMinutes').lean().catch(() => []),
+      CadCall.find({ guildId: GUILD_ID, status: 'closed', createdAt: { $gte: since } }).select('assignedCharacterId').lean().catch(() => []),
+      Ticket.find({ guildId: GUILD_ID, closedBy: { $ne: null }, closedAt: { $gte: since } }).select('closedBy').lean().catch(() => []),
+      StaffFeedback.find({ timestamp: { $gte: since } }).select('staffId rating').lean().catch(() => []),
+      StaffInfraction.find({ guildId: GUILD_ID, createdAt: { $gte: since } }).select('issuedById').lean().catch(() => []),
+      CadCharacter.find({ guildId: GUILD_ID }).select('discordId').lean().catch(() => []),
+    ]);
+    const charDiscord = new Map(allChars.map((c) => [String(c._id), String(c.discordId)]));
+    const rows = new Map();
+    const row = (id) => { const k = String(id || ''); if (!k) return null; if (!rows.has(k)) rows.set(k, { discordId: k, shiftMinutes: 0, calls: 0, tickets: 0, feedbackSum: 0, feedbackCount: 0, infractionsIssued: 0 }); return rows.get(k); };
+    for (const s of shifts) { const r = row(s.discordId || s.userId); if (!r) continue; let m = Number(s.durationMinutes || 0); if (!m) { const a = new Date(s.startedAt || s.createdAt).getTime(); const b = new Date(s.clockOutAt || s.endedAt || 0).getTime(); if (b > a) m = (b - a) / 60000; } r.shiftMinutes += m; }
+    for (const c of calls) { const d = charDiscord.get(String(c.assignedCharacterId || '')); const r = d && row(d); if (r) r.calls += 1; }
+    for (const t of tickets) { const r = row(t.closedBy); if (r) r.tickets += 1; }
+    for (const f of feedback) { const r = row(f.staffId); if (r) { r.feedbackSum += Number(f.rating || 0); r.feedbackCount += 1; } }
+    for (const i of infractions) { const r = row(i.issuedById); if (r) r.infractionsIssued += 1; }
+    const nameMap = await trainingNameMap([...rows.keys()]).catch(() => new Map());
+    const out = [...rows.values()].map((r) => ({
+      discordId: r.discordId,
+      name: staffCacheName(r.discordId) || nameMap.get(r.discordId) || r.discordId,
+      shiftMinutes: Math.round(r.shiftMinutes), calls: r.calls, tickets: r.tickets,
+      feedbackAvg: r.feedbackCount ? +(r.feedbackSum / r.feedbackCount).toFixed(2) : null, feedbackCount: r.feedbackCount,
+      infractionsIssued: r.infractionsIssued,
+    }));
+    out.sort((a, b) => b.shiftMinutes - a.shiftMinutes);
+    res.json({ days: days || 'all', rows: out });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // ─── Role / account audit report (Administration) ──────────────────────
