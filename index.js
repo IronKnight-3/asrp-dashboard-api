@@ -2996,7 +2996,7 @@ async function maybeSendDutySummary(ch) {
     ]);
     const fineTotal = fines.reduce((a, f) => a + (f.amount || 0), 0);
     const wageTotal = wages.reduce((a, w) => a + (w.amount || 0), 0);
-    await sendDM(ch.discordId, { components: [C.container(C.text(`### Shift summary — ${ch.callsign} · ${ch.name}\n⏱️ On duty **${Math.floor(mins / 60)}h ${mins % 60}m**\n🚨 Calls handled: **${calls}**\n💵 Wages earned: **$${wageTotal.toLocaleString()}**\n🧾 Fines issued: **${fines.length}** ($${fineTotal.toLocaleString()})\n\nThanks for your service. 🫡`))] }).catch(() => null);
+    await sendDM(ch.discordId, { components: [C.container(C.text(`### Shift summary — ${ch.callsign} · ${ch.name}\nOn duty **${Math.floor(mins / 60)}h ${mins % 60}m**\nCalls handled: **${calls}**\nWages earned: **$${wageTotal.toLocaleString()}**\nFines issued: **${fines.length}** ($${fineTotal.toLocaleString()})\n\nThanks for your service.`))] }).catch(() => null);
   } catch {}
 }
 app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => {
@@ -5342,7 +5342,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       CadSentence.find({ guildId: GUILD_ID, subjectName: rx }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []),
     ]);
     res.json({
-      characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft'), pilot: licValid(c, 'pilot') } })),
+      characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } })),
       bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
@@ -5471,8 +5471,8 @@ setInterval(() => { sendNextHint().catch(() => null); }, Math.max(1, Number(proc
 
 // ─── Licenses (apply on web, staff approve, CAD characters get flagged) ───
 const LicenseApplication = mongoose.model('LicenseApplication', new mongoose.Schema({}, { strict: false }));
-const LICENSE_TYPES = ['drivers', 'firearms', 'business', 'watercraft', 'pilot'];
-const LICENSE_FEES = { drivers: 250, firearms: 500, business: 500, watercraft: 300, pilot: 750 };
+const LICENSE_TYPES = ['drivers', 'firearms', 'business', 'watercraft'];
+const LICENSE_FEES = { drivers: 250, firearms: 500, business: 500, watercraft: 300 };
 const LICENSE_VALIDITY_DAYS = Math.max(1, Number(process.env.LICENSE_VALIDITY_DAYS || 30));
 const licValid = (c, t) => !!c[`license_${t}`] && (!c[`license_${t}Expires`] || new Date(c[`license_${t}Expires`]) > new Date());
 async function heldLicensesFor(userId) {
@@ -5538,7 +5538,7 @@ app.patch('/api/licenses/:id', requireRole(STAFF_ROLES), async (req, res) => {
     if (decision === 'approved') {
       await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId }, { $set: { [`license_${claimed.type}`]: true, [`license_${claimed.type}Expires`]: new Date(Date.now() + LICENSE_VALIDITY_DAYS * 86400000), [`licenseRemind_${claimed.type}`]: null } }).catch(() => null);
     }
-    const label = { drivers: "Driver's License", firearms: 'Firearm License', business: 'Business License', watercraft: 'Watercraft License', pilot: "Pilot's License" }[claimed.type] || claimed.type;
+    const label = { drivers: "Driver's License", firearms: 'Firearm License', business: 'Business License', watercraft: 'Watercraft License' }[claimed.type] || claimed.type;
     const text = decision === 'approved'
       ? `### License approved\nYour **${label}** application has been approved. It now shows on your CAD character(s).\n\n**Application ID**\n\`${claimed._id}\``
       : `### License DENIED\nYour **${label}** application was denied.${claimed.denyReason ? `\n\n**Reason**\n> ${claimed.denyReason}` : ''}\n\n**Application ID**\n\`${claimed._id}\``;
@@ -5836,7 +5836,7 @@ app.get('/api/admin/member/:discordId', requireRole(['administration', 'ownershi
         discordUsername: staffEntry?.username || verif?.discordUsername || null,
         roles,
         verification: verif ? { robloxId: String(verif.robloxId), robloxUsername: _robloxNameCache.get(String(verif.robloxId)) || null, verifiedAt: verif.verifiedAt || null } : null,
-        characters: chars.map((c) => ({ name: c.name, callsign: c.callsign, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, available: !!c.available, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft'), pilot: licValid(c, 'pilot') } })),
+        characters: chars.map((c) => ({ name: c.name, callsign: c.callsign, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, available: !!c.available, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } })),
         infractions: infractions.map((i) => ({ type: i.type, status: i.status, caseNumber: i.caseNumber, reason: i.reason, issuedById: i.issuedById, createdAt: i.createdAt, endsAt: i.endsAt || null })),
         infractionCounts: infCounts,
         issuedCount,
@@ -6260,7 +6260,7 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
     let call = null;
     try {
       call = await CadCall.create({
-        guildId: GUILD_ID, division: ch.division, type: '🚨 PANIC — Officer Down', priority: 'P1', status: 'dispatched',
+        guildId: GUILD_ID, division: ch.division, type: 'PANIC — Officer Down', priority: 'P1', status: 'dispatched',
         location, description: `Panic button pressed by ${ch.callsign} · ${ch.name}.${nearestUnits.length ? ` Nearest: ${nearestUnits.map((n) => `${n.callsign} (${n.dist}m)`).join(', ')}.` : ''}`,
         subjectName: '', assignedCharacterId: String(assigned._id), assignedCallsign: assigned.callsign || ch.callsign,
         createdById: req.userId, createdByName: `${ch.callsign} · ${ch.name}`,
@@ -6269,7 +6269,7 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
       });
     } catch {}
     await CadPanic.updateOne({ _id: panic._id }, { $set: { nearestUnits, callId: call ? String(call._id) : null } }).catch(() => null);
-    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## 🚨 Panic Button\n<@${req.userId}> (**${ch.callsign}** · ${ch.name}) pressed their panic button.\n**Division:** ${CAD_DIVISION_LABELS[ch.division] || ch.division}\n**Last location:** ${location}${nearText}${call ? `\n**P1 call created** and assigned to **${assigned.callsign}** ${assigned.name}.` : ''}\n\nRespond in their division's CAD and acknowledge the panic when handled.`))] }).catch(() => null);
+    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## Panic Button\n<@${req.userId}> (**${ch.callsign}** · ${ch.name}) pressed their panic button.\n**Division:** ${CAD_DIVISION_LABELS[ch.division] || ch.division}\n**Last location:** ${location}${nearText}${call ? `\n**P1 call created** and assigned to **${assigned.callsign}** ${assigned.name}.` : ''}\n\nRespond in their division's CAD and acknowledge the panic when handled.`))] }).catch(() => null);
     await writeAudit(req.userId, 'cad.panic', 'cad_panic', String(panic._id), { callsign: ch.callsign, division: ch.division, location, nearest: nearestUnits.map((n) => n.callsign), callId: call ? String(call._id) : null }).catch(() => null);
     res.status(201).json({ success: true, panic: { ...panic.toObject(), nearestUnits, callId: call ? String(call._id) : null }, call: call ? call.toObject() : null, nearestUnits });
   } catch (err) { res.status(500).json({ error: err.message }); }
