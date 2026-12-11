@@ -131,6 +131,8 @@ const MessageLog = mongoose.model('MessageLog', new mongoose.Schema({}, { strict
 const LockdownSnapshot = mongoose.model('Lockdown', new mongoose.Schema({}, { strict: false }));
 const ShiftAutoInfractionConfig = mongoose.model('ShiftAutoInfractionConfig', new mongoose.Schema({}, { strict: false }));
 const TicketBlacklist = mongoose.model('TicketBlacklist', new mongoose.Schema({}, { strict: false }));
+const Appeal = mongoose.model('Appeal', new mongoose.Schema({}, { strict: false }));
+const Partnership = mongoose.model('Partnership', new mongoose.Schema({}, { strict: false }));
 
 // The Discord server owner (guild.owner_id) — the only account allowed to
 // manage the bot itself from the dashboard. Cached for 10 minutes.
@@ -212,12 +214,17 @@ app.get('/api/me/role', async (req, res) => {
   const me = await meRes.json();
   const role = await getUserRole(me.id);
   const isServerOwner = (await getGuildOwnerId().catch(() => null)) === me.id;
-  if (role) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username });
+  const memberRoles = await getMemberRoleIds(me.id).catch(() => []);
+  const staffFlags = discordStaffTierFlags(memberRoles, me.id);
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(me.id);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username });
-  return res.status(403).json({ error: 'Not a member', isMember: false, discordId: me.id });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags });
+  // Signed-in outsider (e.g. a banned user here to appeal): role stays
+  // null so every staff/member page still locks them out, but the
+  // identity + Discord Staff flags are reported for /appeals.
+  return res.json({ role: null, isMember: false, isServerOwner, discordId: me.id, username: me.username, ...staffFlags });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -277,7 +284,9 @@ app.post('/api/auth/exchange', async (req, res) => {
     const me = await meRes.json();
     let role = await getUserRole(me.id);
     if (!role && (await getIsMember(me.id))) role = 'member';
-    if (!role) return res.status(403).json({ error: 'Not a member' });
+    // Signed-in Discord users with no role/member status (e.g. banned
+    // users filing an appeal at /appeals) still get a token — every
+    // endpoint re-checks role/membership, so this only enables identity.
     const token = require('jsonwebtoken').sign({ sub: me.id, role }, process.env.JWT_SECRET, { expiresIn: '7d' });
     res.json({ token, role, discordId: me.id });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -544,7 +553,7 @@ app.post('/api/management/bolo/:id/deny', requireRole(BAN_ROLES), async (req, re
 
 // ─── PUNISHMENTS ───
 app.get('/api/erlc/punishments', requireRole(STAFF_ROLES), async (req, res) => {
-  const logs = await ErlcPunishment.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(100);
+  const logs = await ErlcPunishment.find({ guildId: GUILD_ID, status: { $ne: 'voided' } }).sort({ timestamp: -1 }).limit(100);
   res.json(logs);
 });
 
@@ -1127,7 +1136,7 @@ app.get('/api/admin/discord/channels', requireRole(['ownership']), async (req, r
     res.json({ channels: list });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-const AUDIT_ACTION_LABELS = { 1: 'Server Update', 5: 'Bot Added', 6: 'Role Created', 7: 'Role Deleted', 8: 'Role Updated', 10: 'Channel Created', 11: 'Channel Updated', 12: 'Channel Deleted', 13: 'Member Updated', 14: 'Members Removed', 20: 'Member Banned', 21: 'Members Unbanned', 22: 'Member Kicked', 23: 'Messages Deleted', 24: 'Messages Bulk Deleted', 25: 'Message Pinned', 26: 'Message Unpinned', 27: 'Member Timeout', 28: 'Server Timeout', 30: 'Webhook Created', 32: 'Audit Log Viewed', 33: 'Emoji Created', 34: 'Emoji Deleted', 40: 'Thread Created', 42: 'Thread Updated', 50: 'Message Sent', 62: 'Invite Created', 72: 'Stage Instance Created', 80: 'AutoMod Rule Created', 84: 'AutoMod Action', 90: 'Server Subscription', 100: 'AutoMod Blocked Message' };
+const AUDIT_ACTION_LABELS = { 1: 'Server Update', 10: 'Channel Created', 11: 'Channel Updated', 12: 'Channel Deleted', 13: 'Channel Overwrites Created', 14: 'Channel Overwrites Updated', 15: 'Channel Overwrites Deleted', 16: 'Channel Position Updated', 20: 'Member Kicked', 21: 'Members Pruned', 22: 'Member Banned', 23: 'Member Unbanned', 24: 'Member Updated', 25: 'Member Roles Updated', 26: 'Member Moved', 27: 'Member Disconnected', 28: 'Bot Added', 30: 'Role Created', 31: 'Role Updated', 32: 'Role Deleted', 33: 'Role Position Updated', 40: 'Invite Created', 41: 'Invite Updated', 42: 'Invite Deleted', 50: 'Webhook Created', 51: 'Webhook Updated', 52: 'Webhook Deleted', 60: 'Emoji Created', 61: 'Emoji Updated', 62: 'Emoji Deleted', 72: 'Message Deleted', 73: 'Messages Bulk Deleted', 74: 'Message Pinned', 75: 'Message Unpinned', 80: 'Integration Created', 81: 'Integration Updated', 82: 'Integration Deleted', 110: 'Thread Created', 111: 'Thread Updated', 112: 'Thread Deleted', 140: 'AutoMod Rule Created', 141: 'AutoMod Rule Updated', 142: 'AutoMod Rule Deleted', 143: 'AutoMod Blocked Message', 144: 'AutoMod Flagged to Channel', 145: 'AutoMod User Timeout', 146: 'AutoMod User Quarantined' };
 app.get('/api/admin/discord/audit-logs', requireRole(['ownership']), async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit, 10) || 25, 50);
@@ -1444,6 +1453,285 @@ app.get('/api/admin/analytics', requireRole(['ownership']), async (req, res) => 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── APPEALS + DISCORD STAFF + PARTNERSHIPS ─────────────────────────────────
+// Appeals: anyone signed in with Discord can file one at /appeals (banned
+// users included — that's the point). Submissions post into the appeal-logs
+// channel and land in the Appeal collection for review on /discord-staff.
+// That page needs the Administration tier OR the Discord Staff role
+// (1459609014865236030); only Ownership + the three reviewer roles below
+// can approve/deny. Approving a ban appeal unbans the user; approving a
+// ticket-blacklist appeal removes the blacklist entry.
+const APPEAL_LOG_CHANNEL_ID = '1525513570219987095';
+const DISCORD_STAFF_ROLE_ID = '1459609014865236030';
+const APPEAL_REVIEWER_ROLE_IDS = ['1482018691439923374', '1482018254158565416', '1482018777347395766'];
+const APPEAL_TYPES = { ban: 'Ban Appeal', kick: 'Kick Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Other Appeal' };
+
+const memberRolesCache = new Map();
+async function getMemberRoleIds(discordId) {
+  const hit = memberRolesCache.get(discordId);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.roles;
+  let roles = [];
+  try {
+    const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/members/${discordId}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+    if (r.ok) roles = (await r.json()).roles || [];
+  } catch {}
+  memberRolesCache.set(discordId, { roles, at: Date.now() });
+  return roles;
+}
+function discordStaffTierFlags(roles, userId) {
+  const tier = getRoleFromMember({ roles: roles || [], user: { id: userId } });
+  return {
+    canViewDiscordStaff: tier === 'administration' || tier === 'ownership' || (roles || []).includes(DISCORD_STAFF_ROLE_ID),
+    canReviewAppeals: tier === 'ownership' || (roles || []).some((id) => APPEAL_REVIEWER_ROLE_IDS.includes(id)),
+  };
+}
+async function requireDiscordStaff(req, res, next) {
+  const jwt = require('jsonwebtoken');
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Not authenticated' });
+  try {
+    const payload = jwt.verify(header.slice(7), process.env.JWT_SECRET);
+    req.userId = payload.sub;
+    req.userRole = payload.role;
+    req.memberRoles = await getMemberRoleIds(payload.sub);
+    if (discordStaffTierFlags(req.memberRoles, req.userId).canViewDiscordStaff) return next();
+    return res.status(403).json({ error: 'Discord Staff access required' });
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
+function sitePageUrl(path) {
+  const origin = process.env.FRONTEND_ORIGIN || '';
+  return /^https?:\/\//.test(origin) ? `${origin.replace(/\/+$/, '')}${path}` : null;
+}
+function appealContainer(appeal) {
+  const label = APPEAL_TYPES[appeal.type] || 'Appeal';
+  const lines = [
+    `## ${appeal.status === 'pending' ? 'New Appeal' : `Appeal ${appeal.status === 'approved' ? 'Approved' : 'Denied'}`}`,
+    `**Type:** ${label}`,
+    `**Appellant:** <@${appeal.discordId}> (${appeal.discordUsername})`,
+    ...(appeal.robloxUsername ? [`**Roblox username:** ${appeal.robloxUsername}`] : []),
+    ...(appeal.caseNumber ? [`**Related case:** #${appeal.caseNumber}`] : []),
+    `**Submitted:** <t:${Math.floor(new Date(appeal.createdAt).getTime() / 1000)}:R>`,
+    '',
+    '**Statement:**',
+    `> ${String(appeal.statement || '').split('\n').join('\n> ')}`,
+  ];
+  if (appeal.status !== 'pending') {
+    lines.push('', `**Reviewed by:** <@${appeal.reviewedBy}>`);
+    if (appeal.reviewNote) lines.push(`**Review note:** ${appeal.reviewNote}`);
+  }
+  const parts = [C.text(lines.join('\n').slice(0, 3900))];
+  const reviewUrl = sitePageUrl('/discord-staff');
+  if (reviewUrl) parts.push(C.actionRow(C.button({ label: 'Review on the dashboard', style: C.BTN_STYLE.LINK, url: reviewUrl })));
+  return C.container(...parts);
+}
+
+app.post('/api/appeals', async (req, res) => {
+  try {
+    const me = await getBearerDiscordUser(req);
+    if (!me) return res.status(401).json({ error: 'Sign in with Discord to file an appeal.' });
+    const { type, robloxUsername, caseNumber, statement } = req.body || {};
+    if (!APPEAL_TYPES[type]) return res.status(400).json({ error: 'Choose what kind of appeal this is.' });
+    const text = String(statement || '').trim();
+    if (text.length < 20) return res.status(400).json({ error: 'Please write a fuller statement (at least 20 characters) so staff can review it properly.' });
+    if (text.length > 4000) return res.status(400).json({ error: 'Your statement is too long (max 4000 characters).' });
+    const appeal = await Appeal.create({
+      guildId: GUILD_ID,
+      discordId: me.id,
+      discordUsername: me.username,
+      type,
+      robloxUsername: String(robloxUsername || '').trim().slice(0, 64) || null,
+      caseNumber: /^\d{1,8}$/.test(String(caseNumber || '').trim()) ? String(caseNumber).trim() : null,
+      statement: text,
+      status: 'pending',
+      logChannelId: APPEAL_LOG_CHANNEL_ID,
+      createdAt: new Date(),
+    });
+    try {
+      const msg = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [appealContainer(appeal.toObject())] });
+      if (msg) { appeal.logMessageId = msg.id; await appeal.save(); }
+    } catch (e) { console.error('[Appeals] log post failed:', e.message); }
+    await writeAudit(me.id, 'appeal.create', 'appeal', String(appeal._id), { type });
+    res.status(201).json({ success: true, appealId: appeal._id.toString() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/appeals/mine', async (req, res) => {
+  try {
+    const me = await getBearerDiscordUser(req);
+    if (!me) return res.status(401).json({ error: 'Not authenticated' });
+    const rows = await Appeal.find({ discordId: me.id }).sort({ createdAt: -1 }).limit(50).lean();
+    res.json(rows);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/discord-staff/appeals', requireDiscordStaff, async (req, res) => {
+  try {
+    const status = String(req.query.status || 'pending');
+    const filter = { guildId: GUILD_ID };
+    if (['pending', 'approved', 'denied'].includes(status)) filter.status = status;
+    const rows = await Appeal.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ appeals: rows, canReviewAppeals: discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res) => {
+  try {
+    if (!discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals) {
+      return res.status(403).json({ error: 'Only Ownership and the appeal reviewer roles can approve or deny appeals.' });
+    }
+    const status = String(req.body?.status || '');
+    if (!['approved', 'denied'].includes(status)) return res.status(400).json({ error: 'Status must be approved or denied.' });
+    const appeal = await Appeal.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!appeal) return res.status(404).json({ error: 'Appeal not found' });
+    if (appeal.status !== 'pending') return res.status(400).json({ error: 'This appeal has already been reviewed.' });
+    appeal.status = status;
+    appeal.reviewedBy = req.userId;
+    appeal.reviewedAt = new Date();
+    appeal.reviewNote = String(req.body?.note || '').trim().slice(0, 1000) || null;
+    await appeal.save();
+
+    const effects = [];
+    if (status === 'approved' && appeal.type === 'ban') {
+      await discordRest('DELETE', `/guilds/${GUILD_ID}/bans/${appeal.discordId}`).then(() => effects.push('unbanned')).catch(() => {});
+    }
+    if (status === 'approved' && appeal.type === 'ticket_blacklist') {
+      await TicketBlacklist.deleteOne({ guildId: GUILD_ID, $or: [{ userId: appeal.discordId }, { discordId: appeal.discordId }] }).then(() => effects.push('blacklist removed')).catch(() => {});
+    }
+
+    if (appeal.logChannelId && appeal.logMessageId) {
+      await editChannelMessage(appeal.logChannelId, appeal.logMessageId, { components: [appealContainer(appeal.toObject())] }).catch(() => {});
+    }
+    const dmLines = [
+      status === 'approved' ? '### Appeal approved' : '### Appeal denied',
+      status === 'approved'
+        ? 'Your appeal was approved by the Discord Staff team.'
+        : 'Your appeal was reviewed and denied by the Discord Staff team.',
+      ...(effects.length ? [`Action taken: ${effects.join(', ')}.`] : []),
+      ...(appeal.reviewNote ? [`Note from staff: ${appeal.reviewNote}`] : []),
+      '',
+      'You can view your appeals any time on the dashboard.',
+    ];
+    const dmParts = [C.text(dmLines.join('\n'))];
+    const appealsUrl = sitePageUrl('/appeals');
+    if (appealsUrl) dmParts.push(C.actionRow(C.button({ label: 'View my appeals', style: C.BTN_STYLE.LINK, url: appealsUrl })));
+    await sendDM(appeal.discordId, { components: [C.container(...dmParts)] }).catch(() => {});
+
+    await writeAudit(req.userId, 'appeal.review', 'appeal', String(appeal._id), { status, type: appeal.type, effects });
+    res.json({ success: true, appeal, effects });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) => {
+  try {
+    const data = await discordFetchAuditLog({ actionTypes: [22, 23, 20, 24], limit: 100 });
+    const out = [];
+    for (const e of data.audit_log_entries || []) {
+      let kind = null;
+      if (e.action_type === 22) kind = 'ban';
+      else if (e.action_type === 23) kind = 'unban';
+      else if (e.action_type === 20) kind = 'kick';
+      else if (e.action_type === 24) {
+        const timeoutChange = (e.changes || []).find((c) => c.key === 'communication_disabled_until');
+        if (!timeoutChange) continue;
+        kind = timeoutChange.new_value ? 'timeout' : 'timeout_removed';
+      }
+      if (!kind) continue;
+      out.push({
+        id: e.id,
+        action: kind,
+        reason: e.reason || null,
+        targetId: e.target_id,
+        executorId: e.user_id,
+        at: e.id ? new Date(Number(BigInt(e.id) >> 22n) + 1420070400000).toISOString() : null,
+      });
+    }
+    out.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+    // Names (cached REST lookups, best effort).
+    const nameCache = new Map();
+    const nameFor = async (id) => {
+      if (!id || id === GUILD_ID) return 'Discord';
+      if (nameCache.has(id)) return nameCache.get(id);
+      let name = id;
+      try {
+        const r = await fetch(`${DISCORD_API}/users/${id}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+        if (r.ok) name = (await r.json()).username || id;
+      } catch {}
+      nameCache.set(id, name);
+      return name;
+    };
+    for (const row of out.slice(0, 50)) {
+      row.targetName = await nameFor(row.targetId);
+      row.executorName = await nameFor(row.executorId);
+    }
+    res.json(out.slice(0, 50));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Administration → Partnerships tracker. Rows come from the bot's
+// Partnership collection (written by /partner when an ad is posted); old
+// rows may have guildId null because the bot schema defaults it that way.
+app.get('/api/admin/partnerships', requireOwnership, async (req, res) => {
+  try {
+    const rows = await Partnership.find({ $or: [{ guildId: GUILD_ID }, { guildId: null }] })
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+    const nameCache = new Map();
+    const nameFor = async (id) => {
+      if (!id) return null;
+      if (nameCache.has(id)) return nameCache.get(id);
+      let name = null;
+      try {
+        const r = await fetch(`${DISCORD_API}/users/${id}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+        if (r.ok) name = (await r.json()).username || null;
+      } catch {}
+      nameCache.set(id, name);
+      return name;
+    };
+    const out = [];
+    for (const row of rows) {
+      out.push({
+        ...row,
+        representativeName: await nameFor(row.representativeId),
+        managerName: await nameFor(row.managerId),
+        messageUrl: row.channelId && row.messageId ? `https://discord.com/channels/${GUILD_ID}/${row.channelId}/${row.messageId}` : null,
+        logUrl: row.logChannelId && row.logMessageId ? `https://discord.com/channels/${GUILD_ID}/${row.logChannelId}/${row.logMessageId}` : null,
+      });
+    }
+    res.json(out);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Administration → Tickets: every ticket (full browser, unlike the
+// management tab which only sees the recent open/claimed ones).
+app.get('/api/admin/tickets/all', requireOwnership, async (req, res) => {
+  try {
+    const status = String(req.query.status || '');
+    const type = String(req.query.type || '');
+    const q = String(req.query.q || '').trim();
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const filter = { guildId: GUILD_ID };
+    if (['open', 'claimed', 'closed'].includes(status)) filter.status = status;
+    if (type) filter.typeKey = type;
+    if (q) {
+      const or = [
+        { openerUsername: new RegExp(escapeRegExp(q), 'i') },
+        { openerId: q },
+      ];
+      if (/^\d+$/.test(q)) or.push({ ticketNumber: parseInt(q, 10) });
+      filter.$or = or;
+    }
+    const [tickets, total] = await Promise.all([
+      Ticket.find(filter).sort({ createdAt: -1 }).skip(offset).limit(limit).lean(),
+      Ticket.countDocuments(filter),
+    ]);
+    res.json({ tickets, total });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── MANAGEMENT OVERVIEW ───
 app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) => {
   try {
@@ -1497,6 +1785,29 @@ app.get('/api/management/tickets', requireRole(MGMT_ROLES), async (req, res) => 
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// Close a ticket from the dashboard (Management tickets tab + Administration
+// all-tickets browser). Mirrors the bot closeTicket essentials: mark closed,
+// post a closing container, delete the channel after 10s. (Transcript,
+// summary and feedback DMs stay bot-side.)
+app.post('/api/management/tickets/:id/close', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const ticket = await Ticket.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+    if (ticket.status === 'closed') return res.status(400).json({ error: 'This ticket is already closed.' });
+    const reason = String(req.body?.reason || 'Closed via the dashboard.').slice(0, 500);
+    ticket.status = 'closed'; ticket.closedAt = new Date(); ticket.closedBy = req.userId; ticket.closeReason = reason;
+    await ticket.save();
+    if (ticket.channelId) {
+      const closeText = '### <\:lock\:1515840425628270653> Ticket Closed\nClosed by <@' + req.userId + '> — ' + reason + '\n-# Closing in 10 seconds…';
+      await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(closeText))] }).catch(() => {});
+      const channelId = ticket.channelId;
+      setTimeout(() => { discordRest('DELETE', '/channels/' + channelId).catch(() => {}); }, 10000);
+    }
+    await writeAudit(req.userId, 'ticket.close', 'ticket', String(ticket._id), { ticketNumber: ticket.ticketNumber, reason });
+    res.json({ success: true, ticket });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ─── STAFF LOOKUP ───
@@ -1562,28 +1873,147 @@ function ordinalLabel(n) {
   return v + (s[(mod100 >= 11 && mod100 <= 13) ? 0 : (v % 10 > 3 ? 0 : v % 10)] || 'th');
 }
 
-function infractionContainer(doc, variant) {
-  const label = INFRACTION_TYPES[doc.type] || doc.type;
-  const title = variant === 'log' ? 'Staff Infraction Log' : 'Staff Infraction';
+// ── Bot-identical infraction message builders ─────────────────────────────
+// Byte-for-byte ports of buildAnnouncementContainer / buildLogContainer in
+// the bot's utils/infractions.js (same banners, copy, buttons — the log
+// buttons even use the bot's custom_ids, so the bot handles clicks on
+// dashboard-posted logs too). Keep in sync with the bot.
+const INFRACTION_TOP_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576575056396423309/Arkansas-infraction.png?ex=6b0d6b70&is=6b0c19f0&hm=7205b9316241ee3dabce0495c4a510e96d36b76c4b2c581019081f410967d218&';
+const INFRACTION_BOTTOM_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
+const INFRACTION_TYPE_LABELS = { ...INFRACTION_TYPES, termination: 'Termination', demotion: 'Demotion' };
+const INFRACTION_STRIP_TYPES = ['suspension', 'investigation', 'termination'];
+const INFRACTION_IN_GAME_TEXT = {
+  synced: 'ER:LC permissions updated',
+  no_roblox: 'No linked Roblox account — ER:LC permissions must be changed manually',
+  error: 'ER:LC permission update failed — check manually',
+};
+const INFRACTION_ORDINALS = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth', 'Ninth', 'Tenth'];
+function infractionOrdinal(n) { return INFRACTION_ORDINALS[n - 1] || `${n}th`; }
+function infractionNumberLabel(type, n) { return `${infractionOrdinal(n)} ${INFRACTION_TYPE_LABELS[type]?.label || INFRACTION_TYPE_LABELS[type] || type}`; }
+const infractionUnix = (d) => Math.floor(new Date(d).getTime() / 1000);
+const infractionClip = (text, max) => (text && text.length > max ? `${text.slice(0, max - 1)}…` : text);
+function infractionFormatDuration(ms) {
+  const days = Math.floor((ms || 0) / 86400000);
+  const hours = Math.floor(((ms || 0) % 86400000) / 3600000);
+  const parts = [];
+  if (days) parts.push(`${days} day${days === 1 ? '' : 's'}`);
+  if (hours) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  return parts.join(' ') || 'under an hour';
+}
+function infractionEvidenceRef(doc) {
+  return doc.evidenceRef || (Array.isArray(doc.evidenceUrls) && doc.evidenceUrls[0]) || null;
+}
+const infractionMessageUrl = (channelId, messageId) => `https://discord.com/channels/${GUILD_ID}/${channelId}/${messageId}`;
+const avatarUrlCache = new Map();
+async function getDiscordAvatarUrl(userId) {
+  if (avatarUrlCache.has(userId)) return avatarUrlCache.get(userId);
+  let url = `https://cdn.discordapp.com/embed/avatars/${Number((BigInt(userId) >> 22n) % 6n)}.png`;
+  try {
+    const r = await fetch(`${DISCORD_API}/users/${userId}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+    if (r.ok) { const u = await r.json(); if (u.avatar) url = `https://cdn.discordapp.com/avatars/${userId}/${u.avatar}.png?size=256`; }
+  } catch {}
+  avatarUrlCache.set(userId, url);
+  return url;
+}
+function buildInfractionAnnouncement(doc, avatarUrl) {
+  const voided = doc.status === 'voided';
+  const statusLabel = {
+    active: 'Active Infraction', completed: 'Suspension Completed', lifted: 'Infraction Lifted', voided: 'Infraction Voided',
+  }[doc.status] || 'Infraction Status';
+  const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
   const lines = [
-    `**Case**\n#${doc.caseNumber}`,
-    `**Staff Member**\n<@${doc.userId}>`,
-    `**Issued By**\n<@${doc.issuedById}>`,
-    `**Type**\n${label}${doc.typeNumber ? ` (${ordinalLabel(doc.typeNumber)})` : ''}`,
+    `## Staff Infraction${voided ? ' — VOIDED' : ''}`,
+    voided
+      ? `This staff infraction for <@${doc.userId}> has been voided and no longer counts toward their active record.`
+      : doc.status === 'lifted'
+        ? `This infraction for <@${doc.userId}> has been lifted. Review the case details below.`
+        : doc.status === 'completed'
+          ? `This suspension for <@${doc.userId}> has been completed. Review the case details below.`
+          : `This notice records a staff infraction issued to <@${doc.userId}> in the **AKSRP Staff Team**. Review the case details below.`,
+    '',
+    '### Case Details',
+    `> **Issued by:** <@${doc.issuedById}>`,
+    `> **Type:** ${label}`,
+    ...(['warning', 'strike'].includes(doc.type) ? [`> **Infraction:** ${infractionNumberLabel(doc.type, doc.typeNumber)}`] : []),
+    `> **Case ID:** #${doc.caseNumber}`,
+    `> **Reason:** ${doc.reason}`,
   ];
-  if (doc.type === 'suspension' && doc.endsAt) {
-    const ts = Math.floor(new Date(doc.endsAt).getTime() / 1000);
-    lines.push(`**Suspended Until**\n<t:${ts}:F> (<t:${ts}:R>)`);
-  }
-  lines.push(`**Reason**\n> ${doc.reason || 'No reason provided'}`);
-  if (Array.isArray(doc.evidenceUrls) && doc.evidenceUrls.length) {
-    lines.push(`**Evidence**\n${doc.evidenceUrls.join('\n')}`);
-  }
+  if (doc.type === 'suspension' && doc.endsAt) lines.push(`> **Suspension ends:** <t:${infractionUnix(doc.endsAt)}:F> (<t:${infractionUnix(doc.endsAt)}:R>)`);
+  if (doc.type === 'verbal_warning' && doc.typeNumber > 1) lines.push(`> **Record:** This is ${infractionNumberLabel(doc.type, doc.typeNumber)}. Verbal warnings are repeatable and remain on the staff record.`);
+  if (doc.type === 'termination') lines.push(`> **Old rank:** ${doc.oldRankId ? `<@&${doc.oldRankId}>` : 'None'}`, `> **Staff blacklist:** ${doc.blacklisted ? 'Yes' : 'No'}`);
+  if (doc.type === 'demotion') lines.push(`> **Old rank:** ${doc.oldRankId ? `<@&${doc.oldRankId}>` : doc.oldRankName || 'None'}`, `> **New rank:** ${doc.newRankId ? `<@&${doc.newRankId}>` : doc.newRankName || 'None'}`);
+  if (doc.type === 'investigation') lines.push('', `> **Investigator:** <@${doc.issuedById}>`, '> Your staff permissions are suspended while this investigation is active. Please use the automatically opened ticket to discuss the case.');
+  if (voided) lines.push('', `> **Voided by:** <@${doc.endedById}>${doc.endReason ? `\n> **Void reason:** ${doc.endReason}` : ''}`);
+  const caseButton = C.button({ customId: `infraction_case_${doc.caseNumber}`, label: `Case ID: #${doc.caseNumber}`, style: C.BTN_STYLE.SECONDARY, disabled: true });
+  const statusButton = C.button({ customId: `infraction_status_${doc.caseNumber}`, label: statusLabel, style: voided ? C.BTN_STYLE.DANGER : doc.status === 'completed' ? C.BTN_STYLE.SUCCESS : C.BTN_STYLE.SECONDARY, disabled: true });
   return C.container(
-    C.text(`### <:document:1515840428996562946> ${title}\n-# ${label} · Case #${doc.caseNumber}`),
+    C.mediaGallery([INFRACTION_TOP_BANNER_URL]),
     C.separator(),
-    C.text(lines.join('\n\n')),
+    C.section(C.text(infractionClip(lines.join('\n'), 3900)), C.thumbnail(avatarUrl)),
+    C.actionRow(caseButton, statusButton),
+    C.separator(),
+    C.mediaGallery([INFRACTION_BOTTOM_BANNER_URL]),
   );
+}
+const INFRACTION_STATUS_TEXT = { active: 'Active', completed: 'Completed', lifted: 'Lifted early', voided: 'Voided' };
+function buildInfractionLog(doc, announcementUrl) {
+  const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
+  const lines = [
+    '## Staff Infraction log',
+    '',
+    'This is a Staff infraction log, here you can review basic information about the case.',
+    '',
+    '> Information:',
+    `Case Number: ${doc.caseNumber}`,
+    `Type: ${label} (${infractionNumberLabel(doc.type, doc.typeNumber)})`,
+    `Status: ${INFRACTION_STATUS_TEXT[doc.status] || doc.status}`,
+    `Issued by: <@${doc.issuedById}>${doc.autoGenerated ? ' *(automatic)*' : ''}`,
+    `Issued to: <@${doc.userId}>`,
+    `Reason for infraction: ${doc.reason}`,
+  ];
+  if (announcementUrl) lines.push(`Infraction message: [Jump to infraction](${announcementUrl})`);
+  if (doc.type === 'suspension' && doc.endsAt) lines.push(`Suspended until: <t:${infractionUnix(doc.endsAt)}:R> (${infractionFormatDuration(doc.durationMs)})`);
+  if (doc.type === 'verbal_warning' && doc.typeNumber > 1) lines.push(`Record: ${infractionNumberLabel(doc.type, doc.typeNumber)}; verbal warnings are repeatable and remain on the staff record.`);
+  if (doc.type === 'termination') lines.push(`Old rank: ${doc.oldRankId ? `<@&${doc.oldRankId}>` : 'None'}`, `Blacklisted: ${doc.blacklisted ? 'Yes' : 'No'}`);
+  if (doc.type === 'demotion') lines.push(`Old rank: ${doc.oldRankId ? `<@&${doc.oldRankId}>` : doc.oldRankName || 'None'}`, `New rank: ${doc.newRankId ? `<@&${doc.newRankId}>` : doc.newRankName || 'None'}`);
+  if (doc.type === 'investigation' && doc.ticketChannelId) lines.push(`Investigation ticket: <#${doc.ticketChannelId}>`);
+  if (doc.triggeredByCase) lines.push(`Triggered by: Case #${doc.triggeredByCase}`);
+  if (INFRACTION_STRIP_TYPES.includes(doc.type)) {
+    if (doc.inGameStatus) lines.push(`In-game: ${INFRACTION_IN_GAME_TEXT[doc.inGameStatus] || doc.inGameStatus}`);
+    if (doc.skippedRoleIds?.length) lines.push(`⚠ Couldn't remove: ${doc.skippedRoleIds.map(id => `<@&${id}>`).join(' ')} (move the bot's role higher)`);
+  }
+  if (doc.dmDelivered === false) lines.push('DM: could not be delivered (their DMs are closed)');
+  if (doc.status === 'voided') lines.push(`Voided by <@${doc.endedById}>${doc.endReason ? `: ${doc.endReason}` : ''}`);
+  if (doc.status === 'lifted') lines.push(`Lifted by <@${doc.endedById}>${doc.endReason ? `: ${doc.endReason}` : ''}`);
+  lines.push('', '**Evidence:**');
+  const evidenceRef = infractionEvidenceRef(doc);
+  if (!evidenceRef) lines.push('*No picture — this case was issued automatically.*');
+  const voidButton = C.button({ customId: `infraction_void_${doc.caseNumber}`, label: doc.status === 'voided' ? 'Voided' : 'Void infraction', style: C.BTN_STYLE.SECONDARY, disabled: doc.status === 'voided' });
+  const canLift = doc.status === 'active';
+  const liftButton = C.button({ customId: `infraction_lift_${doc.caseNumber}`, label: doc.status === 'lifted' ? 'Lifted' : 'Lift infraction', style: C.BTN_STYLE.SECONDARY, disabled: !canLift });
+  const parts = [
+    C.mediaGallery([INFRACTION_TOP_BANNER_URL]),
+    C.separator(),
+    C.text(infractionClip(lines.join('\n'), 3900)),
+  ];
+  if (evidenceRef) parts.push(C.mediaGallery([{ url: evidenceRef, spoiler: true }]));
+  parts.push(C.actionRow(voidButton, liftButton), C.separator(), C.mediaGallery([INFRACTION_BOTTOM_BANNER_URL]));
+  return C.container(...parts);
+}
+async function refreshInfractionMessages(doc) {
+  const plain = doc.toObject ? doc.toObject() : doc;
+  try {
+    if (plain.announcementChannelId && plain.announcementMessageId) {
+      const avatarUrl = await getDiscordAvatarUrl(plain.userId);
+      await editChannelMessage(plain.announcementChannelId, plain.announcementMessageId, { components: [buildInfractionAnnouncement(plain, avatarUrl)] }).catch(() => {});
+    }
+  } catch {}
+  try {
+    if (plain.logChannelId && plain.logMessageId) {
+      const announcementUrl = plain.announcementChannelId && plain.announcementMessageId ? infractionMessageUrl(plain.announcementChannelId, plain.announcementMessageId) : null;
+      await editChannelMessage(plain.logChannelId, plain.logMessageId, { components: [buildInfractionLog(plain, announcementUrl)] }).catch(() => {});
+    }
+  } catch {}
 }
 
 async function nextInfractionCaseNumber() {
@@ -1656,27 +2086,34 @@ app.post('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res
       endsAt,
       blacklisted: false,
       evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls.filter(u => typeof u === 'string' && u.trim()).slice(0, 5) : [],
+      evidenceRef: (Array.isArray(evidenceUrls) && evidenceUrls.find(u => typeof u === 'string' && u.trim())) || null,
       source: 'dashboard',
       timestamp: now,
       createdAt: now,
     });
 
-    // Post through the same Discord channels + DM the bot uses. Best
+    // Post exactly what the bot posts (utils/infractions.js builders):
+    // announcement (mentioning only the target), the same container as a
+    // DM, then the log entry with a jump link + spoiler evidence. Best
     // effort: a failed Discord call must not lose the infraction record.
     const delivered = { announcement: false, log: false, dm: false };
     const updates = {};
+    const avatarUrl = await getDiscordAvatarUrl(doc.userId).catch(() => null);
+    const announcementContainer = buildInfractionAnnouncement(doc.toObject(), avatarUrl);
     try {
-      const ann = await sendChannelMessage(CH.INFRACTION, { components: [infractionContainer(doc, 'announcement')], mentionUsers: [doc.userId, doc.issuedById] });
+      const ann = await sendChannelMessage(CH.INFRACTION, { components: [announcementContainer], mentionUsers: [doc.userId] });
       if (ann) { delivered.announcement = true; updates.announcementChannelId = CH.INFRACTION; updates.announcementMessageId = ann.id; }
     } catch (e) { console.error('[Infractions] announcement failed:', e.message); }
     try {
-      const logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: [infractionContainer(doc, 'log')], mentionUsers: [doc.userId, doc.issuedById] });
-      if (logMsg) { delivered.log = true; updates.logChannelId = CH.INFRACTION_LOG; updates.logMessageId = logMsg.id; }
-    } catch (e) { console.error('[Infractions] log failed:', e.message); }
-    try {
-      const dm = await sendDM(doc.userId, { components: [infractionContainer(doc, 'announcement')] });
+      const dm = await sendDM(doc.userId, { components: [announcementContainer] });
       if (dm) { delivered.dm = true; updates.dmDelivered = true; }
     } catch (e) { console.error('[Infractions] DM failed:', e.message); }
+    try {
+      const plain = { ...doc.toObject(), ...updates };
+      const announcementUrl = updates.announcementMessageId ? infractionMessageUrl(CH.INFRACTION, updates.announcementMessageId) : null;
+      const logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: [buildInfractionLog(plain, announcementUrl)] });
+      if (logMsg) { delivered.log = true; updates.logChannelId = CH.INFRACTION_LOG; updates.logMessageId = logMsg.id; }
+    } catch (e) { console.error('[Infractions] log failed:', e.message); }
     if (Object.keys(updates).length) {
       doc = await StaffInfraction.findByIdAndUpdate(doc._id, { $set: updates }, { new: true });
     }
@@ -1692,27 +2129,65 @@ async function endInfraction(req, res, status) {
     const doc = await StaffInfraction.findOne({ _id: req.params.id, guildId: GUILD_ID });
     if (!doc) return res.status(404).json({ error: 'Not found' });
     if (doc.status === 'voided') return res.status(400).json({ error: 'This infraction is already voided.' });
+    // Same guard as the bot (utils/infractions.js voidInfraction).
+    if (status === 'voided' && doc.userId === req.userId) return res.status(400).json({ error: "You can't void an infraction issued to yourself." });
+    if (status === 'lifted' && doc.status !== 'active') return res.status(400).json({ error: 'This infraction is not active.' });
     const from = doc.status;
+    const wasActive = doc.status === 'active';
     doc.status = status;
     doc.endedAt = new Date();
     doc.endedById = req.userId;
-    doc.endReason = String((req.body || {}).endReason || 'Updated via Dashboard').slice(0, 500);
+    const reason = String((req.body || {}).endReason || '').slice(0, 500);
+    doc.endReason = reason || null;
     await doc.save();
-    // If the bot stripped roles for this suspension/investigation, give
-    // them back now that the case is ended (same restore the bot does).
-    if (Array.isArray(doc.savedRoleIds) && doc.savedRoleIds.length) {
-      for (const roleId of doc.savedRoleIds) {
-        await addRole(doc.userId, roleId, `Infraction #${doc.caseNumber} ended via Dashboard`).catch(() => {});
+
+    // Restore stripped roles like the bot does — unless another active
+    // suspension/investigation/termination case still holds them (the
+    // bot hands the saved roles over to that remaining case instead).
+    let rolesRestored = false;
+    if (wasActive && INFRACTION_STRIP_TYPES.includes(doc.type) && Array.isArray(doc.savedRoleIds) && doc.savedRoleIds.length) {
+      const remaining = await StaffInfraction.countDocuments({
+        guildId: GUILD_ID, userId: doc.userId, _id: { $ne: doc._id },
+        type: { $in: INFRACTION_STRIP_TYPES }, status: 'active',
+      }).catch(() => 0);
+      if (!remaining) {
+        for (const roleId of doc.savedRoleIds) {
+          await addRole(doc.userId, roleId, `Staff ${doc.type} ended — Case #${doc.caseNumber}`).catch(() => {});
+        }
+        rolesRestored = true;
       }
     }
+
     await writeAudit(req.userId, 'infraction.end', 'infraction', doc._id.toString(), { from, to: status, caseNumber: doc.caseNumber });
-    // Mirror the bot: note the end in the infraction log + DM the member.
-    // Best effort — the record is already saved.
-    const endLabel = { lifted: 'lifted', completed: 'completed', voided: 'voided', expired: 'expired' }[status] || status;
-    const typeLabel = INFRACTION_TYPES[doc.type] || doc.type;
-    const noteText = `Case **#${doc.caseNumber}** (${typeLabel}) ${endLabel} by <@${req.userId}> — ${doc.endReason}`;
-    try { await sendChannelMessage(CH.INFRACTION_LOG, { components: [C.container(C.text(noteText))], mentionUsers: [doc.userId, req.userId] }); } catch (e) { console.error('[Infractions] end log note failed:', e.message); }
-    try { await sendDM(doc.userId, { components: [C.container(C.text(`Your staff infraction **#${doc.caseNumber}** (${typeLabel}) has been ${endLabel}.\n\n${doc.endReason}`))] }); } catch (e) { console.error('[Infractions] end DM failed:', e.message); }
+
+    // Mirror the bot's ending flow: re-render the announcement + log
+    // messages in their new status, post the log note, DM the member.
+    await refreshInfractionMessages(doc).catch(() => {});
+    const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
+    const labelLower = label.toLowerCase();
+    let noteText; let dmText;
+    if (status === 'voided') {
+      noteText = `### Case #${doc.caseNumber} voided
+Voided by <@${req.userId}> — ${reason || 'no reason given'}
+Infraction: ${label} for <@${doc.userId}>`;
+      dmText = rolesRestored
+        ? `### Infraction voided
+Your ${labelLower} (Case #${doc.caseNumber}) was voided. Your staff roles and permissions have been restored.`
+        : `### Infraction voided
+Your ${labelLower} (Case #${doc.caseNumber}) was voided and removed from your record.`;
+    } else if (status === 'lifted') {
+      noteText = `### Case #${doc.caseNumber} lifted
+The ${labelLower} for <@${doc.userId}> was lifted by <@${req.userId}> — ${reason || 'no reason given'}`;
+      dmText = `### Your infraction has been lifted
+Your ${labelLower} (Case #${doc.caseNumber}) was lifted by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '');
+    } else {
+      noteText = `### Case #${doc.caseNumber} completed
+The ${labelLower} for <@${doc.userId}> was completed by <@${req.userId}> — ${reason || 'no reason given'}`;
+      dmText = `### Your infraction has been completed
+Your ${labelLower} (Case #${doc.caseNumber}) has been completed by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '');
+    }
+    try { await sendChannelMessage(CH.INFRACTION_LOG, { components: [C.container(C.text(noteText))] }); } catch (e) { console.error('[Infractions] end log note failed:', e.message); }
+    try { await sendDM(doc.userId, { components: [C.container(C.text(dmText))] }); } catch (e) { console.error('[Infractions] end DM failed:', e.message); }
     res.json({ success: true, infraction: doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
 }

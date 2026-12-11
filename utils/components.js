@@ -4,7 +4,10 @@ const T = {
   ACTION_ROW: 1,
   BUTTON: 2,
   TEXT_DISPLAY: 10,
-  SECTION: 11,
+  SECTION: 9,
+  THUMBNAIL: 11,
+  MEDIA_GALLERY: 12,
+  FILE: 13,
   SEPARATOR: 14,
   CONTAINER: 17,
 };
@@ -22,6 +25,28 @@ function button({ customId, label, style = BTN_STYLE.SECONDARY, url = null, disa
 }
 function actionRow(...buttons) { return { type: T.ACTION_ROW, components: buttons }; }
 function container(...components) { return { type: T.CONTAINER, components }; }
+function thumbnail(url, { description = null, spoiler = false } = {}) {
+  const t = { type: T.THUMBNAIL, media: { url } };
+  if (description) t.description = description;
+  if (spoiler) t.spoiler = true;
+  return t;
+}
+function mediaGallery(items) {
+  return {
+    type: T.MEDIA_GALLERY,
+    items: items.map((it) => {
+      const item = { media: { url: typeof it === 'string' ? it : it.url } };
+      if (it && typeof it === 'object' && it.spoiler) item.spoiler = true;
+      if (it && typeof it === 'object' && it.description) item.description = it.description;
+      return item;
+    }),
+  };
+}
+function section(texts, accessory) {
+  const s = { type: T.SECTION, components: (Array.isArray(texts) ? texts : [texts]).map(text) };
+  if (accessory) s.accessory = accessory;
+  return s;
+}
 
 function punishmentLogContainer(doc) {
   const label = { warning: 'Warning', kick: 'Kick', ban: 'Ban', bolo: 'BOLO' }[doc.type] || 'Punishment';
@@ -129,7 +154,7 @@ function staffRequestContainer({ type, initiatorId, playerCount, staffOnDuty, jo
 
 module.exports = {
   FLAGS_COMPONENTS_V2, T, BTN_STYLE,
-  text, separator, button, actionRow, container,
+  text, separator, button, actionRow, container, thumbnail, mediaGallery, section,
   punishmentLogContainer, boloApprovalContainer, shiftLogContainer,
   loaRequestContainer, loaResolvedContainer, staffRequestContainer,
 };
