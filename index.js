@@ -243,21 +243,25 @@ function isValidTimezone(tz) {
 }
 
 app.get('/api/me/preferences', async (req, res) => {
-  const me = await getBearerDiscordUser(req);
-  if (!me) return res.status(401).json({ error: 'No token' });
-  const role = await getUserRole(me.id);
-  if (!role && !(await getIsMember(me.id))) return res.status(403).json({ error: 'Not a member' });
-  const pref = await UserPreference.findOne({ discordId: me.id }).lean().catch(() => null);
-  res.json(pref || { discordId: me.id, timezone: null, preferredName: '', afkDefault: '', activeStart: 10, activeEnd: 22 });
+  // Dashboard JWT identity (the proxy forwards our JWT, not the Discord
+  // token) — same fix as appeals.
+  const discordId = getJwtDiscordId(req);
+  if (!discordId) return res.status(401).json({ error: 'No token' });
+  const role = await getUserRole(discordId);
+  if (!role && !(await getIsMember(discordId))) return res.status(403).json({ error: 'Not a member' });
+  const pref = await UserPreference.findOne({ discordId }).lean().catch(() => null);
+  res.json(pref || { discordId, timezone: null, preferredName: '', afkDefault: '', activeStart: 10, activeEnd: 22 });
 });
 
 app.put('/api/me/preferences', async (req, res) => {
-  const me = await getBearerDiscordUser(req);
-  if (!me) return res.status(401).json({ error: 'No token' });
-  const role = await getUserRole(me.id);
-  if (!role && !(await getIsMember(me.id))) return res.status(403).json({ error: 'Not a member' });
+  const discordId = getJwtDiscordId(req);
+  if (!discordId) return res.status(401).json({ error: 'No token' });
+  const role = await getUserRole(discordId);
+  if (!role && !(await getIsMember(discordId))) return res.status(403).json({ error: 'Not a member' });
   const { timezone, preferredName, afkDefault, activeStart, activeEnd } = req.body || {};
-  const update = { discordUsername: me.username, updatedAt: new Date() };
+  const update = { updatedAt: new Date() };
+  const du = await fetchDiscordUserById(discordId).catch(() => null);
+  if (du?.username) update.discordUsername = du.username;
   if (timezone !== undefined) {
     if (timezone && !isValidTimezone(timezone)) return res.status(400).json({ error: 'Invalid timezone' });
     update.timezone = timezone || null;
@@ -271,7 +275,7 @@ app.put('/api/me/preferences', async (req, res) => {
   const clampHour = (v, min, max, def) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def; };
   if (activeStart !== undefined) update.activeStart = clampHour(activeStart, 0, 23, 10);
   if (activeEnd !== undefined) update.activeEnd = clampHour(activeEnd, 1, 24, 22);
-  const pref = await UserPreference.findOneAndUpdate({ discordId: me.id }, { $set: update }, { upsert: true, new: true }).lean();
+  const pref = await UserPreference.findOneAndUpdate({ discordId }, { $set: update }, { upsert: true, new: true }).lean();
   res.json(pref);
 });
 
