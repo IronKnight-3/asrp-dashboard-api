@@ -76,4 +76,16 @@ async function removeRole(discordId, roleId, reason = 'Dashboard action') {
   }
 }
 
-module.exports = { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole };
+// Recent channel messages (newest first) — used to locate a review
+// message (e.g. a BOLO approval card) when its id wasn't stored.
+async function fetchChannelMessages(channelId, limit = 100) {
+  const res = await fetch(`${API}/channels/${channelId}/messages?limit=${Math.min(100, Math.max(1, limit))}`, { headers: headers() });
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    console.error(`[Discord] fetchChannelMessages ${channelId} failed (${res.status}):`, err);
+    return []; 
+  }
+  return res.json();
+}
+
+module.exports = { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages };

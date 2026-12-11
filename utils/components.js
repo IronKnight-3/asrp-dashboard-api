@@ -89,6 +89,25 @@ function boloApprovalContainer(doc, approverRoleId) {
   );
 }
 
+// Resolved BOLO review card (no buttons) — replaces the approval card in
+// Discord once the web dashboard (or a bot button) decides the case, so
+// nobody can press Approve/Deny again. Mirrors the bot's result container.
+function boloResolvedContainer(doc, approverId, approved) {
+  const profileLink = doc.robloxId ? `https://www.roblox.com/users/${doc.robloxId}/profile` : null;
+  const playerStr = profileLink ? `[${doc.robloxUsername}](${profileLink})` : `\`${doc.robloxUsername}\` (Roblox ID unresolved)`;
+  return container(
+    text(
+      `### ${approved ? '<a:checkmark:1482036290022015014>' : '<a:xmark:1482372774684000306>'} BOLO ${approved ? 'Approved' : 'Denied'}\n` +
+      `**Case ID**\n\`${doc.punishmentId}\`\n\n` +
+      `**Player**\n${playerStr}${doc.robloxId ? ` · ID \`${doc.robloxId}\`` : ''}\n\n` +
+      `**${approved ? 'Approved' : 'Denied'} By:** <@${approverId}>\n` +
+      `**Submitted by**\n\`${doc.loggedByUsername || 'Dashboard'}\`\n\n` +
+      `**Reason**\n> ${doc.reason || 'No reason provided'}` +
+      (approved ? `\n\nThe player has been banned in-game based on this BOLO.` : '')
+    )
+  );
+}
+
 function shiftLogContainer(discordId, action, extraLines = []) {
   const labels = {
     start: { title: 'Shift Started', emoji: '<a:checkmark:1482036290022015014>' },
@@ -155,6 +174,6 @@ function staffRequestContainer({ type, initiatorId, playerCount, staffOnDuty, jo
 module.exports = {
   FLAGS_COMPONENTS_V2, T, BTN_STYLE,
   text, separator, button, actionRow, container, thumbnail, mediaGallery, section,
-  punishmentLogContainer, boloApprovalContainer, shiftLogContainer,
+  punishmentLogContainer, boloApprovalContainer, boloResolvedContainer, shiftLogContainer,
   loaRequestContainer, loaResolvedContainer, staffRequestContainer,
 };

@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const crypto = require('crypto');
 const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember } = require('./middleware/auth');
-const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole } = require('./utils/discord');
+const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages } = require('./utils/discord');
 const C = require('./utils/components');
 require('dotenv').config();
 
@@ -588,7 +588,13 @@ app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req,
     await addRole(loa.discordId, ROLES.LOA, 'Approved LOA via Dashboard').catch(err => console.error('addRole LOA:', err.message));
     await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}\n\nYou're exempt from shift quota and can't clock into a shift while this is active.`))] }).catch(() => null);
     await writeAudit(req.userId, 'loa.approve', 'loa', loa._id.toString(), { staffId: loa.discordId });
-    return res.json({ success: true, loa, requestMessageUpdated });
+    // Cancel any duplicate pendings for this person (legacy spam) so the
+    // web list actually clears and no zombie requests linger.
+    const dupes = await LeaveOfAbsence.updateMany(
+      { guildId: GUILD_ID, discordId: loa.discordId, status: 'pending', _id: { $ne: loa._id } },
+      { $set: { status: 'cancelled', reviewerId: req.userId, reviewedAt: new Date(), denyReason: 'Duplicate LOA request — superseded by a reviewed LOA for this staff member.' } },
+    ).catch(() => null);
+    return res.json({ success: true, loa, requestMessageUpdated, clearedDuplicates: dupes?.modifiedCount || 0 });
   } catch (err) {
     console.error('LOA approve failed:', err);
     return res.status(500).json({ error: err.message });
@@ -614,7 +620,11 @@ app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, re
 
     await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:xmark:1482372774684000306> LOA Denied\nDenied by <@${req.userId}>.${loa.denyReason ? `\n\n> **Reason:** ${loa.denyReason}` : ''}`))] }).catch(() => null);
     await writeAudit(req.userId, 'loa.deny', 'loa', loa._id.toString(), { staffId: loa.discordId, denyReason: loa.denyReason });
-    return res.json({ success: true, loa, requestMessageUpdated });
+    const dupes = await LeaveOfAbsence.updateMany(
+      { guildId: GUILD_ID, discordId: loa.discordId, status: 'pending', _id: { $ne: loa._id } },
+      { $set: { status: 'cancelled', reviewerId: req.userId, reviewedAt: new Date(), denyReason: 'Duplicate LOA request — superseded by a reviewed LOA for this staff member.' } },
+    ).catch(() => null);
+    return res.json({ success: true, loa, requestMessageUpdated, clearedDuplicates: dupes?.modifiedCount || 0 });
   } catch (err) {
     console.error('LOA deny failed:', err);
     return res.status(500).json({ error: err.message });
@@ -664,7 +674,11 @@ app.post('/api/erlc/bolo', requireRole(STAFF_ROLES), async (req, res) => {
       loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'pending', timestamp: new Date(),
     });
     await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(doc)] });
-    await sendChannelMessage(CH.BOLO_LOG, { components: [C.boloApprovalContainer(doc, ROLES.BOLO_APPROVER)] });
+    const reviewMsg = await sendChannelMessage(CH.BOLO_LOG, { components: [C.boloApprovalContainer(doc, ROLES.BOLO_APPROVER)] });
+    if (reviewMsg?.id) {
+      await ErlcPunishment.updateOne({ _id: doc._id }, { $set: { boloReviewChannelId: CH.BOLO_LOG, boloReviewMessageId: reviewMsg.id } });
+      doc.boloReviewMessageId = reviewMsg.id;
+    }
     res.status(201).json({ success: true, doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -692,8 +706,39 @@ app.post('/api/management/bolo/:id/approve', requireRole(BAN_ROLES), async (req,
     loggedById: doc.loggedById, status: 'active', timestamp: new Date(),
   });
   await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(banDoc)] });
-  res.json({ success: true, doc, banDoc });
+  const reviewMessageUpdated = await updateBoloReviewMessage(doc, req.userId, true);
+  res.json({ success: true, doc, banDoc, reviewMessageUpdated });
 });
+
+// Find the Discord BOLO review card for this case (stored id first;
+// fall back to scanning recent channel history for the case ID — covers
+// BOLOs created by the bot, which don't store the message id).
+async function resolveBoloReviewMessage(doc) {
+  if (doc.boloReviewChannelId && doc.boloReviewMessageId) {
+    return { channelId: doc.boloReviewChannelId, messageId: doc.boloReviewMessageId };
+  }
+  const msgs = await fetchChannelMessages(CH.BOLO_LOG, 100).catch(() => []);
+  const hit = (Array.isArray(msgs) ? msgs : []).find(m => JSON.stringify(m.components || []).includes(doc.punishmentId));
+  return hit ? { channelId: CH.BOLO_LOG, messageId: hit.id } : null;
+}
+
+// Switch the Discord BOLO review card to its Approved/Denied state (buttons
+// removed) after a dashboard decision, so the case can't be re-decided
+// from Discord. Best-effort: the DB decision already landed.
+async function updateBoloReviewMessage(doc, approverId, approved) {
+  try {
+    const target = await resolveBoloReviewMessage(doc);
+    if (!target) return false;
+    const edited = await editChannelMessage(target.channelId, target.messageId, { components: [C.boloResolvedContainer(doc, approverId, approved)] });
+    if (edited && !doc.boloReviewMessageId) {
+      await ErlcPunishment.updateOne({ _id: doc._id }, { $set: { boloReviewChannelId: target.channelId, boloReviewMessageId: target.messageId } }).catch(() => null);
+    }
+    return !!edited;
+  } catch (e) {
+    console.error('BOLO review message update failed:', e.message);
+    return false;
+  }
+}
 
 app.post('/api/management/bolo/:id/deny', requireRole(BAN_ROLES), async (req, res) => {
   const doc = await ErlcPunishment.findOneAndUpdate(
@@ -701,7 +746,8 @@ app.post('/api/management/bolo/:id/deny', requireRole(BAN_ROLES), async (req, re
     { $set: { status: 'denied', discordApproverId: req.userId } }, { new: true },
   );
   if (!doc) return res.status(404).json({ error: 'BOLO not found' });
-  res.json({ success: true, doc });
+  const reviewMessageUpdated = await updateBoloReviewMessage(doc, req.userId, false);
+  res.json({ success: true, doc, reviewMessageUpdated });
 });
 
 // ─── PUNISHMENTS ───
