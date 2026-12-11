@@ -120,6 +120,40 @@ const UserPreference = mongoose.model('UserPreference', new mongoose.Schema({}, 
 // Mongo mode (SESSION_STORAGE_MODE=mongo). Empty/absent in JSON mode —
 // all reads below degrade gracefully.
 const BotSessionStore = mongoose.model('BotSessionStore', new mongoose.Schema({}, { strict: false }), 'session_management');
+// Administration panel systems (BotControl doc is shared with the bot:
+// models/BotControl.js there — maintenance mode, disabled commands/
+// systems/ticket types and the raid flag all live in one document).
+const BotControl = mongoose.model('BotControl', new mongoose.Schema({}, { strict: false }));
+const MarketplaceAd = mongoose.model('MarketplaceAd', new mongoose.Schema({}, { strict: false }));
+const DailyStats = mongoose.model('DailyStats', new mongoose.Schema({}, { strict: false }));
+const UserDailyActivity = mongoose.model('UserDailyActivity', new mongoose.Schema({}, { strict: false }));
+const MessageLog = mongoose.model('MessageLog', new mongoose.Schema({}, { strict: false }));
+const LockdownSnapshot = mongoose.model('Lockdown', new mongoose.Schema({}, { strict: false }));
+const ShiftAutoInfractionConfig = mongoose.model('ShiftAutoInfractionConfig', new mongoose.Schema({}, { strict: false }));
+const TicketBlacklist = mongoose.model('TicketBlacklist', new mongoose.Schema({}, { strict: false }));
+
+// The Discord server owner (guild.owner_id) — the only account allowed to
+// manage the bot itself from the dashboard. Cached for 10 minutes.
+let guildOwnerCache = { ownerId: null, fetchedAt: 0 };
+async function getGuildOwnerId() {
+  if (guildOwnerCache.ownerId && Date.now() - guildOwnerCache.fetchedAt < 10 * 60 * 1000) return guildOwnerCache.ownerId;
+  try {
+    const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}`, {
+      headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` },
+    });
+    if (r.ok) {
+      const g = await r.json();
+      guildOwnerCache = { ownerId: g.owner_id || null, fetchedAt: Date.now() };
+      return guildOwnerCache.ownerId;
+    }
+  } catch (e) { console.error('[owner] fetch failed:', e.message); }
+  return guildOwnerCache.ownerId;
+}
+async function requireServerOwner(req, res, next) {
+  const ownerId = await getGuildOwnerId().catch(() => null);
+  if (!ownerId || req.userId !== ownerId) return res.status(403).json({ error: 'Only the Discord server owner can do this.' });
+  next();
+}
 
 function genPunishmentId(type) {
   const prefix = { warning: 'WARN', kick: 'KICK', ban: 'BAN', bolo: 'BOLO' }[type] || 'PUN';
@@ -177,11 +211,12 @@ app.get('/api/me/role', async (req, res) => {
   if (!meRes.ok) return res.status(401).json({ error: 'Invalid token' });
   const me = await meRes.json();
   const role = await getUserRole(me.id);
-  if (role) return res.json({ role, isMember: true, discordId: me.id, username: me.username });
+  const isServerOwner = (await getGuildOwnerId().catch(() => null)) === me.id;
+  if (role) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(me.id);
-  if (isMember) return res.json({ role: 'member', isMember: true, discordId: me.id, username: me.username });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username });
   return res.status(403).json({ error: 'Not a member', isMember: false, discordId: me.id });
 });
 
@@ -847,6 +882,7 @@ app.get('/api/admin/overview', requireRole(['ownership']), async (req, res) => {
           icon: g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=128` : null,
           memberCount: g.approximate_member_count ?? 0,
           onlineCount: g.approximate_presence_count ?? 0,
+          ownerId: g.owner_id || null,
         };
       }
     } catch (e) { console.error('[admin/overview] guild:', e.message); }
@@ -906,6 +942,505 @@ app.post('/api/admin/cache/clear', requireRole(['ownership']), async (req, res) 
     try { guildRolesCache = { data: null, fetchedAt: 0 }; } catch (e) { /* defined below; always set by the time this runs */ }
     await writeAudit(req.userId, 'cache.clear', 'system', 'api', {});
     res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── ADMINISTRATION: BOT CONTROL (server owner only) ───
+// One BotControl document per guild, shared with the bot. The bot reads it
+// (cached, refreshed every 30s) and blocks disabled commands/systems/
+// ticket types, shows the maintenance embed, and honours the raid flag.
+const BOT_CONTROL_SYSTEMS = {
+  tickets: { label: 'Tickets', commands: ['ticket'], prefixes: ['ticket_'] },
+  marketplace: { label: 'Marketplace & Ads', commands: ['marketplace', 'ad'], prefixes: ['mp_'] },
+  sessions: { label: 'Sessions', commands: [], prefixes: ['session_'] },
+  watchdog: { label: 'Watchdog (AI automod)', commands: [], prefixes: ['watchdog_'] },
+  erlc: { label: 'ER:LC Tools', commands: ['erlc-command', 'erlc-info'], prefixes: ['erlc_'] },
+  giveaways: { label: 'Giveaways', commands: ['giveaway'], prefixes: ['giveaway_'] },
+  applications: { label: 'Applications & Partners', commands: ['partner'], prefixes: ['application_', 'app_'] },
+  suggestions: { label: 'Suggestions', commands: ['suggestion'], prefixes: ['suggestion_'] },
+  activities: { label: 'Activity Checks', commands: ['activity-check', 'activity-graph', 'activity-report'], prefixes: ['activitycheck_', 'activity_'] },
+  announcements: { label: 'Announcements', commands: ['announcement'], prefixes: ['ann_'] },
+};
+const BOT_COMMAND_NAMES = ['about','activity-check','activity-graph','activity-report','ad','afk','ai','announcement','ask','autoinfractions','backup','backup-load','ban','ban-request','botconfig','clearcase','config','debug','embed','erlc-command','erlc-info','feedback','giveaway','help','history','hr-approval','infract','infraction','infraction-wipe','kick','loa','lockdown','marketplace','mod-stats','nick','partner','ping','promote','promotion','punishment','purge','quarantine','ranksync','reload','report-panel','reset-modstats','roblox-info','role','roleall','rolemembers','roleplay','say','serverinfo','setup-metrics','shift','shutdown','slowmode','staff-request','sticky','suggestion','ticket','timeout','timeout-remove','topic','training','unban','userinfo','vc','verification','warn'];
+const TICKET_TYPE_KEYS = ['general', 'highrank', 'partnership', 'management', 'directive', 'ingamereports'];
+
+function botHeaders(extra = {}) { return { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json', ...extra }; }
+async function discordRest(method, path, body) {
+  const r = await fetch(`${DISCORD_API}${path}`, { method, headers: botHeaders(), body: body ? JSON.stringify(body) : undefined });
+  if (!r.ok) throw new Error(`Discord ${method} ${path} → ${r.status}: ${(await r.text().catch(() => '')).slice(0, 200)}`);
+  return r.status === 204 ? null : r.json().catch(() => null);
+}
+async function getBotControlDoc() {
+  return BotControl.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+}
+function sanitiseBotControl(body) {
+  const arr = (v) => (Array.isArray(v) ? v.filter(x => typeof x === 'string') : []);
+  const m = (body && body.maintenance) || {};
+  return {
+    disabledCommands: arr(body?.disabledCommands).filter(c => BOT_COMMAND_NAMES.includes(c)),
+    disabledSystems: arr(body?.disabledSystems).filter(s => BOT_CONTROL_SYSTEMS[s]),
+    disabledTicketTypes: arr(body?.disabledTicketTypes).filter(t => TICKET_TYPE_KEYS.includes(t)),
+    maintenance: {
+      enabled: !!m.enabled,
+      eta: String(m.eta || '').slice(0, 200),
+      message: String(m.message || '').slice(0, 500),
+    },
+  };
+}
+app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner, async (req, res) => {
+  try {
+    const doc = await getBotControlDoc();
+    res.json({
+      control: {
+        disabledCommands: doc?.disabledCommands || [],
+        disabledSystems: doc?.disabledSystems || [],
+        disabledTicketTypes: doc?.disabledTicketTypes || [],
+        maintenance: doc?.maintenance || { enabled: false, eta: '', message: '' },
+        raidMode: doc?.raidMode || { active: false },
+      },
+      systems: BOT_CONTROL_SYSTEMS,
+      commands: BOT_COMMAND_NAMES,
+      ticketTypes: TICKET_TYPE_KEYS,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.put('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner, async (req, res) => {
+  try {
+    const clean = sanitiseBotControl(req.body || {});
+    const doc = await BotControl.findOneAndUpdate(
+      { guildId: GUILD_ID },
+      { $set: { ...clean, updatedBy: req.userId, updatedAt: new Date() } },
+      { upsert: true, new: true }
+    );
+    await writeAudit(req.userId, 'botcontrol.update', 'bot', 'control', {
+      disabledCommands: clean.disabledCommands.length, disabledSystems: clean.disabledSystems,
+      disabledTicketTypes: clean.disabledTicketTypes, maintenance: clean.maintenance.enabled,
+    });
+    res.json({ success: true, control: clean, doc });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── ADMINISTRATION: DISCORD MANAGEMENT ───
+const LOCKDOWN_EXCLUDED_CATEGORY_ID = '1459609025783136392';
+const SEND_MESSAGES_BIT = (1 << 11).toString();
+async function fetchGuildChannels() {
+  const channels = await discordRest('GET', `/guilds/${GUILD_ID}/channels`);
+  return (Array.isArray(channels) ? channels : []).filter(c => c.type === 0 && c.parent_id !== LOCKDOWN_EXCLUDED_CATEGORY_ID);
+}
+async function performRestLockdown(action) {
+  const everyoneRoleId = GUILD_ID; // @everyone role id equals the guild id
+  const channels = await fetchGuildChannels();
+  let modified = 0;
+  if (action === 'lock') {
+    for (const ch of channels) {
+      const overwrites = (ch.permission_overwrites || []).map(o => ({ id: o.id, type: o.type, allow: String(o.allow), deny: String(o.deny) }));
+      await LockdownSnapshot.findOneAndUpdate({ channelId: ch.id }, { $set: { channelId: ch.id, overwrites } }, { upsert: true }).catch(() => {});
+      const cur = (ch.permission_overwrites || []).find(o => o.id === everyoneRoleId);
+      const allow = cur ? String(cur.allow) : '0';
+      const deny = (BigInt(cur?.deny || '0') | BigInt(SEND_MESSAGES_BIT)).toString();
+      await discordRest('PUT', `/channels/${ch.id}/permissions/${everyoneRoleId}`, { allow, deny, type: 0 }).catch(e => console.error('[lockdown]', e.message));
+      modified++;
+    }
+    return modified;
+  }
+  for (const ch of channels) {
+    const saved = await LockdownSnapshot.findOne({ channelId: ch.id }).lean().catch(() => null);
+    if (saved && Array.isArray(saved.overwrites) && saved.overwrites.length) {
+      for (const o of saved.overwrites) {
+        await discordRest('PUT', `/channels/${ch.id}/permissions/${o.id}`, { allow: String(o.allow), deny: String(o.deny), type: o.type }).catch(() => {});
+      }
+      await LockdownSnapshot.deleteOne({ channelId: ch.id }).catch(() => {});
+    } else if (saved) {
+      await discordRest('DELETE', `/channels/${ch.id}/permissions/${everyoneRoleId}`).catch(() => {});
+      await LockdownSnapshot.deleteOne({ channelId: ch.id }).catch(() => {});
+    } else {
+      await discordRest('DELETE', `/channels/${ch.id}/permissions/${everyoneRoleId}`).catch(() => {});
+    }
+    modified++;
+  }
+  return modified;
+}
+app.get('/api/admin/discord/status', requireRole(['ownership']), async (req, res) => {
+  try {
+    const [lockedChannels, control, guild] = await Promise.all([
+      LockdownSnapshot.countDocuments({}).catch(() => 0),
+      getBotControlDoc(),
+      discordRest('GET', `/guilds/${GUILD_ID}`).catch(() => null),
+    ]);
+    res.json({
+      lockedChannels,
+      verificationLevel: guild?.verification_level ?? null,
+      joinsLocked: (guild?.verification_level ?? 0) >= 3,
+      joinLockPrior: control?.joinLock?.priorLevel ?? null,
+      raidMode: control?.raidMode || { active: false },
+      maintenance: control?.maintenance || { enabled: false },
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/discord/lockdown', requireRole(['ownership']), async (req, res) => {
+  try {
+    const action = req.body?.action;
+    if (!['lock', 'unlock'].includes(action)) return res.status(400).json({ error: 'action must be lock or unlock' });
+    const modified = await performRestLockdown(action);
+    await writeAudit(req.userId, `discord.lockdown_${action}`, 'discord', 'lockdown', { modified });
+    res.json({ success: true, action, modified });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/discord/raid', requireRole(['ownership']), requireServerOwner, async (req, res) => {
+  try {
+    const active = !!req.body?.active;
+    const modified = await performRestLockdown(active ? 'lock' : 'unlock').catch(e => { console.error('[raid]', e.message); return 0; });
+    const raidMode = { active, since: active ? Date.now() : null, by: req.userId, reason: String(req.body?.reason || 'Set via dashboard').slice(0, 300) };
+    await BotControl.findOneAndUpdate({ guildId: GUILD_ID }, { $set: { raidMode, updatedBy: req.userId, updatedAt: new Date() } }, { upsert: true });
+    await writeAudit(req.userId, active ? 'discord.raid_on' : 'discord.raid_off', 'discord', 'raid', { modified });
+    res.json({ success: true, raidMode, modified });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/discord/lock-joins', requireRole(['ownership']), async (req, res) => {
+  try {
+    const locked = !!req.body?.locked;
+    const guild = await discordRest('GET', `/guilds/${GUILD_ID}`);
+    const current = guild?.verification_level ?? 2;
+    let deletedInvites = 0;
+    if (locked) {
+      const prior = current >= 3 ? (await getBotControlDoc())?.joinLock?.priorLevel ?? 2 : current;
+      await discordRest('PATCH', `/guilds/${GUILD_ID}`, { verification_level: 3 });
+      const invites = await discordRest('GET', `/guilds/${GUILD_ID}/invites`).catch(() => []);
+      for (const inv of (Array.isArray(invites) ? invites : [])) {
+        await discordRest('DELETE', `/channels/${inv.channel?.id}/invites/${inv.code}`).then(() => deletedInvites++).catch(() => {});
+      }
+      await BotControl.findOneAndUpdate({ guildId: GUILD_ID }, { $set: { joinLock: { locked: true, priorLevel: prior }, updatedBy: req.userId, updatedAt: new Date() } }, { upsert: true });
+      await writeAudit(req.userId, 'discord.joins_locked', 'discord', 'joins', { prior, deletedInvites });
+      return res.json({ success: true, locked: true, priorLevel: prior, deletedInvites });
+    }
+    const prior = (await getBotControlDoc())?.joinLock?.priorLevel ?? 2;
+    await discordRest('PATCH', `/guilds/${GUILD_ID}`, { verification_level: prior });
+    await BotControl.findOneAndUpdate({ guildId: GUILD_ID }, { $set: { 'joinLock.locked': false, updatedBy: req.userId, updatedAt: new Date() } }, { upsert: true });
+    await writeAudit(req.userId, 'discord.joins_unlocked', 'discord', 'joins', { restoredLevel: prior });
+    res.json({ success: true, locked: false, verificationLevel: prior });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/discord/channels', requireRole(['ownership']), async (req, res) => {
+  try {
+    const channels = await discordRest('GET', `/guilds/${GUILD_ID}/channels`);
+    const list = (Array.isArray(channels) ? channels : []).filter(c => c.type === 0).map(c => ({ id: c.id, name: c.name, parentId: c.parent_id })).sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ channels: list });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+const AUDIT_ACTION_LABELS = { 1: 'Server Update', 5: 'Bot Added', 6: 'Role Created', 7: 'Role Deleted', 8: 'Role Updated', 10: 'Channel Created', 11: 'Channel Updated', 12: 'Channel Deleted', 13: 'Member Updated', 14: 'Members Removed', 20: 'Member Banned', 21: 'Members Unbanned', 22: 'Member Kicked', 23: 'Messages Deleted', 24: 'Messages Bulk Deleted', 25: 'Message Pinned', 26: 'Message Unpinned', 27: 'Member Timeout', 28: 'Server Timeout', 30: 'Webhook Created', 32: 'Audit Log Viewed', 33: 'Emoji Created', 34: 'Emoji Deleted', 40: 'Thread Created', 42: 'Thread Updated', 50: 'Message Sent', 62: 'Invite Created', 72: 'Stage Instance Created', 80: 'AutoMod Rule Created', 84: 'AutoMod Action', 90: 'Server Subscription', 100: 'AutoMod Blocked Message' };
+app.get('/api/admin/discord/audit-logs', requireRole(['ownership']), async (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || 25, 50);
+    const type = req.query.type ? `&action_type=${encodeURIComponent(req.query.type)}` : '';
+    const data = await discordRest('GET', `/guilds/${GUILD_ID}/audit-logs?limit=${limit}${type}`);
+    const users = Object.fromEntries((data?.users || []).map(u => [u.id, u.global_name || u.username]));
+    const entries = (data?.audit_log_entries || []).map(e => ({
+      id: e.id, action: e.action_type, actionLabel: AUDIT_ACTION_LABELS[e.action_type] || `Action ${e.action_type}`,
+      userId: e.user_id, username: users[e.user_id] || e.user_id,
+      targetId: e.target_id, reason: e.reason || null,
+      timestamp: Number((BigInt(e.id) >> BigInt(22)) + BigInt(1420070400000)),
+    }));
+    res.json({ entries });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/discord/message-logs', requireRole(['ownership']), async (req, res) => {
+  try {
+    const filter = { guildId: GUILD_ID };
+    if (req.query.channelId) filter.channelId = String(req.query.channelId);
+    if (req.query.q) filter.content = { $regex: String(req.query.q).slice(0, 100), $options: 'i' };
+    const limit = Math.min(parseInt(req.query.limit, 10) || 100, 200);
+    const logs = await MessageLog.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
+    res.json({ logs });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── ADMINISTRATION: MARKETPLACE ───
+const MARKETPLACE_TIERS = {
+  '1900140583': { name: 'No Ping Ad', ping: 'none', type: 'ad' },
+  '1899559532': { name: '@here Ping Ad', ping: 'here', type: 'ad' },
+  '1900255554': { name: '@everyone Ping Ad', ping: 'everyone', type: 'ad' },
+  '1899127503': { name: 'Sponsored Giveaway', ping: 'everyone', type: 'giveaway' },
+  '1899247606': { name: 'AKSRP Plus', roleId: '1459609014840328385', type: 'role' },
+  '1899571639': { name: 'AKSRP Premium', roleId: '1459609014840328386', type: 'role' },
+};
+function staffNameMap() {
+  const map = {};
+  if (Array.isArray(staffCache.data)) for (const s of staffCache.data) map[s.discordId] = s.username;
+  return map;
+}
+function enrichAd(ad, names) {
+  const tier = MARKETPLACE_TIERS[String(ad.gamepassId)] || {};
+  return { ...ad, tierName: tier.name || 'Unknown item', tierType: tier.type || null, ping: tier.ping || null, ownerName: names[ad.userId] || null };
+}
+app.get('/api/admin/marketplace/ads', requireRole(['ownership']), async (req, res) => {
+  try {
+    const statuses = String(req.query.status || 'queued,pending_review').split(',').map(s => s.trim()).filter(Boolean);
+    const ads = await MarketplaceAd.find({ guildId: GUILD_ID, status: { $in: statuses } }).sort({ priority: -1, queuedAt: 1 }).limit(200).lean();
+    const names = staffNameMap();
+    res.json({ ads: ads.map(a => enrichAd(a, names)), tiers: MARKETPLACE_TIERS });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/marketplace/ads', requireRole(['ownership']), async (req, res) => {
+  try {
+    const { discordId, robloxId, gamepassId, adContent, giveawayPrize, priority } = req.body || {};
+    const tier = MARKETPLACE_TIERS[String(gamepassId)];
+    if (!tier || tier.type === 'role') return res.status(400).json({ error: 'Pick an ad/giveaway item (role items are granted below).' });
+    if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'A valid Discord user ID is required.' });
+    if (!/^\d+$/.test(String(robloxId || ''))) return res.status(400).json({ error: 'A numeric Roblox ID the item was purchased on is required.' });
+    if (tier.type === 'ad' && !String(adContent || '').trim()) return res.status(400).json({ error: 'Advertisement text is required.' });
+    if (tier.type === 'giveaway' && !String(giveawayPrize || '').trim()) return res.status(400).json({ error: 'Giveaway prize is required.' });
+    const ad = await MarketplaceAd.create({
+      guildId: GUILD_ID, userId: String(discordId), robloxId: String(robloxId), gamepassId: String(gamepassId),
+      adContent: String(adContent || ''), giveawayPrize: giveawayPrize ? String(giveawayPrize) : null,
+      priority: !!priority, status: 'queued', queuedAt: new Date(),
+    });
+    await writeAudit(req.userId, 'marketplace.ad_create', 'marketplace_ad', ad._id.toString(), { discordId, gamepassId });
+    res.status(201).json({ success: true, ad: enrichAd(ad.toObject(), staffNameMap()) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/admin/marketplace/ads/:id', requireRole(['ownership']), async (req, res) => {
+  try {
+    const ad = await MarketplaceAd.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!ad) return res.status(404).json({ error: 'Advertisement not found' });
+    const { priority, status, denyReason } = req.body || {};
+    if (typeof priority === 'boolean') ad.priority = priority;
+    if (status) {
+      if (!['queued', 'revoked', 'denied', 'posted'].includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+      if (status === 'queued' && ad.status === 'pending_review') ad.queuedAt = new Date();
+      ad.status = status;
+      if (status === 'posted') ad.postedAt = new Date();
+    }
+    if (typeof denyReason === 'string') ad.denyReason = denyReason.slice(0, 500);
+    await ad.save();
+    await writeAudit(req.userId, 'marketplace.ad_update', 'marketplace_ad', ad._id.toString(), { priority: ad.priority, status: ad.status });
+    res.json({ success: true, ad: enrichAd(ad.toObject(), staffNameMap()) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/marketplace/ads/:id/move', requireRole(['ownership']), async (req, res) => {
+  try {
+    const direction = req.body?.direction === 'down' ? 1 : -1;
+    const queued = await MarketplaceAd.find({ guildId: GUILD_ID, status: 'queued' }).sort({ priority: -1, queuedAt: 1 });
+    const idx = queued.findIndex(a => a._id.toString() === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Ad is not in the queue.' });
+    const otherIdx = idx + direction;
+    if (otherIdx < 0 || otherIdx >= queued.length) return res.status(400).json({ error: 'Already at the edge of the queue.' });
+    const a = queued[idx]; const b = queued[otherIdx];
+    const t = a.queuedAt; a.queuedAt = b.queuedAt; b.queuedAt = t;
+    if (a.priority !== b.priority) { const p = a.priority; a.priority = b.priority; b.priority = p; }
+    await a.save(); await b.save();
+    await writeAudit(req.userId, 'marketplace.ad_move', 'marketplace_ad', a._id.toString(), { direction });
+    const names = staffNameMap();
+    res.json({ success: true, ads: queued.map(x => enrichAd(x.toObject(), names)) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/marketplace/grant-role', requireRole(['ownership']), async (req, res) => {
+  try {
+    const { discordId, gamepassId } = req.body || {};
+    const tier = MARKETPLACE_TIERS[String(gamepassId)];
+    if (!tier || tier.type !== 'role') return res.status(400).json({ error: 'Pick a role item (AKSRP Plus / Premium).' });
+    if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'A valid Discord user ID is required.' });
+    await addRole(String(discordId), tier.roleId, `Marketplace ${tier.name} granted via dashboard by ${req.userId}`);
+    await writeAudit(req.userId, 'marketplace.role_grant', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/marketplace/revoke-role', requireRole(['ownership']), async (req, res) => {
+  try {
+    const { discordId, gamepassId } = req.body || {};
+    const tier = MARKETPLACE_TIERS[String(gamepassId)];
+    if (!tier || tier.type !== 'role') return res.status(400).json({ error: 'Pick a role item (AKSRP Plus / Premium).' });
+    if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'A valid Discord user ID is required.' });
+    await removeRole(String(discordId), tier.roleId, `Marketplace ${tier.name} revoked via dashboard by ${req.userId}`);
+    await writeAudit(req.userId, 'marketplace.role_revoke', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── ADMINISTRATION: QUOTAS + STAFF ACTIVITY ───
+function botWeekStart(date = new Date()) {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const day = d.getUTCDay();
+  const diff = (day === 0 ? -6 : 1) - day;
+  d.setUTCDate(d.getUTCDate() + diff);
+  return d;
+}
+async function getAllStaffCached() {
+  if (Array.isArray(staffCache.data) && staffCache.data.length) return staffCache.data;
+  await countStaffTiers().catch(() => {});
+  return Array.isArray(staffCache.data) ? staffCache.data : [];
+}
+async function getQuotaConfigDoc() {
+  return ShiftAutoInfractionConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+}
+app.get('/api/admin/quotas', requireRole(['ownership']), async (req, res) => {
+  try {
+    const [staff, config] = await Promise.all([getAllStaffCached(), getQuotaConfigDoc()]);
+    const weekStart = botWeekStart();
+    const now = new Date();
+    const targetMinutes = config?.weeklyQuotaMs > 0 ? Math.round(config.weeklyQuotaMs / 60000) : 120;
+    const exempt = new Set((config?.exemptUserIds || []).map(String));
+    const ids = staff.map(s => s.discordId);
+    const shifts = ids.length ? await Shift.find({ guildId: GUILD_ID, discordId: { $in: ids }, startedAt: { $gte: weekStart }, status: { $in: ['ended', 'active', 'break'] } }).lean() : [];
+    const byId = {};
+    for (const s of shifts) {
+      const row = (byId[s.discordId] = byId[s.discordId] || { minutes: 0, count: 0, lastShiftAt: null });
+      let ms = 0;
+      if (s.status === 'ended') ms = s.durationMs || ((s.endedAt && s.startedAt) ? new Date(s.endedAt) - new Date(s.startedAt) - (s.totalBreakMs || 0) : 0);
+      else if (s.startedAt) {
+        let brk = s.totalBreakMs || 0;
+        if (s.status === 'break' && s.breakStartedAt) brk += Math.max(0, now - new Date(s.breakStartedAt));
+        ms = Math.max(0, now - new Date(s.startedAt) - brk);
+      }
+      row.minutes += Math.max(0, ms) / 60000;
+      row.count++;
+      if (!row.lastShiftAt || new Date(s.startedAt) > new Date(row.lastShiftAt)) row.lastShiftAt = s.startedAt;
+    }
+    const daysElapsed = (now - weekStart) / 86400000;
+    const rows = staff.map(s => {
+      const r = byId[s.discordId] || { minutes: 0, count: 0, lastShiftAt: null };
+      const minutes = Math.round(r.minutes);
+      const percent = targetMinutes > 0 ? Math.min(100, Math.round((minutes / targetMinutes) * 100)) : 0;
+      let flag = 'behind';
+      if (exempt.has(s.discordId)) flag = 'exempt';
+      else if (percent >= 100) flag = 'met';
+      else if (percent < 50 && daysElapsed >= 4) flag = 'at-risk';
+      return { discordId: s.discordId, username: s.username, role: s.role, minutes, shifts: r.count, lastShiftAt: r.lastShiftAt, percent, flag };
+    }).sort((a, b) => a.percent - b.percent);
+    res.json({
+      config: {
+        enabled: config?.enabled ?? null,
+        weeklyQuotaHours: targetMinutes / 60,
+        trainerWeeklyQuota: config?.trainerWeeklyQuota ?? 1,
+        exemptUserIds: [...exempt],
+      },
+      targetMinutes, weekStart, rows,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/admin/quotas/config', requireRole(['ownership']), async (req, res) => {
+  try {
+    const { enabled, weeklyQuotaHours, trainerWeeklyQuota, exemptUserIds } = req.body || {};
+    const $set = { guildId: GUILD_ID, updatedAt: new Date() };
+    if (typeof enabled === 'boolean') $set.enabled = enabled;
+    if (typeof weeklyQuotaHours === 'number' && weeklyQuotaHours >= 0.5 && weeklyQuotaHours <= 24) $set.weeklyQuotaMs = Math.round(weeklyQuotaHours * 3600 * 1000);
+    if (typeof trainerWeeklyQuota === 'number' && trainerWeeklyQuota >= 0 && trainerWeeklyQuota <= 20) $set.trainerWeeklyQuota = Math.floor(trainerWeeklyQuota);
+    if (Array.isArray(exemptUserIds)) $set.exemptUserIds = [...new Set(exemptUserIds.map(String).filter(id => /^\d{17,20}$/.test(id)))];
+    const doc = await ShiftAutoInfractionConfig.findOneAndUpdate({ guildId: GUILD_ID }, { $set }, { upsert: true, new: true });
+    await writeAudit(req.userId, 'quota.config_update', 'quota', 'config', { hours: weeklyQuotaHours, trainer: trainerWeeklyQuota, exempt: $set.exemptUserIds?.length });
+    res.json({ success: true, config: doc });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/staff-activity', requireRole(['ownership']), async (req, res) => {
+  try {
+    const staff = await getAllStaffCached();
+    const ids = staff.map(s => s.discordId);
+    const since = new Date(Date.now() - 14 * 24 * 3600 * 1000);
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const [shiftAgg, activity, verifications] = await Promise.all([
+      ids.length ? Shift.aggregate([
+        { $match: { guildId: GUILD_ID, discordId: { $in: ids }, startedAt: { $gte: since } } },
+        { $group: { _id: '$discordId', shifts: { $sum: 1 }, minutes: { $sum: { $divide: [{ $ifNull: ['$durationMs', 0] }, 60000] } }, lastAt: { $max: '$startedAt' } } },
+      ]).catch(() => []) : [],
+      ids.length ? UserDailyActivity.find({ guildId: GUILD_ID, discordId: { $in: ids }, dateString: { $gte: since.toISOString().slice(0, 10) } }).lean().catch(() => []) : [],
+      ids.length ? Verification.find({ discordId: { $in: ids } }).select('discordId robloxId').lean().catch(() => []) : [],
+    ]);
+    const shiftById = Object.fromEntries(shiftAgg.map(s => [s._id, s]));
+    const actById = {};
+    for (const a of activity) {
+      const r = (actById[a.discordId] = actById[a.discordId] || { messages: 0, vcMinutes: 0, lastDay: null });
+      r.messages += a.messages || 0;
+      r.vcMinutes += a.vcMinutes || 0;
+      if (!r.lastDay || a.dateString > r.lastDay) r.lastDay = a.dateString;
+    }
+    const robloxByDiscord = Object.fromEntries(verifications.map(v => [v.discordId, String(v.robloxId)]));
+    let inGameRoblox = new Set();
+    try { const erlc = await fetchErlcStatus(); inGameRoblox = new Set((erlc.staffList || []).map(p => String(p.robloxId))); } catch {}
+    const weekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+    const rows = staff.map(s => {
+      const sh = shiftById[s.discordId] || { shifts: 0, minutes: 0, lastAt: null };
+      const ac = actById[s.discordId] || { messages: 0, vcMinutes: 0, lastDay: null };
+      const lastShiftMs = sh.lastAt ? new Date(sh.lastAt).getTime() : 0;
+      const lastMsgMs = ac.lastDay ? Date.parse(ac.lastDay + 'T23:59:59Z') : 0;
+      const robloxId = robloxByDiscord[s.discordId] || null;
+      const inactive = lastShiftMs < weekAgo && lastMsgMs < weekAgo;
+      return {
+        discordId: s.discordId, username: s.username, role: s.role,
+        shifts14d: sh.shifts, shiftMinutes14d: Math.round(sh.minutes || 0), lastShiftAt: sh.lastAt,
+        messages14d: ac.messages, vcMinutes14d: Math.round(ac.vcMinutes), lastMessageDay: ac.lastDay,
+        robloxId, inGameNow: !!(robloxId && inGameRoblox.has(robloxId)), inactive,
+      };
+    });
+    rows.sort((a, b) => (b.inactive - a.inactive) || (a.shiftMinutes14d - b.shiftMinutes14d));
+    res.json({ rows, since, todayKey, activityAvailable: activity.length > 0 });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── ADMINISTRATION: TICKETS + ANALYTICS ───
+app.get('/api/admin/tickets/analytics', requireRole(['ownership']), async (req, res) => {
+  try {
+    const names = staffNameMap();
+    const since180 = new Date(Date.now() - 180 * 24 * 3600 * 1000);
+    const tickets = await Ticket.find({ guildId: GUILD_ID, createdAt: { $gte: since180 } }).lean();
+    const byType = {};
+    for (const t of tickets) {
+      const key = t.typeKey || 'general';
+      const r = (byType[key] = byType[key] || { typeKey: key, total: 0, open: 0, claimed: 0, closed: 0, unclaimedOpen: 0, claimMinutes: [], ratings: [] });
+      r.total++;
+      if (t.status === 'open') { r.open++; r.unclaimedOpen++; }
+      else if (t.status === 'claimed') r.claimed++;
+      else if (t.status === 'closed') r.closed++;
+      if (t.claimedAt && t.createdAt) r.claimMinutes.push((new Date(t.claimedAt) - new Date(t.createdAt)) / 60000);
+      if (t.rating && Number(t.rating) > 0) r.ratings.push(Number(t.rating));
+    }
+    const avg = (xs) => xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length * 10) / 10 : null;
+    const types = Object.values(byType).map(r => ({
+      typeKey: r.typeKey, total: r.total, open: r.open, claimed: r.claimed, closed: r.closed,
+      unclaimedOpen: r.unclaimedOpen, avgClaimMinutes: avg(r.claimMinutes), avgRating: r.ratings.length ? avg(r.ratings) : null,
+    })).sort((a, b) => b.total - a.total);
+    const weekStart = botWeekStart();
+    const claimsById = {};
+    for (const t of tickets) {
+      if (t.claimedBy && t.claimedAt && new Date(t.claimedAt) >= weekStart) claimsById[t.claimedBy] = (claimsById[t.claimedBy] || 0) + 1;
+    }
+    const claimsThisWeek = Object.entries(claimsById).map(([discordId, count]) => ({ discordId, username: names[discordId] || discordId, count })).sort((a, b) => b.count - a.count).slice(0, 10);
+    const unclaimed = tickets.filter(t => t.status === 'open')
+      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)).slice(0, 20)
+      .map(t => ({ ticketNumber: t.ticketNumber, typeKey: t.typeKey || 'general', openerUsername: t.openerUsername, openerId: t.openerId, channelId: t.channelId, channelName: t.channelName, createdAt: t.createdAt }));
+    res.json({ types, claimsThisWeek, unclaimed, weekStart });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/tickets/blacklist', requireRole(['ownership']), async (req, res) => {
+  try {
+    const list = await TicketBlacklist.find({ guildId: GUILD_ID }).sort({ blacklistedAt: -1 }).limit(100).lean();
+    res.json({ blacklist: list });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/tickets/blacklist', requireRole(['ownership']), async (req, res) => {
+  try {
+    const { discordId, reason } = req.body || {};
+    if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'A valid Discord user ID is required.' });
+    const entry = await TicketBlacklist.findOneAndUpdate(
+      { guildId: GUILD_ID, discordId: String(discordId) },
+      { $set: { guildId: GUILD_ID, discordId: String(discordId), reason: String(reason || '').slice(0, 500) || null, blacklistedBy: req.userId, blacklistedAt: new Date() } },
+      { upsert: true, new: true }
+    );
+    await writeAudit(req.userId, 'ticket.blacklist_add', 'ticket_blacklist', String(discordId), { reason: entry.reason });
+    res.json({ success: true, entry });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/admin/tickets/blacklist/:discordId', requireRole(['ownership']), async (req, res) => {
+  try {
+    await TicketBlacklist.deleteOne({ guildId: GUILD_ID, discordId: String(req.params.discordId) });
+    await writeAudit(req.userId, 'ticket.blacklist_remove', 'ticket_blacklist', String(req.params.discordId), {});
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/analytics', requireRole(['ownership']), async (req, res) => {
+  try {
+    const days = parseInt(req.query.days, 10) || 14;
+    const since = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const rows = await DailyStats.find({ guildId: GUILD_ID, dateString: { $gte: since } }).sort({ dateString: 1 }).lean();
+    res.json({ days: rows.map(r => ({ date: r.dateString, messages: r.messages || 0, joins: r.joins || 0, vcMinutes: r.vcMinutes || 0 })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -1171,6 +1706,13 @@ async function endInfraction(req, res, status) {
       }
     }
     await writeAudit(req.userId, 'infraction.end', 'infraction', doc._id.toString(), { from, to: status, caseNumber: doc.caseNumber });
+    // Mirror the bot: note the end in the infraction log + DM the member.
+    // Best effort — the record is already saved.
+    const endLabel = { lifted: 'lifted', completed: 'completed', voided: 'voided', expired: 'expired' }[status] || status;
+    const typeLabel = INFRACTION_TYPES[doc.type] || doc.type;
+    const noteText = `Case **#${doc.caseNumber}** (${typeLabel}) ${endLabel} by <@${req.userId}> — ${doc.endReason}`;
+    try { await sendChannelMessage(CH.INFRACTION_LOG, { components: [C.container(C.text(noteText))], mentionUsers: [doc.userId, req.userId] }); } catch (e) { console.error('[Infractions] end log note failed:', e.message); }
+    try { await sendDM(doc.userId, { components: [C.container(C.text(`Your staff infraction **#${doc.caseNumber}** (${typeLabel}) has been ${endLabel}.\n\n${doc.endReason}`))] }); } catch (e) { console.error('[Infractions] end DM failed:', e.message); }
     res.json({ success: true, infraction: doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
 }
