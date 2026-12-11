@@ -5310,17 +5310,19 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
     if (!q) return res.status(400).json({ error: 'Enter a name, callsign or Roblox username to check.' });
     if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
     const rx = new RegExp(escapeRegExp(q), 'i');
-    const [characters, bolos, warrants, calls] = await Promise.all([
+    const [characters, bolos, warrants, calls, sentences] = await Promise.all([
       CadCharacter.find({ guildId: GUILD_ID, $or: [{ name: rx }, { callsign: rx }, { robloxUsername: rx }, { discordName: rx }] }).limit(10).lean().catch(() => []),
       ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', robloxUsername: rx, status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).limit(10).lean().catch(() => []),
       CadWarrant.find({ guildId: GUILD_ID, division, status: 'active', subjectName: rx }).limit(10).lean().catch(() => []),
-      CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: rx }, { description: rx }] }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
+      CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: rx }, { description: rx }] }).sort({ createdAt: -1 }).limit(25).lean().catch(() => []),
+      CadSentence.find({ guildId: GUILD_ID, subjectName: rx }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []),
     ]);
     res.json({
       characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: !!c.license_drivers, firearms: !!c.license_firearms, business: !!c.license_business, watercraft: !!c.license_watercraft, pilot: !!c.license_pilot } })),
       bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
-      calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, createdAt: c.createdAt })),
+      calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
+      sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt, releasedAt: s.releasedAt || null })),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -5513,6 +5515,103 @@ app.get('/api/management/call-heatmap', requireRole(MGMT_ROLES), async (req, res
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Pending-review counts for the Management notifications banner.
+app.get('/api/management/pending-counts', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const [jobs, licenses, appeals, businesses, loa, expungements] = await Promise.all([
+      JobApplication.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      LicenseApplication.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      Appeal.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      CadBusiness.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      ExpungementRequest.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+    ]);
+    res.json({ jobs, licenses, appeals, businesses, loa, expungements, total: jobs + licenses + appeals + businesses + loa + expungements });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// CAD audit trail (warrants, jail, fines, panics, expungements…).
+app.get('/api/management/cad-audit', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const limit = Math.min(300, Math.max(10, Number(req.query.limit || 100)));
+    const rows = await AuditLog.find({ guildId: GUILD_ID, action: { $regex: '^(cad\\.|ledger\\.)' } }).sort({ timestamp: -1 }).limit(limit).lean().catch(() => []);
+    res.json({ entries: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── Staff trainings (bot /training hosting system, read mirror) ───
+async function trainingAccess(req) {
+  if (await cadIsMgmt(req).catch(() => false)) return true;
+  const roles = await memberRoleIdsApi(req.userId).catch(() => []);
+  return roles.includes(TRAINER_ROLE_ID);
+}
+async function trainingNameMap(ids) {
+  const uniq = [...new Set((ids || []).filter(Boolean).map(String))].slice(0, 500);
+  if (!uniq.length) return new Map();
+  const vers = await Verification.find({ guildId: GUILD_ID, discordId: { $in: uniq } }).select('discordId robloxUsername').lean().catch(() => []);
+  return new Map(vers.map((v) => [String(v.discordId), v.robloxUsername || null]));
+}
+app.get('/api/management/trainings', requireMember(), async (req, res) => {
+  try {
+    if (!(await trainingAccess(req))) return res.status(403).json({ error: 'Training Team or management only.' });
+    const rows = await StaffTraining.find({ guildId: GUILD_ID }).sort({ startAt: -1 }).limit(100).lean().catch(() => []);
+    const nameMap = await trainingNameMap(rows.flatMap((r) => [r.trainerId, ...((r.attendees || []).map((a) => a.traineeId))]));
+    const nm = (id) => nameMap.get(String(id)) || null;
+    res.json({ trainings: rows.map((r) => ({
+      _id: String(r._id), trainerId: r.trainerId, trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status,
+      completedAt: r.completedAt || null, capacity: r.capacity,
+      attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
+    })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/trainings/trainees', requireMember(), async (req, res) => {
+  try {
+    if (!(await trainingAccess(req))) return res.status(403).json({ error: 'Training Team or management only.' });
+    const members = await discordRest('GET', `/guilds/${GUILD_ID}/members?role=${TRAINEE_ROLE_ID}`).catch(() => []);
+    const list = Array.isArray(members) ? members : [];
+    const ids = list.map((m) => String(m.user?.id || '')).filter(Boolean);
+    const [nameMap, sessions, shifts] = await Promise.all([
+      trainingNameMap(ids),
+      StaffTraining.find({ guildId: GUILD_ID, 'attendees.traineeId': { $in: ids } }).select('startAt attendees').lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, discordId: { $in: ids } }).select('discordId startedAt').sort({ startedAt: 1 }).lean().catch(() => []),
+    ]);
+    const firstShift = new Map();
+    for (const s of shifts) if (!firstShift.has(String(s.discordId))) firstShift.set(String(s.discordId), s.startedAt);
+    const att = new Map();
+    for (const t of sessions) for (const a of (t.attendees || [])) {
+      const k = String(a.traineeId);
+      const cur = att.get(k) || { count: 0, passes: 0, lastAt: null };
+      cur.count += 1;
+      if (a.result === 'pass') cur.passes += 1;
+      if (!cur.lastAt || new Date(t.startAt) > new Date(cur.lastAt)) cur.lastAt = t.startAt;
+      att.set(k, cur);
+    }
+    const trainees = ids.map((id) => {
+      const a = att.get(id) || { count: 0, passes: 0, lastAt: null };
+      const fs = firstShift.get(id) || null;
+      return { discordId: id, username: list.find((m) => String(m.user?.id) === id)?.user?.username || null, robloxName: nameMap.get(id) || null, trainings: a.count, passes: a.passes, lastTrainingAt: a.lastAt, trained: a.passes > 0, firstShiftAt: fs, firstShiftDone: !!fs };
+    }).sort((a, b) => String(a.username || a.robloxName || '').localeCompare(String(b.username || b.robloxName || '')));
+    res.json({ trainees });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/trainings/user/:discordId', requireMember(), async (req, res) => {
+  try {
+    if (!(await trainingAccess(req))) return res.status(403).json({ error: 'Training Team or management only.' });
+    const id = String(req.params.discordId);
+    const [asTrainee, asTrainer, firstShifts] = await Promise.all([
+      StaffTraining.find({ guildId: GUILD_ID, 'attendees.traineeId': id }).sort({ startAt: -1 }).limit(50).lean().catch(() => []),
+      StaffTraining.find({ guildId: GUILD_ID, trainerId: id }).sort({ startAt: -1 }).limit(20).lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, discordId: id }).select('startedAt endedAt').sort({ startedAt: 1 }).limit(1).lean().catch(() => []),
+    ]);
+    const nameMap = await trainingNameMap([id, ...asTrainee.map((t) => t.trainerId), ...asTrainer.flatMap((t) => (t.attendees || []).map((a) => a.traineeId))]);
+    const nm = (x) => nameMap.get(String(x)) || null;
+    const mine = (t) => (t.attendees || []).find((a) => String(a.traineeId) === id) || {};
+    res.json({
+      trained: asTrainee.some((t) => mine(t).result === 'pass'),
+      firstShiftAt: firstShifts[0]?.startedAt || null,
+      asTrainee: asTrainee.map((t) => ({ _id: String(t._id), trainerId: t.trainerId, trainerName: nm(t.trainerId), startAt: t.startAt, status: t.status, result: mine(t).result || null, scores: mine(t).scores || {}, notes: mine(t).trainerNotes || '' })),
+      asTrainer: asTrainer.map((t) => ({ _id: String(t._id), startAt: t.startAt, status: t.status, attendees: (t.attendees || []).length, results: (t.attendees || []).map((a) => ({ discordId: a.traineeId, name: nm(a.traineeId), result: a.result || null })) })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 // ─── Management: activity heatmap, member timeline, CAD quota ───
 app.get('/api/management/activity-heatmap', requireRole(MGMT_ROLES), async (req, res) => {
   try {
@@ -5877,6 +5976,7 @@ app.post('/api/cad/jail', requireMember(), async (req, res) => {
     if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
     const durationMin = Math.min(10080, Math.max(1, Number(req.body?.durationMin || 15)));
     const doc = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge: String(req.body?.charge || '').trim().slice(0, 200), durationMin, status: 'serving', arrestedById: req.userId, arrestedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, jailedById: req.userId, jailedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, expiresAt: new Date(Date.now() + durationMin * 60000), createdAt: new Date() });
+    await writeAudit(req.userId, 'cad.jail_create', 'cad_sentence', String(doc._id), { subjectName, durationMin }).catch(() => null);
     res.status(201).json({ success: true, sentence: doc.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -5891,11 +5991,58 @@ app.get('/api/cad/jail', requireMember(), async (req, res) => {
     res.json({ serving, recent });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.post('/api/cad/expungements', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    if (ch.division !== 'civ') return res.status(403).json({ error: 'Expungement requests are for civilian characters.' });
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (reason.length < 5) return res.status(400).json({ error: 'Explain why your record should be expunged (a paragraph is fine).' });
+    const dup = await ExpungementRequest.findOne({ guildId: GUILD_ID, characterId: String(ch._id), status: 'pending' }).catch(() => null);
+    if (dup) return res.status(400).json({ error: 'You already have a pending expungement request for this character.' });
+    const doc = await ExpungementRequest.create({ guildId: GUILD_ID, characterId: String(ch._id), discordId: req.userId, characterName: ch.name, robloxUsername: ch.robloxUsername || '', reason, status: 'pending', createdAt: new Date() });
+    res.status(201).json({ success: true, request: doc.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/expungements/mine', requireMember(), async (req, res) => {
+  try {
+    const rows = await ExpungementRequest.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []);
+    res.json({ requests: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/expungements', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadIsJudge(req, 'civ').catch(() => false))) return res.status(403).json({ error: 'Judges and management only.' });
+    const rows = await ExpungementRequest.find({ guildId: GUILD_ID, status: 'pending' }).sort({ createdAt: 1 }).limit(100).lean().catch(() => []);
+    res.json({ requests: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/expungements/:id', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadIsJudge(req, 'civ').catch(() => false))) return res.status(403).json({ error: 'Judges and management only.' });
+    const status = String(req.body?.status || '');
+    if (!['approved', 'denied'].includes(status)) return res.status(400).json({ error: 'Status must be approved or denied.' });
+    const denyReason = status === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null;
+    const doc = await ExpungementRequest.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status, decidedById: req.userId, decidedAt: new Date(), denyReason } }, { new: true }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Request not found or already decided.' });
+    const removed = { warrants: 0, sentences: 0 };
+    if (status === 'approved') {
+      const names = [doc.characterName, doc.robloxUsername].filter(Boolean).map((n) => new RegExp(`^${escapeRegExp(n)}$`, 'i'));
+      if (names.length) {
+        removed.warrants = (await CadWarrant.deleteMany({ guildId: GUILD_ID, subjectName: { $in: names } }).catch(() => null))?.deletedCount || 0;
+        removed.sentences = (await CadSentence.deleteMany({ guildId: GUILD_ID, subjectName: { $in: names } }).catch(() => null))?.deletedCount || 0;
+      }
+    }
+    await writeAudit(req.userId, 'cad.expunge', 'expungement_request', String(doc._id), { status, characterName: doc.characterName, ...removed }).catch(() => null);
+    await sendDM(doc.discordId, { components: [C.container(C.text(status === 'approved' ? `### ✅ Record expunged\nYour expungement request for **${doc.characterName}** was approved${removed.warrants || removed.sentences ? ` — ${removed.warrants} warrant(s) and ${removed.sentences} jail record(s) removed.` : '.'}` : `### ❌ Expungement denied\nYour expungement request for **${doc.characterName}** was denied.${denyReason ? `\n\n**Reason**\n> ${denyReason}` : ''}`))] }).catch(() => null);
+    res.json({ success: true, request: doc, removed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.patch('/api/cad/jail/:id/release', requireMember(), async (req, res) => {
   try {
     if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'No access to the LEO board.' });
     const claimed = await CadSentence.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'serving' }, { $set: { status: 'released', releasedById: req.userId, releasedAt: new Date(), releaseReason: String(req.body?.reason || 'Released by officer').trim().slice(0, 300) } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Sentence not found or already released.' });
+    await writeAudit(req.userId, 'cad.jail_release', 'cad_sentence', String(claimed._id), { subjectName: claimed.subjectName }).catch(() => null);
     res.json({ success: true, sentence: claimed });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -5929,12 +6076,40 @@ app.post('/api/civ-ledger', requireMember(), async (req, res) => {
     res.status(201).json({ success: true, entry: entry.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+async function civLedgerFor(userId) {
+  const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: userId }).select('robloxUsername').lean().catch(() => []);
+  const names = [...new Set(chars.map((c) => c.robloxUsername).filter(Boolean))];
+  return CivLedger.find({ guildId: GUILD_ID, $or: [{ discordId: userId }, ...(names.length ? [{ robloxName: { $in: names } }] : [])] }).sort({ createdAt: -1 }).limit(500).lean().catch(() => []);
+}
+function ledgerBalance(rows) {
+  let balance = 0, unpaidTotal = 0;
+  for (const r of rows) {
+    if (r.kind === 'income') balance += r.amount;
+    else if (r.kind === 'expense') balance -= r.amount;
+    else if (r.kind === 'fine') { if (r.status === 'paid') balance -= r.amount; else unpaidTotal += r.amount; }
+  }
+  return { balance, unpaidTotal };
+}
 app.get('/api/civ-ledger/mine', requireMember(), async (req, res) => {
   try {
-    const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).select('robloxUsername').lean().catch(() => []);
-    const names = [...new Set(chars.map((c) => c.robloxUsername).filter(Boolean))];
-    const rows = await CivLedger.find({ guildId: GUILD_ID, $or: [{ discordId: req.userId }, ...(names.length ? [{ robloxName: { $in: names } }] : [])] }).sort({ createdAt: -1 }).limit(200).lean();
-    res.json({ entries: rows });
+    const rows = await civLedgerFor(req.userId);
+    const { balance, unpaidTotal } = ledgerBalance(rows);
+    res.json({ entries: rows.slice(0, 200), balance, unpaidTotal });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/civ-ledger/:id/pay', requireMember(), async (req, res) => {
+  try {
+    const entry = await CivLedger.findOne({ _id: req.params.id, guildId: GUILD_ID, kind: 'fine' }).lean().catch(() => null);
+    if (!entry) return res.status(404).json({ error: 'Fine not found.' });
+    if (entry.status === 'paid') return res.status(400).json({ error: 'This fine is already paid.' });
+    const rows = await civLedgerFor(req.userId);
+    if (!rows.some((r) => String(r._id) === String(entry._id))) return res.status(403).json({ error: 'This fine is not yours to pay.' });
+    const { balance } = ledgerBalance(rows);
+    if (balance < entry.amount) return res.status(400).json({ error: `Not enough money — balance $${balance.toLocaleString()} vs fine $${entry.amount.toLocaleString()}. Be in-game with a job to earn wages (paid every 30 min) or sell through your business first.` });
+    await CivLedger.updateOne({ _id: entry._id }, { $set: { status: 'paid', paidAt: new Date(), paidById: req.userId } });
+    await writeAudit(req.userId, 'ledger.fine_pay', 'civ_ledger', String(entry._id), { amount: entry.amount, robloxName: entry.robloxName }).catch(() => null);
+    const after = ledgerBalance(await civLedgerFor(req.userId));
+    res.json({ success: true, balance: after.balance, unpaidTotal: after.unpaidTotal });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/civ-ledger', requireRole(STAFF_ROLES), async (req, res) => {
@@ -5950,6 +6125,11 @@ app.get('/api/civ-ledger', requireRole(STAFF_ROLES), async (req, res) => {
 // ─── CAD panic button + civilian businesses ───
 const CadPanic = mongoose.model('CadPanic', new mongoose.Schema({}, { strict: false }));
 const CadBusiness = mongoose.model('CadBusiness', new mongoose.Schema({}, { strict: false }));
+const StaffTraining = mongoose.model('StaffTraining', new mongoose.Schema({}, { strict: false }), 'stafftrainings');
+const ExpungementRequest = mongoose.model('ExpungementRequest', new mongoose.Schema({}, { strict: false }));
+const TRAINER_ROLE_ID = '1509607296421068890'; // bot utils/training.js STAFF_TRAINER_ROLE_ID
+const TRAINEE_ROLE_ID = '1459609014852784441'; // bot utils/training.js TRAINEE_ROLE_ID
+const WAGE_RATES = { judge: 1200, lawyer: 900, real_estate_agent: 750, mechanic: 600, tow_operator: 600, trucker: 550, taxi_driver: 450, reporter: 450, farmer: 450 }; // per 30 min in-game; business_owner earns via sales, no wage
 const PANIC_CHANNEL_ID = process.env.CAD_PANIC_CHANNEL_ID || '1459609025783136391';
 const BUSINESS_TYPES = ['shop', 'dealership', 'garage', 'restaurant', 'bar', 'pharmacy', 'clothing', 'other'];
 
@@ -5973,9 +6153,44 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
       callsign: ch.callsign, name: ch.name, division: ch.division, location,
       status: 'active', createdAt: new Date(),
     });
-    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## 🚨 Panic Button\n<@${req.userId}> (**${ch.callsign}** · ${ch.name}) pressed their panic button.\n**Division:** ${CAD_DIVISION_LABELS[ch.division] || ch.division}\n**Last location:** ${location}\n\nRespond in their division's CAD and acknowledge the panic when handled.`))] }).catch(() => null);
-    await writeAudit(req.userId, 'cad.panic', 'cad_panic', String(panic._id), { callsign: ch.callsign, division: ch.division, location }).catch(() => null);
-    res.status(201).json({ success: true, panic: panic.toObject() });
+    // Nearest on-duty units (live ER:LC coords when the caller sent theirs,
+    // else least-busy) + an auto-created P1 call on this board.
+    const px = Number(req.body?.x), pz = Number(req.body?.z);
+    const hasCoords = Number.isFinite(px) && Number.isFinite(pz);
+    let nearestUnits = [];
+    let assigned = ch;
+    try {
+      const mates = await CadCharacter.find({ guildId: GUILD_ID, division: ch.division, available: true, _id: { $ne: ch._id } }).select('name callsign robloxUsername').lean().catch(() => []);
+      if (hasCoords && mates.length) {
+        const st = await fetchErlcStatus().catch(() => null);
+        const byName = new Map((st?.playerList || []).filter((p) => typeof p.x === 'number').map((p) => [String(p.username).split(':')[0].toLowerCase(), p]));
+        nearestUnits = mates.map((m) => { const pl = byName.get((m.robloxUsername || '').toLowerCase()); return pl ? { characterId: String(m._id), name: m.name, callsign: m.callsign, dist: Math.round(Math.hypot(pl.x - px, pl.z - pz)) } : null; }).filter(Boolean).sort((a, b) => a.dist - b.dist).slice(0, 3);
+        if (nearestUnits.length) assigned = mates.find((m) => String(m._id) === nearestUnits[0].characterId) || ch;
+      }
+      if (!nearestUnits.length && mates.length) {
+        const counts = await CadCall.find({ guildId: GUILD_ID, division: ch.division, status: { $ne: 'closed' }, assignedCharacterId: { $exists: true, $ne: null } }).select('assignedCharacterId').lean().catch(() => []);
+        const load = new Map();
+        for (const c of counts) load.set(String(c.assignedCharacterId), (load.get(String(c.assignedCharacterId)) || 0) + 1);
+        const sorted = [...mates].sort((a, b) => (load.get(String(a._id)) || 0) - (load.get(String(b._id)) || 0));
+        if (sorted[0]) assigned = sorted[0];
+      }
+    } catch {}
+    const nearText = nearestUnits.length ? `\n**Nearest units:** ${nearestUnits.map((n) => `${n.callsign} ${n.name} (${n.dist.toLocaleString()}m)`).join(' · ')}` : '';
+    let call = null;
+    try {
+      call = await CadCall.create({
+        guildId: GUILD_ID, division: ch.division, type: '🚨 PANIC — Officer Down', priority: 'P1', status: 'dispatched',
+        location, description: `Panic button pressed by ${ch.callsign} · ${ch.name}.${nearestUnits.length ? ` Nearest: ${nearestUnits.map((n) => `${n.callsign} (${n.dist}m)`).join(', ')}.` : ''}`,
+        subjectName: '', assignedCharacterId: String(assigned._id), assignedCallsign: assigned.callsign || ch.callsign,
+        createdById: req.userId, createdByName: `${ch.callsign} · ${ch.name}`,
+        timeline: [{ at: new Date(), by: 'Panic Button', text: `Auto-created from panic by ${ch.callsign} · ${ch.name}` }],
+        createdAt: new Date(), updatedAt: new Date(),
+      });
+    } catch {}
+    await CadPanic.updateOne({ _id: panic._id }, { $set: { nearestUnits, callId: call ? String(call._id) : null } }).catch(() => null);
+    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## 🚨 Panic Button\n<@${req.userId}> (**${ch.callsign}** · ${ch.name}) pressed their panic button.\n**Division:** ${CAD_DIVISION_LABELS[ch.division] || ch.division}\n**Last location:** ${location}${nearText}${call ? `\n**P1 call created** and assigned to **${assigned.callsign}** ${assigned.name}.` : ''}\n\nRespond in their division's CAD and acknowledge the panic when handled.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.panic', 'cad_panic', String(panic._id), { callsign: ch.callsign, division: ch.division, location, nearest: nearestUnits.map((n) => n.callsign), callId: call ? String(call._id) : null }).catch(() => null);
+    res.status(201).json({ success: true, panic: { ...panic.toObject(), nearestUnits, callId: call ? String(call._id) : null }, call: call ? call.toObject() : null, nearestUnits });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/panics', requireMember(), async (req, res) => {
@@ -6114,6 +6329,7 @@ async function checkQueueBacklog() {
     await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## ⚠️ ER:LC relay backlog\nThe bot command queue has a command waiting over **${Math.round(ageMin)} minutes**: \`${String(oldest.command || '').slice(0, 120)}\`. The bot may be offline or stuck — ER:LC commands (hints, bans, permissions) will fail until it recovers.`))] }).catch(() => null);
   }
 }
+let _lastWageAt = 0;
 async function sampleStatus() {
   try {
     const s = await fetchErlcStatus();
@@ -6121,6 +6337,20 @@ async function sampleStatus() {
   } catch {
     await StatusSample.create({ at: new Date(), isOnline: false, players: 0, queue: 0 }).catch(() => null);
   }
+  // Civilian wages: every 30 minutes, employed civilian characters who
+  // are currently in-game (ER:LC player list) earn a wage ledger entry.
+  try {
+    if (Date.now() - _lastWageAt >= 1800000) {
+      _lastWageAt = Date.now();
+      const workers = await CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: { $exists: true, $nin: ['', 'none', 'unemployed', 'business_owner'] } }).select('robloxUsername discordId job').lean().catch(() => []);
+      if (workers.length) {
+        const st = await fetchErlcStatus().catch(() => null);
+        const online = new Set((st?.playerList || []).map((p) => String(p.username).split(':')[0].toLowerCase()));
+        const docs = workers.filter((w) => w.robloxUsername && online.has(String(w.robloxUsername).toLowerCase())).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: WAGE_RATES[w.job] || 450, reason: `Wage — ${String(w.job).replace(/_/g, ' ')} (30 min in-game)`, byId: 'system', createdAt: new Date() }));
+        if (docs.length) await CivLedger.insertMany(docs).catch(() => null);
+      }
+    }
+  } catch {}
   // Hourly hygiene (deterministic, not random): prune uptime samples
   // past the 7-day history window + finished relay docs, and watch
   // for a stuck bot relay queue.
