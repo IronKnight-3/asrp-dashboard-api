@@ -101,6 +101,13 @@ const Infraction = mongoose.model('Infraction', new mongoose.Schema({}, { strict
 const Quota = mongoose.model('Quota', new mongoose.Schema({}, { strict: false }));
 const AuditLog = mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
 const Ticket = mongoose.model('Ticket', new mongoose.Schema({}, { strict: false }));
+// Personal settings (dashboard Settings page). Same collection name the bot
+// uses (models/UserPreference.js there) so /afk can read afkDefault.
+const UserPreference = mongoose.model('UserPreference', new mongoose.Schema({}, { strict: false }));
+// The bot's modules-packages/sessionManagement.js store when it runs in
+// Mongo mode (SESSION_STORAGE_MODE=mongo). Empty/absent in JSON mode —
+// all reads below degrade gracefully.
+const BotSessionStore = mongoose.model('BotSessionStore', new mongoose.Schema({}, { strict: false }), 'session_management');
 
 function genPunishmentId(type) {
   const prefix = { warning: 'WARN', kick: 'KICK', ban: 'BAN', bolo: 'BOLO' }[type] || 'PUN';
@@ -160,6 +167,53 @@ app.get('/api/me/role', async (req, res) => {
   const role = await getUserRole(me.id);
   if (!role) return res.status(403).json({ error: 'Not staff', discordId: me.id });
   res.json({ role, discordId: me.id, username: me.username });
+});
+
+// ─── PERSONAL PREFERENCES (Settings page) ───
+async function getBearerDiscordUser(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) return null;
+  const meRes = await fetch(`${DISCORD_API}/users/@me`, { headers: { Authorization: `Bearer ${authHeader.split(' ')[1]}` } });
+  if (!meRes.ok) return null;
+  return meRes.json();
+}
+
+function isValidTimezone(tz) {
+  if (!tz || typeof tz !== 'string') return false;
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch { return false; }
+}
+
+app.get('/api/me/preferences', async (req, res) => {
+  const me = await getBearerDiscordUser(req);
+  if (!me) return res.status(401).json({ error: 'No token' });
+  const role = await getUserRole(me.id);
+  if (!role) return res.status(403).json({ error: 'Not staff' });
+  const pref = await UserPreference.findOne({ discordId: me.id }).lean().catch(() => null);
+  res.json(pref || { discordId: me.id, timezone: null, preferredName: '', afkDefault: '', activeStart: 10, activeEnd: 22 });
+});
+
+app.put('/api/me/preferences', async (req, res) => {
+  const me = await getBearerDiscordUser(req);
+  if (!me) return res.status(401).json({ error: 'No token' });
+  const role = await getUserRole(me.id);
+  if (!role) return res.status(403).json({ error: 'Not staff' });
+  const { timezone, preferredName, afkDefault, activeStart, activeEnd } = req.body || {};
+  const update = { discordUsername: me.username, updatedAt: new Date() };
+  if (timezone !== undefined) {
+    if (timezone && !isValidTimezone(timezone)) return res.status(400).json({ error: 'Invalid timezone' });
+    update.timezone = timezone || null;
+  }
+  if (preferredName !== undefined) update.preferredName = String(preferredName).slice(0, 32).trim();
+  if (afkDefault !== undefined) {
+    const v = String(afkDefault).slice(0, 200).trim();
+    if (/@everyone|@here|<@&\d+>/.test(v)) return res.status(400).json({ error: 'AFK default cannot contain @everyone, @here, or role mentions' });
+    update.afkDefault = v;
+  }
+  const clampHour = (v, min, max, def) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def; };
+  if (activeStart !== undefined) update.activeStart = clampHour(activeStart, 0, 23, 10);
+  if (activeEnd !== undefined) update.activeEnd = clampHour(activeEnd, 1, 24, 22);
+  const pref = await UserPreference.findOneAndUpdate({ discordId: me.id }, { $set: update }, { upsert: true, new: true }).lean();
+  res.json(pref);
 });
 
 app.post('/api/auth/exchange', async (req, res) => {
@@ -543,6 +597,104 @@ app.post('/api/admin/session/boost', requireRole(MGMT_ROLES), async (req, res) =
     mentionRoles: [ROLES.SESSION_NOTIF],
   });
   res.json({ success: true });
+});
+
+// ─── SESSION INSIGHTS (Management → Sessions tab) ───
+function localHourInTz(date, tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' }).formatToParts(date);
+    const h = parts.find((p) => p.type === 'hour');
+    const n = h ? parseInt(h.value, 10) : NaN;
+    return Number.isFinite(n) ? n % 24 : null;
+  } catch { return null; }
+}
+function localTimeInTz(date, tz) {
+  try { return new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date); }
+  catch { return '—'; }
+}
+function withinActiveWindow(hour, start, end) {
+  if (hour === null) return false;
+  if (start === end) return true;
+  return end > start ? (hour >= start && hour < end) : (hour >= start || hour < end);
+}
+
+app.get('/api/management/session-insights', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const fourteenDaysAgo = new Date(Date.now() - 14 * 864e5);
+    const [erlc, panel, botPanel, activeVote, prefs, recentShifts, onDutyNow, recentVoteCount] = await Promise.all([
+      fetchErlcStatus().catch((e) => ({ isOnline: false, error: e.message })),
+      SessionPanel.findOne({ guildId: GUILD_ID }).lean().catch(() => null),
+      BotSessionStore.findOne({ _id: `panel:${GUILD_ID}` }).lean().catch(() => null),
+      BotSessionStore.findOne({ guildId: GUILD_ID, type: 'vote', active: true }).lean().catch(() => null),
+      UserPreference.find({ timezone: { $ne: null } }).lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, startedAt: { $gte: fourteenDaysAgo } }).lean().catch(() => []),
+      Shift.countDocuments({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).catch(() => 0),
+      BotSessionStore.countDocuments({ guildId: GUILD_ID, type: 'vote', createdAt: { $gte: Date.now() - 30 * 864e5 } }).catch(() => 0),
+    ]);
+
+    // ── Timezone availability: for each UTC hour today, how many staff are
+    // inside their usual active window (their local time)? ──
+    const now = new Date();
+    const staffRows = (prefs || [])
+      .filter((p) => p.discordId && isValidTimezone(p.timezone))
+      .map((p) => ({
+        discordId: p.discordId,
+        username: p.discordUsername || p.discordId,
+        preferredName: p.preferredName || '',
+        timezone: p.timezone,
+        activeStart: Number.isFinite(p.activeStart) ? p.activeStart : 10,
+        activeEnd: Number.isFinite(p.activeEnd) ? p.activeEnd : 22,
+        localNow: localTimeInTz(now, p.timezone),
+        localHour: localHourInTz(now, p.timezone),
+      }))
+      .sort((a, b) => a.username.localeCompare(b.username));
+
+    const hourlyCounts = Array.from({ length: 24 }, (_, h) => {
+      const ref = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), h));
+      return staffRows.filter((s) => withinActiveWindow(localHourInTz(ref, s.timezone), s.activeStart, s.activeEnd)).length;
+    });
+
+    let bestWindow = null;
+    for (let s = 0; s < 24; s++) {
+      let total = 0, max = 0;
+      for (let k = 0; k < 3; k++) { const c = hourlyCounts[(s + k) % 24]; total += c; max = Math.max(max, c); }
+      if (!bestWindow || total > bestWindow.total) bestWindow = { startUtcHour: s, endUtcHour: (s + 3) % 24, hours: 3, total, avgCount: Math.round((total / 3) * 10) / 10, maxCount: max };
+    }
+
+    const tzCounts = {};
+    for (const s of staffRows) tzCounts[s.timezone] = (tzCounts[s.timezone] || 0) + 1;
+    const byTimezone = Object.entries(tzCounts).map(([timezone, count]) => ({ timezone, count })).sort((a, b) => b.count - a.count);
+
+    // ── Shift activity (last 14 days, UTC buckets) ──
+    const byDayMap = new Map();
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 864e5);
+      byDayMap.set(d.toISOString().slice(0, 10), { date: d.toISOString().slice(0, 10), shifts: 0, minutes: 0 });
+    }
+    let last7Minutes = 0, last7Shifts = 0;
+    const sevenDaysAgo = Date.now() - 7 * 864e5;
+    for (const s of recentShifts || []) {
+      const started = new Date(s.startedAt || 0);
+      if (!Number.isFinite(started.getTime()) || started <= fourteenDaysAgo) continue;
+      const durMs = Number.isFinite(s.durationMs) && s.durationMs > 0 ? s.durationMs : Math.max(0, (s.endedAt ? new Date(s.endedAt) : now) - started);
+      const bucket = byDayMap.get(started.toISOString().slice(0, 10));
+      if (bucket) { bucket.shifts++; bucket.minutes += Math.round(durMs / 60000); }
+      if (started.getTime() >= sevenDaysAgo) { last7Shifts++; last7Minutes += Math.round(durMs / 60000); }
+    }
+
+    res.json({
+      erlc,
+      panel: panel ? { statusOverride: panel.statusOverride || null, updatedAt: panel.updatedAt || null } : null,
+      botPanel: botPanel ? { statusOverride: botPanel.statusOverride ?? null, channelId: botPanel.channelId || null, updatedAt: botPanel.updatedAt ? new Date(botPanel.updatedAt) : null } : null,
+      activeVote: activeVote ? { voters: activeVote.voters || [], requiredVotes: activeVote.requiredVotes || null, createdAt: activeVote.createdAt || null } : null,
+      recentBotVotes: recentVoteCount,
+      shiftActivity: { byDay: [...byDayMap.values()], last7DaysMinutes: last7Minutes, last7DaysShifts: last7Shifts, onDutyNow },
+      timezone: { total: staffRows.length, hourlyCounts, bestWindow, byTimezone, staff: staffRows },
+    });
+  } catch (err) {
+    console.error('[session-insights]', err.message);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ─── SHIFT ADMIN ───
