@@ -399,7 +399,9 @@ app.get('/api/stats/dashboard', requireRole(STAFF_ROLES), async (req, res) => {
 
 // ─── SHIFTS ───
 app.get('/api/staff/shift/me', requireRole(STAFF_ROLES), async (req, res) => {
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } });
+  // Latest shift wins — if duplicates ever pile up (bot + web starts), the
+  // newest document is the live one everywhere below too.
+  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
   res.json({ shift });
 });
 
@@ -424,7 +426,7 @@ app.post('/api/staff/shift/start', requireRole(STAFF_ROLES), async (req, res) =>
 });
 
 app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) => {
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'active' });
+  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'active' }).sort({ startedAt: -1 });
   if (!shift) return res.status(400).json({ error: 'No active shift' });
   shift.status = 'break'; shift.breakStartedAt = new Date(); await shift.save();
   try {
@@ -436,7 +438,7 @@ app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) =>
 });
 
 app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) => {
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'break' });
+  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'break' }).sort({ startedAt: -1 });
   if (!shift) return res.status(400).json({ error: 'Not on break' });
   // breakStartedAt can be missing on shifts created by the bot — guard it.
   shift.totalBreakMs = (shift.totalBreakMs || 0) + (shift.breakStartedAt ? (Date.now() - new Date(shift.breakStartedAt).getTime()) : 0);
@@ -450,7 +452,7 @@ app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) =
 });
 
 app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } });
+  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
   if (!shift) return res.status(400).json({ error: 'No active shift' });
   const now = new Date();
   if (shift.status === 'break' && shift.breakStartedAt) shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - new Date(shift.breakStartedAt).getTime());
@@ -468,6 +470,44 @@ app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
   else dur = `${secs}s`;
   await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'end', [`> **Duration:** ${dur}`])] });
   res.json({ success: true, shift });
+});
+
+// Personal weekly quota progress (Staff Panel progress bar). Mirrors the
+// Administration quota math: ended shifts count durationMs, the live
+// shift counts elapsed-minus-breaks, admin adjustments included.
+app.get('/api/staff/quota/me', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const weekStart = botWeekStart();
+    const now = new Date();
+    const [config, override] = await Promise.all([
+      getQuotaConfigDoc().catch(() => null),
+      Quota.findOne({ guildId: GUILD_ID, discordId: req.userId }).lean().catch(() => null),
+    ]);
+    const exempt = (config?.exemptUserIds || []).map(String).includes(String(req.userId));
+    const onLoa = await isOnApprovedLOA(req.userId).catch(() => false);
+    const targetMinutes = override?.targetMinutes ?? (config?.weeklyQuotaMs > 0 ? Math.round(config.weeklyQuotaMs / 60000) : 120);
+    const shifts = await Shift.find({
+      guildId: GUILD_ID, discordId: req.userId, startedAt: { $gte: weekStart },
+      status: { $in: ['ended', 'active', 'break'] },
+    }).lean();
+    let workedMs = 0;
+    for (const s of shifts) {
+      if (s.status === 'ended') {
+        workedMs += Math.max(0, s.durationMs || ((s.endedAt && s.startedAt) ? new Date(s.endedAt) - new Date(s.startedAt) - (s.totalBreakMs || 0) : 0));
+      } else if (s.startedAt) {
+        let brk = s.totalBreakMs || 0;
+        if (s.status === 'break' && s.breakStartedAt) brk += Math.max(0, now - new Date(s.breakStartedAt));
+        workedMs += Math.max(0, now - new Date(s.startedAt) - brk);
+      }
+    }
+    const workedMinutes = Math.floor(workedMs / 60000);
+    const rawPercent = targetMinutes > 0 ? Math.round((workedMinutes / targetMinutes) * 100) : 0;
+    res.json({
+      weekStart, workedMinutes, targetMinutes,
+      percent: exempt || onLoa ? 100 : Math.min(100, rawPercent), rawPercent,
+      exempt, onLoa, shifts: shifts.length,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ─── LOA ───
@@ -828,6 +868,46 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
   }
 });
 
+// Quick in-game actions from the Players In-Game context menu (Staff
+// Panel): teleport / kill / jail via ER:LC commands. Allowlisted verbs
+// only, target must currently be in-game, kill/jail are written to the
+// punishment log like normal punishments.
+const playerActionCooldown = new Map();
+app.post('/api/erlc/player-action', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const action = String(req.body?.action || '');
+    const rawName = String(req.body?.username || '').split(':')[0].trim();
+    if (!['teleport', 'kill', 'jail'].includes(action)) return res.status(400).json({ error: 'Unknown action.' });
+    if (!/^[A-Za-z0-9_.\- ]{1,32}$/.test(rawName)) return res.status(400).json({ error: 'Invalid player name.' });
+    const last = playerActionCooldown.get(req.userId) || 0;
+    if (Date.now() - last < 3000) return res.status(429).json({ error: 'Slow down — wait a moment between quick actions.' });
+    playerActionCooldown.set(req.userId, Date.now());
+    const status = await fetchErlcStatus().catch(() => null);
+    const inGame = (status?.playerList || []).some((p) => {
+      const n = String(p.username || p.Player || p.player || p.name || '').split(':')[0].trim();
+      return n.toLowerCase() === rawName.toLowerCase();
+    });
+    if (!inGame) return res.status(400).json({ error: `${rawName} is not currently in-game.` });
+    const resolved = await resolveRobloxUsername(rawName).catch(() => null);
+    const robloxUsername = resolved?.name || rawName;
+    const robloxId = resolved?.id || null;
+    const verb = { teleport: 'tp', kill: 'kill', jail: 'jail' }[action];
+    const ok = await sendErlcCommand(`:${verb} ${robloxUsername}`);
+    if (!ok) return res.status(500).json({ error: `ER:LC rejected the ${action} command. Check the ERLC API key.` });
+    let doc = null;
+    if (action === 'kill' || action === 'jail') {
+      doc = await ErlcPunishment.create({
+        punishmentId: genPunishmentId(action), guildId: GUILD_ID, type: action, robloxUsername, robloxId,
+        reason: String(req.body?.reason || '').trim().slice(0, 500) || `Quick ${action} from the dashboard`,
+        loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'active', timestamp: new Date(),
+      });
+      await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(doc.toObject())] });
+    }
+    await writeAudit(req.userId, `erlc.${action}`, 'erlcPlayer', robloxUsername, { robloxId }).catch(() => null);
+    res.json({ success: true, action, robloxUsername, doc });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── SESSIONS ───
 app.get('/api/admin/session/status', requireRole(STAFF_ROLES), async (req, res) => {
   try {
@@ -1005,11 +1085,12 @@ app.get('/api/shifts/on-duty', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const shifts = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }).lean();
     const enriched = await Promise.all(shifts.map(async (sh) => {
-      const user = await fetchDiscordUserById(sh.userId).catch(() => null);
+      const uid = sh.discordId || sh.userId;
+      const user = await fetchDiscordUserById(uid).catch(() => null);
       return {
-        _id: sh._id, userId: sh.userId,
+        _id: sh._id, userId: uid, discordId: uid,
         username: user?.username || sh.username || null,
-        avatarUrl: await getDiscordAvatarUrl(sh.userId).catch(() => null),
+        avatarUrl: await getDiscordAvatarUrl(uid).catch(() => null),
         status: sh.status, startedAt: sh.startedAt, type: sh.type || null,
       };
     }));
