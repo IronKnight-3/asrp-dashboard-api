@@ -225,15 +225,31 @@ async function resolveRobloxUsername(username) {
   } catch { return null; }
 }
 
-async function sendErlcCommand(command) {
-  if (!ERLC_API_KEY) return false;
+// Runs an in-game command via POST /v2/server/command (docs:
+// apidocs.erlc.gg — header `server-key`, body {"command": ":kick Name"}).
+// MUST resolve the key the same way status does (env → bot /config
+// fallback): using only the env var made every command silently fail
+// whenever ERLC_API_KEY wasn't set on the API, even with a valid key.
+async function runErlcCommand(command) {
+  const apiKey = await resolveErlcApiKey().catch(() => null);
+  if (!apiKey) return { ok: false, message: 'ER:LC API key not configured — set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.' };
   try {
     const res = await fetch('https://api.erlc.gg/v2/server/command', {
-      method: 'POST', headers: { 'server-key': ERLC_API_KEY, 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'server-key': apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({ command }),
     });
-    return res.ok;
-  } catch { return false; }
+    const data = await res.json().catch(() => null);
+    const message = data?.message || `HTTP ${res.status}`;
+    const ok = res.ok && (!data?.message || data.message === 'Success');
+    if (!ok) console.error(`[ERLC] command failed (${res.status}): ${message} — command: ${command}`);
+    return { ok, message, status: res.status };
+  } catch (e) {
+    console.error('[ERLC] command request failed:', e.message);
+    return { ok: false, message: e.message };
+  }
+}
+async function sendErlcCommand(command) {
+  return (await runErlcCommand(command)).ok;
 }
 
 async function sendInGamePm(username, text) {
@@ -398,17 +414,50 @@ app.get('/api/stats/dashboard', requireRole(STAFF_ROLES), async (req, res) => {
 });
 
 // ─── SHIFTS ───
+// Duplicate open shifts are the classic “stuck on duty” bug: bot + web
+// starts (or a bot start while a web shift was open) can leave TWO active
+// documents for one user. Ending/force-ending only one then leaves the
+// other live, so the panels keep showing ON DUTY forever. Rule everywhere
+// below: ending a shift ends ALL of that user's open shifts, and every
+// read first collapses duplicates down to the newest one.
+function finalizeShiftDoc(shift, now, extra = {}) {
+  if (shift.status === 'break' && shift.breakStartedAt) {
+    shift.totalBreakMs = (shift.totalBreakMs || 0) + Math.max(0, now.getTime() - new Date(shift.breakStartedAt).getTime());
+  }
+  shift.status = 'ended'; shift.endedAt = now; shift.breakStartedAt = null;
+  shift.durationMs = Math.max(0, (shift.startedAt ? (now.getTime() - new Date(shift.startedAt).getTime()) : 0) - (shift.totalBreakMs || 0));
+  Object.assign(shift, extra);
+  return shift;
+}
+async function getOpenShifts(discordId) {
+  return Shift.find({ guildId: GUILD_ID, discordId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
+}
+async function endOpenShiftDocs(discordId, { keepId = null, keepNewest = false, extra = {} } = {}) {
+  const open = await getOpenShifts(discordId);
+  const now = new Date();
+  const ended = [];
+  for (let i = 0; i < open.length; i++) {
+    const s = open[i];
+    if (keepId && String(s._id) === String(keepId)) continue;
+    if (!keepId && keepNewest && i === 0) continue;
+    finalizeShiftDoc(s, now, extra);
+    ended.push(s);
+  }
+  for (const s of ended) await s.save();
+  return { open, kept: open.find((s) => !ended.includes(s)) || null, ended };
+}
 app.get('/api/staff/shift/me', requireRole(STAFF_ROLES), async (req, res) => {
-  // Latest shift wins — if duplicates ever pile up (bot + web starts), the
-  // newest document is the live one everywhere below too.
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
+  // Self-heal duplicates on read: keep only the newest open shift.
+  let shift = null;
+  try { ({ kept: shift } = await endOpenShiftDocs(req.userId, { keepNewest: true })); }
+  catch { shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }); }
   res.json({ shift });
 });
 
 app.post('/api/staff/shift/start', requireRole(STAFF_ROLES), async (req, res) => {
   if (await isOnApprovedLOA(req.userId)) return res.status(400).json({ error: 'You are on an approved LOA.' });
-  const active = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } });
-  if (active) return res.status(400).json({ error: 'Already on shift' });
+  const { kept: existingKept } = await endOpenShiftDocs(req.userId, { keepNewest: true }).catch(() => ({ kept: null }));
+  if (existingKept) return res.status(400).json({ error: 'Already on shift', shift: existingKept });
   const verif = await Verification.findOne({ discordId: req.userId }).catch(() => null);
   const shift = await Shift.create({
     guildId: GUILD_ID, discordId: req.userId, status: 'active', startedAt: new Date(),
@@ -428,6 +477,7 @@ app.post('/api/staff/shift/start', requireRole(STAFF_ROLES), async (req, res) =>
 app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) => {
   const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'active' }).sort({ startedAt: -1 });
   if (!shift) return res.status(400).json({ error: 'No active shift' });
+  await endOpenShiftDocs(req.userId, { keepId: shift._id }).catch(() => null);
   shift.status = 'break'; shift.breakStartedAt = new Date(); await shift.save();
   try {
     await addRole(req.userId, ROLES.ON_BREAK, 'Shift break via Dashboard');
@@ -440,6 +490,7 @@ app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) =>
 app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) => {
   const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: 'break' }).sort({ startedAt: -1 });
   if (!shift) return res.status(400).json({ error: 'Not on break' });
+  await endOpenShiftDocs(req.userId, { keepId: shift._id }).catch(() => null);
   // breakStartedAt can be missing on shifts created by the bot — guard it.
   shift.totalBreakMs = (shift.totalBreakMs || 0) + (shift.breakStartedAt ? (Date.now() - new Date(shift.breakStartedAt).getTime()) : 0);
   shift.breakStartedAt = null; shift.status = 'active'; await shift.save();
@@ -452,13 +503,11 @@ app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) =
 });
 
 app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
-  const shift = await Shift.findOne({ guildId: GUILD_ID, discordId: req.userId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
-  if (!shift) return res.status(400).json({ error: 'No active shift' });
-  const now = new Date();
-  if (shift.status === 'break' && shift.breakStartedAt) shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - new Date(shift.breakStartedAt).getTime());
-  shift.status = 'ended'; shift.endedAt = now;
-  shift.durationMs = Math.max(0, (shift.startedAt ? (now.getTime() - new Date(shift.startedAt).getTime()) : 0) - (shift.totalBreakMs || 0));
-  await shift.save();
+  // End ALL of this user's open shifts (duplicates included) — ending
+  // just the newest one is what left people stuck “on duty” forever.
+  const { ended } = await endOpenShiftDocs(req.userId, {});
+  if (!ended.length) return res.status(400).json({ error: 'No active shift' });
+  const shift = ended[0];
   await removeRole(req.userId, ROLES.ON_DUTY, 'Shift ended via Dashboard');
   await removeRole(req.userId, ROLES.ON_BREAK, 'Shift ended via Dashboard');
   const totalSec = Math.floor(shift.durationMs / 1000);
@@ -734,10 +783,10 @@ app.post('/api/management/bolo/:id/approve', requireRole(BAN_ROLES), async (req,
     { $set: { status: 'processing', discordApproverId: req.userId } }, { new: true },
   );
   if (!doc) return res.status(404).json({ error: 'BOLO not found' });
-  const ok = await sendErlcCommand(`:ban ${doc.robloxUsername}`);
-  if (!ok) {
+  const _banRun = await runErlcCommand(`:ban ${doc.robloxUsername}`);
+  if (!_banRun.ok) {
     await ErlcPunishment.updateOne({ punishmentId: doc.punishmentId }, { $set: { status: 'pending', discordApproverId: null } });
-    return res.status(500).json({ error: 'ER:LC ban failed; BOLO remains pending' });
+    return res.status(500).json({ error: `ER:LC ban failed: ${_banRun.message} BOLO remains pending.` });
   }
   doc.status = 'approved'; await doc.save();
   const banDoc = await ErlcPunishment.create({
@@ -850,8 +899,8 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
     const robloxUsername = resolved?.name || targetUsername;
     const robloxId = resolved?.id || null;
     if (type === 'kick' || type === 'ban') {
-      const ok = await sendErlcCommand(`:${type} ${robloxUsername} ${reason}`);
-      if (!ok) return res.status(500).json({ error: `ER:LC rejected the ${type}. Check your ERLC API key.` });
+      const _run = await runErlcCommand(`:${type} ${robloxUsername} ${reason}`);
+      if (!_run.ok) return res.status(500).json({ error: `ER:LC rejected the ${type}: ${_run.message}` });
     }
     const doc = await ErlcPunishment.create({
       punishmentId: genPunishmentId(type), guildId: GUILD_ID, type, robloxUsername, robloxId, reason,
@@ -891,9 +940,21 @@ app.post('/api/erlc/player-action', requireRole(STAFF_ROLES), async (req, res) =
     const resolved = await resolveRobloxUsername(rawName).catch(() => null);
     const robloxUsername = resolved?.name || rawName;
     const robloxId = resolved?.id || null;
-    const verb = { teleport: 'tp', kill: 'kill', jail: 'jail' }[action];
-    const ok = await sendErlcCommand(`:${verb} ${robloxUsername}`);
-    if (!ok) return res.status(500).json({ error: `ER:LC rejected the ${action} command. Check the ERLC API key.` });
+    // ER:LC docs: :kill [Player] / :jail [Player] take one player, but
+    // :tp takes TWO — :tp [Player1] [Player2] teleports Player1 to
+    // Player2. “Teleport to them” therefore moves the clicking staff
+    // member's own character (their linked Roblox name) to the target.
+    let commandText;
+    if (action === 'teleport') {
+      const verif = await Verification.findOne({ discordId: req.userId }).catch(() => null);
+      const staffName = verif?.robloxUsername;
+      if (!staffName) return res.status(400).json({ error: 'Link your Roblox account first (Play page) so we know which character to teleport.' });
+      commandText = `:tp ${staffName} ${robloxUsername}`;
+    } else {
+      commandText = `:${action} ${robloxUsername}`;
+    }
+    const _run = await runErlcCommand(commandText);
+    if (!_run.ok) return res.status(500).json({ error: `ER:LC rejected the ${action} command: ${_run.message}` });
     let doc = null;
     if (action === 'kill' || action === 'jail') {
       doc = await ErlcPunishment.create({
@@ -1083,7 +1144,17 @@ app.get('/api/management/shifts/active', requireRole(MGMT_ROLES), async (req, re
 // Discord username + avatar. Management has /api/management/shifts/active.
 app.get('/api/shifts/on-duty', requireRole(STAFF_ROLES), async (req, res) => {
   try {
-    const shifts = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }).lean();
+    const rawShifts = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 });
+    // Collapse duplicates per user (newest wins) so nobody shows twice /
+    // stays stuck on duty from a leftover duplicate document.
+    const _seenUsers = new Set(); const _now = new Date();
+    for (const s of rawShifts) {
+      const uid = s.discordId || s.userId;
+      if (!uid) continue;
+      if (_seenUsers.has(uid)) { finalizeShiftDoc(s, _now); await s.save().catch(() => null); }
+      else _seenUsers.add(uid);
+    }
+    const shifts = rawShifts.filter((s) => s.status !== 'ended').map((s) => s.toObject());
     const enriched = await Promise.all(shifts.map(async (sh) => {
       const uid = sh.discordId || sh.userId;
       const user = await fetchDiscordUserById(uid).catch(() => null);
@@ -1101,17 +1172,17 @@ app.get('/api/shifts/on-duty', requireRole(STAFF_ROLES), async (req, res) => {
 app.post('/api/management/shifts/:id/force-end', requireRole(MGMT_ROLES), async (req, res) => {
   const shift = await Shift.findById(req.params.id);
   if (!shift || !['active', 'break'].includes(shift.status)) return res.status(404).json({ error: 'Shift not found or ended' });
-  const now = new Date();
-  if (shift.status === 'break' && shift.breakStartedAt) shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - new Date(shift.breakStartedAt).getTime());
-  shift.status = 'ended'; shift.endedAt = now;
-  shift.durationMs = Math.max(0, (shift.startedAt ? (now.getTime() - new Date(shift.startedAt).getTime()) : 0) - (shift.totalBreakMs || 0));
-  shift.source = 'admin_force_end'; shift.adjustedBy = req.userId; shift.adjustedReason = req.body.reason || 'Force ended via Dashboard';
+  // Force-ending also ends every sibling duplicate open shift for this
+  // user — otherwise the leftover duplicate keeps them “on duty”.
+  const _reason = req.body.reason || 'Force ended via Dashboard';
+  const { ended: _siblings } = await endOpenShiftDocs(shift.discordId || shift.userId, { keepId: shift._id, extra: { source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: _reason } }).catch(() => ({ ended: [] }));
+  finalizeShiftDoc(shift, new Date(), { source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: _reason });
   await shift.save();
   await removeRole(shift.discordId, ROLES.ON_DUTY, 'Force end');
   await removeRole(shift.discordId, ROLES.ON_BREAK, 'Force end');
   await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(shift.discordId, 'end', [`> **Duration:** ${Math.floor(shift.durationMs / 60000)}m`, `> (force-ended by <@${req.userId}>)`])] });
-  await writeAudit(req.userId, 'shift.force_end', 'shift', shift._id.toString(), { reason: shift.adjustedReason });
-  res.json({ success: true, shift });
+  await writeAudit(req.userId, 'shift.force_end', 'shift', shift._id.toString(), { reason: shift.adjustedReason, endedSiblings: _siblings.length });
+  res.json({ success: true, shift, endedSiblings: _siblings.length });
 });
 
 app.patch('/api/management/shifts/:id', requireRole(MGMT_ROLES), async (req, res) => {
@@ -2190,25 +2261,32 @@ app.get('/api/discord-staff/appeals', requireDiscordStaff, async (req, res) => {
     const filter = { guildId: GUILD_ID };
     if (['pending', 'approved', 'denied'].includes(status)) filter.status = status;
     const rows = await Appeal.find(filter).sort({ createdAt: -1 }).limit(100).lean();
-    res.json({ appeals: rows, canReviewAppeals: discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals });
+    const _isOwner = req.userId === (await getGuildOwnerId().catch(() => null));
+    res.json({ appeals: rows, canReviewAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res) => {
   try {
-    if (!discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals) {
+    const _isOwner = req.userId === (await getGuildOwnerId().catch(() => null));
+    if (!_isOwner && !discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals) {
       return res.status(403).json({ error: 'Only Ownership and the appeal reviewer roles can approve or deny appeals.' });
     }
     const status = String(req.body?.status || '');
     if (!['approved', 'denied'].includes(status)) return res.status(400).json({ error: 'Status must be approved or denied.' });
-    const appeal = await Appeal.findOne({ _id: req.params.id, guildId: GUILD_ID });
-    if (!appeal) return res.status(404).json({ error: 'Appeal not found' });
-    if (appeal.status !== 'pending') return res.status(400).json({ error: 'This appeal has already been reviewed.' });
-    appeal.status = status;
-    appeal.reviewedBy = req.userId;
-    appeal.reviewedAt = new Date();
-    appeal.reviewNote = String(req.body?.note || '').trim().slice(0, 1000) || null;
-    await appeal.save();
+    // Atomic pending→decided claim (same pattern as the bot handler), so
+    // a web deny + Discord deny at the same time can't double-decide or
+    // silently overwrite each other.
+    const appeal = await Appeal.findOneAndUpdate(
+      { _id: req.params.id, guildId: GUILD_ID, status: 'pending' },
+      { $set: { status, reviewedBy: req.userId, reviewedAt: new Date(), reviewNote: String(req.body?.note || '').trim().slice(0, 1000) || null } },
+      { new: true },
+    );
+    if (!appeal) {
+      const existing = await Appeal.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+      if (!existing) return res.status(404).json({ error: 'Appeal not found' });
+      return res.status(409).json({ error: `This appeal was already ${existing.status}${existing.reviewedBy ? ` (by <@${existing.reviewedBy}>)` : ''}.` });
+    }
 
     const effects = [];
     if (status === 'approved' && appeal.type === 'ban') {
@@ -3446,8 +3524,8 @@ async function executeReportPunishment(req, report, type, reason) {
   const robloxUsername = report.reportedRobloxName;
   const robloxId = report.reportedRobloxId && report.reportedRobloxId !== 'Unknown' ? report.reportedRobloxId : null;
   if (type === 'kick' || type === 'ban') {
-    const ok = await sendErlcCommand(`:${type} ${robloxUsername} ${reason}`);
-    if (!ok) throw new Error(`ER:LC rejected the ${type}. Check the ERLC API key.`);
+    const _run = await runErlcCommand(`:${type} ${robloxUsername} ${reason}`);
+    if (!_run.ok) throw new Error(`ER:LC rejected the ${type}: ${_run.message}`);
   }
   if (type === 'bolo') {
     const existing = await ErlcPunishment.findOne({ guildId: GUILD_ID, type: 'bolo', status: 'pending', robloxUsername: new RegExp(`^${escapeRegExp(robloxUsername)}$`, 'i') });
