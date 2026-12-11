@@ -5398,6 +5398,10 @@ let hintCursor = 0;
 async function sendNextHint() {
   const hints = await ErlcHint.find({ guildId: GUILD_ID, enabled: true }).sort({ createdAt: 1 }).lean().catch(() => []);
   if (!hints.length) return { sent: false };
+  // Server down/unreachable: skip this cycle WITHOUT advancing the rotation or
+  // queueing a :hint the bot can't deliver — avoids relay backlog + ER:LC rate limits.
+  const st = await fetchErlcStatus().catch(() => null);
+  if (!st || !st.isOnline) return { sent: false, skipped: 'server-offline' };
   const h = hints[hintCursor % hints.length];
   hintCursor += 1;
   const r = await runErlcCommand(`:hint ${h.text}`).catch((e) => ({ ok: false, message: e.message }));
@@ -6337,16 +6341,23 @@ async function sampleStatus() {
   } catch {
     await StatusSample.create({ at: new Date(), isOnline: false, players: 0, queue: 0 }).catch(() => null);
   }
-  // Civilian wages: every 30 minutes, employed civilian characters who
-  // are currently in-game (ER:LC player list) earn a wage ledger entry.
+  // Wages: every 30 minutes, employed civilian characters in-game earn
+  // a job wage, and on-duty (10-8) LEO/FD/DOT units in-game earn a duty wage.
   try {
     if (Date.now() - _lastWageAt >= 1800000) {
       _lastWageAt = Date.now();
-      const workers = await CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: { $exists: true, $nin: ['', 'none', 'unemployed', 'business_owner'] } }).select('robloxUsername discordId job').lean().catch(() => []);
-      if (workers.length) {
+      const [workers, onDuty] = await Promise.all([
+        CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: { $exists: true, $nin: ['', 'none', 'unemployed', 'business_owner'] } }).select('robloxUsername discordId job').lean().catch(() => []),
+        CadCharacter.find({ guildId: GUILD_ID, division: { $in: ['le', 'fd', 'dot'] }, available: true, robloxUsername: { $exists: true, $nin: ['', null] } }).select('robloxUsername discordId division').lean().catch(() => []),
+      ]);
+      if (workers.length || onDuty.length) {
         const st = await fetchErlcStatus().catch(() => null);
         const online = new Set((st?.playerList || []).map((p) => String(p.username).split(':')[0].toLowerCase()));
-        const docs = workers.filter((w) => w.robloxUsername && online.has(String(w.robloxUsername).toLowerCase())).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: WAGE_RATES[w.job] || 450, reason: `Wage — ${String(w.job).replace(/_/g, ' ')} (30 min in-game)`, byId: 'system', createdAt: new Date() }));
+        const isOn = (w) => w.robloxUsername && online.has(String(w.robloxUsername).toLowerCase());
+        const docs = [
+          ...workers.filter(isOn).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: WAGE_RATES[w.job] || 450, reason: `Wage — ${String(w.job).replace(/_/g, ' ')} (30 min in-game)`, byId: 'system', createdAt: new Date() })),
+          ...onDuty.filter(isOn).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: 750, reason: `Duty wage — ${CAD_DIVISION_LABELS[w.division] || w.division} (30 min on duty)`, byId: 'system', createdAt: new Date() })),
+        ];
         if (docs.length) await CivLedger.insertMany(docs).catch(() => null);
       }
     }
