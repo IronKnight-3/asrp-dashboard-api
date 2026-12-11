@@ -809,6 +809,24 @@ app.get('/api/management/shifts/active', requireRole(MGMT_ROLES), async (req, re
   res.json(shifts);
 });
 
+// Staff-tier on-duty list (Staff page "On Duty Now" panel), enriched with
+// Discord username + avatar. Management has /api/management/shifts/active.
+app.get('/api/shifts/on-duty', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const shifts = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }).lean();
+    const enriched = await Promise.all(shifts.map(async (sh) => {
+      const user = await fetchDiscordUserById(sh.userId).catch(() => null);
+      return {
+        _id: sh._id, userId: sh.userId,
+        username: user?.username || sh.username || null,
+        avatarUrl: await getDiscordAvatarUrl(sh.userId).catch(() => null),
+        status: sh.status, startedAt: sh.startedAt, type: sh.type || null,
+      };
+    }));
+    res.json(enriched);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post('/api/management/shifts/:id/force-end', requireRole(MGMT_ROLES), async (req, res) => {
   const shift = await Shift.findById(req.params.id);
   if (!shift || !['active', 'break'].includes(shift.status)) return res.status(404).json({ error: 'Shift not found or ended' });
@@ -1155,15 +1173,42 @@ app.post('/api/admin/discord/announce', requireRole(['ownership']), async (req, 
     const channelId = String(req.body?.channelId || '');
     const message = String(req.body?.message || '').trim().slice(0, 2000);
     const ping = ['none', 'here', 'everyone'].includes(req.body?.ping) ? req.body.ping : 'none';
-    if (!/^d{17,20}$/.test(channelId)) return res.status(400).json({ error: 'Pick a channel first.' });
+    if (!/^\d{17,20}$/.test(channelId)) return res.status(400).json({ error: 'Pick a channel first.' });
     if (!message) return res.status(400).json({ error: 'Write an announcement message first.' });
-    const content = ping === 'here' ? '@here ' + message : ping === 'everyone' ? '@everyone ' + message : message;
-    const sent = await discordRest('POST', '/channels/' + channelId + '/messages', {
-      content,
-      allowed_mentions: { parse: ping === 'none' ? [] : ['everyone'] },
-    });
-    await writeAudit(req.userId, 'discord.announce', 'channel', channelId, { ping, length: message.length });
-    res.json({ success: true, messageId: sent?.id || null });
+    const pingContent = ping === 'here' ? '@here' : ping === 'everyone' ? '@everyone' : '';
+    const allowed = { parse: ping === 'none' ? [] : ['everyone'] };
+    // If the announcement contains a link (e.g. the dashboard URL), send it
+    // as a Components V2 preview card with a link button instead of a raw
+    // URL in plain text.
+    const urlMatch = message.match(/https?:\/\/[^\s)]+/);
+    let sent;
+    if (urlMatch) {
+      const url = urlMatch[0].replace(/[.,!?]+$/, '');
+      const isSite = !process.env.FRONTEND_ORIGIN || url.startsWith(process.env.FRONTEND_ORIGIN);
+      const bareLink = message === url;
+      const body = bareLink
+        ? '## AKSRP Web Dashboard\nYour one-stop panel for staff activity, shifts, tickets, infractions, appeals and more. Sign in with Discord to continue.'
+        : message;
+      const container = C.container(
+        C.text(body.slice(0, 3900)),
+        C.separator(),
+        C.section(
+          C.text(isSite ? '**AKSRP Web Dashboard**\nSign in with Discord — shifts, tickets, infractions, appeals & staff tools.' : '**Open link**\nExternal link from the dashboard announcement.'),
+          C.button({ label: isSite ? 'Open Dashboard' : 'Open Link', style: C.BTN_STYLE.LINK, url }),
+        ),
+      );
+      sent = await discordRest('POST', '/channels/' + channelId + '/messages', {
+        content: pingContent || undefined,
+        flags: 32768,
+        components: [container],
+        allowed_mentions: allowed,
+      });
+    } else {
+      const content = ping === 'here' ? '@here ' + message : ping === 'everyone' ? '@everyone ' + message : message;
+      sent = await discordRest('POST', '/channels/' + channelId + '/messages', { content, allowed_mentions: allowed });
+    }
+    await writeAudit(req.userId, 'discord.announce', 'channel', channelId, { ping, length: message.length, v2Preview: !!urlMatch });
+    res.json({ success: true, messageId: sent?.id || null, v2Preview: !!urlMatch });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/admin/discord/channels', requireRole(['ownership']), async (req, res) => {
@@ -2105,8 +2150,50 @@ function ordinalLabel(n) {
 // the bot's utils/infractions.js (same banners, copy, buttons — the log
 // buttons even use the bot's custom_ids, so the bot handles clicks on
 // dashboard-posted logs too). Keep in sync with the bot.
-const INFRACTION_TOP_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576575056396423309/Arkansas-infraction.png?ex=6b0d6b70&is=6b0c19f0&hm=7205b9316241ee3dabce0495c4a510e96d36b76c4b2c581019081f410967d218&';
-const INFRACTION_BOTTOM_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
+// Banner images are signed Discord CDN attachment URLs that expire — when
+// dead, Discord rejects the WHOLE infraction message (announcement/DM/log
+// all include banners) and it silently never posts. Guard: honour env
+// overrides (INFRACTION_BANNER_TOP_URL / _BOTTOM), HEAD-check hourly, and
+// omit dead galleries instead of losing the message.
+const INFRACTION_TOP_BANNER_URL = process.env.INFRACTION_BANNER_TOP_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576575056396423309/Arkansas-infraction.png?ex=6b0d6b70&is=6b0c19f0&hm=7205b9316241ee3dabce0495c4a510e96d36b76c4b2c581019081f410967d218&';;
+const INFRACTION_BOTTOM_BANNER_URL = process.env.INFRACTION_BANNER_BOTTOM_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';;
+let _infractionBannerCache = { at: 0, top: null, bottom: null };
+async function _bannerUsable(url) {
+  if (!url) return false;
+  try { const r = await fetch(url, { headers: { Range: 'bytes=0-0' } }); return r.ok; } catch { return false; }
+}
+// Last resort: the original banner uploads still live in a Discord channel
+// (old messages render fine). Scan that channel for the attachment files
+// and reuse their fresh proxy URLs — so banners keep working even after
+// the signed CDN URLs baked into the code expire.
+async function _findBannerInChannel(filename) {
+  const ch = process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205';
+  try {
+    const msgs = await discordRest('GET', '/channels/' + ch + '/messages?limit=50');
+    if (!Array.isArray(msgs)) return null;
+    for (const m of msgs) {
+      for (const att of (m.attachments || [])) {
+        if (att.filename === filename) return att.proxy_url || att.url || null;
+      }
+    }
+  } catch {}
+  return null;
+}
+async function infractionBanners() {
+  if (_infractionBannerCache.top !== null && Date.now() - _infractionBannerCache.at < 3600e3) return { top: _infractionBannerCache.top, bottom: _infractionBannerCache.bottom };
+  let top = INFRACTION_TOP_BANNER_URL, bottom = INFRACTION_BOTTOM_BANNER_URL;
+  if (!(await _bannerUsable(top))) top = await _findBannerInChannel('Arkansas-infraction.png');
+  if (!(await _bannerUsable(bottom))) bottom = await _findBannerInChannel('Arkansas-footer.png');
+  const topOk = await _bannerUsable(top), bottomOk = await _bannerUsable(bottom);
+  _infractionBannerCache = { at: Date.now(), top: topOk ? top : null, bottom: bottomOk ? bottom : null };
+  if (!topOk || !bottomOk) console.error('[Infractions] banner images unavailable (top=%s bottom=%s) — posting without banners. Re-upload them to channel %s or set INFRACTION_BANNER_TOP_URL/_BOTTOM env.', topOk, bottomOk, process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205');
+  return { top: _infractionBannerCache.top, bottom: _infractionBannerCache.bottom };
+}
+function stripMediaGalleries(node) {
+  if (Array.isArray(node)) return node.filter(n => !(n && typeof n === 'object' && n.type === 12)).map(stripMediaGalleries);
+  if (node && typeof node === 'object') { const out = {}; for (const [k, v] of Object.entries(node)) out[k] = stripMediaGalleries(v); return out; }
+  return node;
+}
 const INFRACTION_TYPE_LABELS = { ...INFRACTION_TYPES, termination: 'Termination', demotion: 'Demotion' };
 const INFRACTION_STRIP_TYPES = ['suspension', 'investigation', 'termination'];
 const INFRACTION_IN_GAME_TEXT = {
@@ -2142,7 +2229,8 @@ async function getDiscordAvatarUrl(userId) {
   avatarUrlCache.set(userId, url);
   return url;
 }
-function buildInfractionAnnouncement(doc, avatarUrl) {
+function buildInfractionAnnouncement(doc, avatarUrl, banners) {
+  const _b = banners === undefined ? { top: INFRACTION_TOP_BANNER_URL, bottom: INFRACTION_BOTTOM_BANNER_URL } : banners;
   const voided = doc.status === 'voided';
   const statusLabel = {
     active: 'Active Infraction', completed: 'Suspension Completed', lifted: 'Infraction Lifted', voided: 'Infraction Voided',
@@ -2173,17 +2261,15 @@ function buildInfractionAnnouncement(doc, avatarUrl) {
   if (voided) lines.push('', `> **Voided by:** <@${doc.endedById}>${doc.endReason ? `\n> **Void reason:** ${doc.endReason}` : ''}`);
   const caseButton = C.button({ customId: `infraction_case_${doc.caseNumber}`, label: `Case ID: #${doc.caseNumber}`, style: C.BTN_STYLE.SECONDARY, disabled: true });
   const statusButton = C.button({ customId: `infraction_status_${doc.caseNumber}`, label: statusLabel, style: voided ? C.BTN_STYLE.DANGER : doc.status === 'completed' ? C.BTN_STYLE.SUCCESS : C.BTN_STYLE.SECONDARY, disabled: true });
-  return C.container(
-    C.mediaGallery([INFRACTION_TOP_BANNER_URL]),
-    C.separator(),
-    C.section(C.text(infractionClip(lines.join('\n'), 3900)), C.thumbnail(avatarUrl)),
-    C.actionRow(caseButton, statusButton),
-    C.separator(),
-    C.mediaGallery([INFRACTION_BOTTOM_BANNER_URL]),
-  );
+  const parts = [];
+  if (_b.top) parts.push(C.mediaGallery([_b.top]), C.separator());
+  parts.push(C.section(C.text(infractionClip(lines.join('\n'), 3900)), C.thumbnail(avatarUrl)), C.actionRow(caseButton, statusButton));
+  if (_b.bottom) parts.push(C.separator(), C.mediaGallery([_b.bottom]));
+  return C.container(...parts);
 }
 const INFRACTION_STATUS_TEXT = { active: 'Active', completed: 'Completed', lifted: 'Lifted early', voided: 'Voided' };
-function buildInfractionLog(doc, announcementUrl) {
+function buildInfractionLog(doc, announcementUrl, banners) {
+  const _b = banners === undefined ? { top: INFRACTION_TOP_BANNER_URL, bottom: INFRACTION_BOTTOM_BANNER_URL } : banners;
   const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
   const lines = [
     '## Staff Infraction log',
@@ -2218,13 +2304,12 @@ function buildInfractionLog(doc, announcementUrl) {
   const voidButton = C.button({ customId: `infraction_void_${doc.caseNumber}`, label: doc.status === 'voided' ? 'Voided' : 'Void infraction', style: C.BTN_STYLE.SECONDARY, disabled: doc.status === 'voided' });
   const canLift = doc.status === 'active';
   const liftButton = C.button({ customId: `infraction_lift_${doc.caseNumber}`, label: doc.status === 'lifted' ? 'Lifted' : 'Lift infraction', style: C.BTN_STYLE.SECONDARY, disabled: !canLift });
-  const parts = [
-    C.mediaGallery([INFRACTION_TOP_BANNER_URL]),
-    C.separator(),
-    C.text(infractionClip(lines.join('\n'), 3900)),
-  ];
+  const parts = [];
+  if (_b.top) parts.push(C.mediaGallery([_b.top]), C.separator());
+  parts.push(C.text(infractionClip(lines.join('\n'), 3900)));
   if (evidenceRef) parts.push(C.mediaGallery([{ url: evidenceRef, spoiler: true }]));
-  parts.push(C.actionRow(voidButton, liftButton), C.separator(), C.mediaGallery([INFRACTION_BOTTOM_BANNER_URL]));
+  parts.push(C.actionRow(voidButton, liftButton));
+  if (_b.bottom) parts.push(C.separator(), C.mediaGallery([_b.bottom]));
   return C.container(...parts);
 }
 async function refreshInfractionMessages(doc) {
@@ -2232,13 +2317,13 @@ async function refreshInfractionMessages(doc) {
   try {
     if (plain.announcementChannelId && plain.announcementMessageId) {
       const avatarUrl = await getDiscordAvatarUrl(plain.userId);
-      await editChannelMessage(plain.announcementChannelId, plain.announcementMessageId, { components: [buildInfractionAnnouncement(plain, avatarUrl)] }).catch(() => {});
+      await editChannelMessage(plain.announcementChannelId, plain.announcementMessageId, { components: [buildInfractionAnnouncement(plain, avatarUrl, await infractionBanners().catch(() => ({ top: null, bottom: null })))] }).catch(() => {});
     }
   } catch {}
   try {
     if (plain.logChannelId && plain.logMessageId) {
       const announcementUrl = plain.announcementChannelId && plain.announcementMessageId ? infractionMessageUrl(plain.announcementChannelId, plain.announcementMessageId) : null;
-      await editChannelMessage(plain.logChannelId, plain.logMessageId, { components: [buildInfractionLog(plain, announcementUrl)] }).catch(() => {});
+      await editChannelMessage(plain.logChannelId, plain.logMessageId, { components: [buildInfractionLog(plain, announcementUrl, await infractionBanners().catch(() => ({ top: null, bottom: null })))] }).catch(() => {});
     }
   } catch {}
 }
@@ -2324,21 +2409,29 @@ app.post('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res
     // DM, then the log entry with a jump link + spoiler evidence. Best
     // effort: a failed Discord call must not lose the infraction record.
     const delivered = { announcement: false, log: false, dm: false };
+    const deliveryErrors = [];
     const updates = {};
     const avatarUrl = await getDiscordAvatarUrl(doc.userId).catch(() => null);
-    const announcementContainer = buildInfractionAnnouncement(doc.toObject(), avatarUrl);
+    const banners = await infractionBanners().catch(() => ({ top: null, bottom: null }));
+    const announcementContainer = buildInfractionAnnouncement(doc.toObject(), avatarUrl, banners);
     try {
-      const ann = await sendChannelMessage(CH.INFRACTION, { components: [announcementContainer], mentionUsers: [doc.userId] });
+      let ann = await sendChannelMessage(CH.INFRACTION, { components: [announcementContainer], mentionUsers: [doc.userId] });
+      if (!ann) ann = await sendChannelMessage(CH.INFRACTION, { components: stripMediaGalleries([announcementContainer]), mentionUsers: [doc.userId] });
+      if (!ann) deliveryErrors.push('announcement');
       if (ann) { delivered.announcement = true; updates.announcementChannelId = CH.INFRACTION; updates.announcementMessageId = ann.id; }
     } catch (e) { console.error('[Infractions] announcement failed:', e.message); }
     try {
-      const dm = await sendDM(doc.userId, { components: [announcementContainer] });
+      let dm = await sendDM(doc.userId, { components: [announcementContainer] });
+      if (!dm) dm = await sendDM(doc.userId, { components: stripMediaGalleries([announcementContainer]) });
+      if (!dm) deliveryErrors.push('dm');
       if (dm) { delivered.dm = true; updates.dmDelivered = true; }
     } catch (e) { console.error('[Infractions] DM failed:', e.message); }
     try {
       const plain = { ...doc.toObject(), ...updates };
       const announcementUrl = updates.announcementMessageId ? infractionMessageUrl(CH.INFRACTION, updates.announcementMessageId) : null;
-      const logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: [buildInfractionLog(plain, announcementUrl)] });
+      let logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: [buildInfractionLog(plain, announcementUrl, banners)] });
+      if (!logMsg) logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: stripMediaGalleries([buildInfractionLog(plain, announcementUrl, banners)]) });
+      if (!logMsg) deliveryErrors.push('log');
       if (logMsg) { delivered.log = true; updates.logChannelId = CH.INFRACTION_LOG; updates.logMessageId = logMsg.id; }
     } catch (e) { console.error('[Infractions] log failed:', e.message); }
     if (Object.keys(updates).length) {
@@ -2346,7 +2439,7 @@ app.post('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res
     }
 
     await writeAudit(req.userId, 'infraction.create', 'infraction', doc._id.toString(), { staffId, type, caseNumber, typeNumber });
-    res.status(201).json({ success: true, infraction: doc, delivered });
+    res.status(201).json({ success: true, infraction: doc, delivered, deliveryErrors });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
