@@ -3837,6 +3837,21 @@ function stripMediaGalleries(node) {
   if (node && typeof node === 'object') { const out = {}; for (const [k, v] of Object.entries(node)) out[k] = stripMediaGalleries(v); return out; }
   return node;
 }
+// Last-resort downgrade: replace Section components (type 9) with their
+// plain text children, dropping the thumbnail/button accessory. Used if
+// a section-shaped payload is ever rejected, so the notice still posts.
+function flattenSections(node) {
+  if (Array.isArray(node)) {
+    const out = [];
+    for (const n of node) {
+      if (n && typeof n === 'object' && n.type === 9 && Array.isArray(n.components)) out.push(...n.components.map(flattenSections));
+      else out.push(flattenSections(n));
+    }
+    return out;
+  }
+  if (node && typeof node === 'object') { const out = {}; for (const [k, v] of Object.entries(node)) out[k] = flattenSections(v); return out; }
+  return node;
+}
 const INFRACTION_TYPE_LABELS = { ...INFRACTION_TYPES, termination: 'Termination', demotion: 'Demotion' };
 const INFRACTION_STRIP_TYPES = ['suspension', 'investigation', 'termination'];
 const INFRACTION_IN_GAME_TEXT = {
@@ -3906,7 +3921,7 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners) {
   const statusButton = C.button({ customId: `infraction_status_${doc.caseNumber}`, label: statusLabel, style: voided ? C.BTN_STYLE.DANGER : doc.status === 'completed' ? C.BTN_STYLE.SUCCESS : C.BTN_STYLE.SECONDARY, disabled: true });
   const parts = [];
   if (_b.top) parts.push(C.mediaGallery([_b.top]), C.separator());
-  parts.push(C.section(C.text(infractionClip(lines.join('\n'), 3900)), C.thumbnail(avatarUrl)), C.actionRow(caseButton, statusButton));
+  parts.push(C.section(C.text(infractionClip(lines.join('\n'), 3900)), avatarUrl ? C.thumbnail(avatarUrl) : null), C.actionRow(caseButton, statusButton));
   if (_b.bottom) parts.push(C.separator(), C.mediaGallery([_b.bottom]));
   return C.container(...parts);
 }
@@ -4070,6 +4085,7 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       const _annPrep = await prepareBannerFiles([announcementContainer]);
       let ann = await sendChannelMessage(CH.INFRACTION, { components: _annPrep.components, files: _annPrep.files, mentionUsers: [doc.userId] });
       if (!ann) ann = await sendChannelMessage(CH.INFRACTION, { components: stripMediaGalleries([announcementContainer]), mentionUsers: [doc.userId] });
+      if (!ann) ann = await sendChannelMessage(CH.INFRACTION, { components: flattenSections(stripMediaGalleries([announcementContainer])), mentionUsers: [doc.userId] });
       if (!ann) deliveryErrors.push('announcement');
       if (ann) { delivered.announcement = true; updates.announcementChannelId = CH.INFRACTION; updates.announcementMessageId = ann.id; }
     } catch (e) { console.error('[Infractions] announcement failed:', e.message); }
@@ -4077,6 +4093,7 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       const _dmPrep = await prepareBannerFiles([announcementContainer]);
       let dm = await sendDM(doc.userId, { components: _dmPrep.components, files: _dmPrep.files });
       if (!dm) dm = await sendDM(doc.userId, { components: stripMediaGalleries([announcementContainer]) });
+      if (!dm) dm = await sendDM(doc.userId, { components: flattenSections(stripMediaGalleries([announcementContainer])) });
       if (!dm) deliveryErrors.push('dm');
       if (dm) { delivered.dm = true; updates.dmDelivered = true; }
     } catch (e) { console.error('[Infractions] DM failed:', e.message); }

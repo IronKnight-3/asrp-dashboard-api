@@ -43,7 +43,10 @@ function mediaGallery(items) {
   };
 }
 function section(texts, accessory) {
-  const s = { type: T.SECTION, components: (Array.isArray(texts) ? texts : [texts]).map(text) };
+  // Accept raw strings OR pre-built TextDisplay components. (Previously
+  // every input was re-wrapped with text(), so passing C.text(...) made
+  // content an object and Discord rejected the whole message with 400.)
+  const s = { type: T.SECTION, components: (Array.isArray(texts) ? texts : [texts]).map((t) => (typeof t === 'string' ? text(t) : t)) };
   if (accessory) s.accessory = accessory;
   return s;
 }
