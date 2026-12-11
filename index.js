@@ -1068,12 +1068,31 @@ app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
   }
 });
 
+// Session announcements sent from the web mirror the bot's session
+// containers (modules-packages/sessionManagement.js): top banner
+// (startup / shutdown / boost) + footer banner, delivered as file
+// attachments so they never expire like the bot's signed CDN URLs.
+const SESSION_STARTUP_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576575037979369614/Arkansas-startup.png?ex=6b0d6b6c&is=6b0c19ec&hm=b6db799f635803f5cacdd4087ee9c0ddadcc756d6a1df5173625bf138ff8f1f0&';
+const SESSION_SHUTDOWN_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576575036905627779/Arkansas-shutdown.png?ex=6b0d6b6c&is=6b0c19ec&hm=8270478aaf91ae5306ef5ad5de18e7a02d17c7f4caaceecdd22ca557161874a2&';
+const SESSION_BOOST_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576575037274587236/Arkansas-boost.png?ex=6b0d6b6c&is=6b0c19ec&hm=7122b6878f7c3ea0be39dc6bd8d35b2b9545226ae678a75fdc3fc0ef169ed833&';
+async function sessionBannerContainer(topUrl, filename, innerComponents) {
+  const top = await usableBannerUrl(topUrl, filename).catch(() => null);
+  const bottom = await usableBannerUrl(FOOTER_BANNER_URL, 'Arkansas-footer.png').catch(() => null);
+  const comps = [];
+  if (top) comps.push({ type: 12, items: [{ media: { url: top } }] }, sepComp(1));
+  comps.push(...innerComponents);
+  if (bottom) comps.push(sepComp(1), { type: 12, items: [{ media: { url: bottom } }] });
+  const container = { type: 17, components: comps };
+  const prep = await prepareBannerFiles([container]).catch(() => null);
+  return prep ? { components: prep.components, files: prep.files } : { components: [container], files: [] };
+}
 app.post('/api/admin/session/start', requireRole(MGMT_ROLES), async (req, res) => {
   await sendErlcCommand(':hint Session Starting! Join now!');
   await SessionPanel.findOneAndUpdate({ guildId: GUILD_ID }, { statusOverride: 'online', updatedAt: new Date() }, { upsert: true });
+  const _b = await sessionBannerContainer(SESSION_STARTUP_BANNER_URL, 'Arkansas-startup.png', [C.actionRow(C.button({ label: 'Quick Join', style: C.BTN_STYLE.LINK, url: JOIN_URL }))]);
   await sendChannelMessage(CH.SESSION, {
     content: `<@&${ROLES.SESSION_NOTIF}> @here\n\nA server start-up has been initiated! Please ensure you have read and understood our regulations prior to joining.\n\n**Game Information**\n> **Server Name**: Arkansas State Roleplay\n> **Server Owner**: Mxvrstan1\n> **Join Code**: WxBCy`,
-    components: [C.container(C.actionRow(C.button({ label: 'Quick Join', style: C.BTN_STYLE.LINK, url: JOIN_URL })))],
+    components: _b.components, files: _b.files,
     mentionRoles: [ROLES.SESSION_NOTIF],
   });
   res.json({ success: true });
@@ -1082,9 +1101,8 @@ app.post('/api/admin/session/start', requireRole(MGMT_ROLES), async (req, res) =
 app.post('/api/admin/session/shutdown', requireRole(MGMT_ROLES), async (req, res) => {
   await sendErlcCommand(':shutdown');
   await SessionPanel.findOneAndUpdate({ guildId: GUILD_ID }, { statusOverride: 'offline', updatedAt: new Date() }, { upsert: true });
-  await sendChannelMessage(CH.SESSION, {
-    components: [C.container(C.text('## Session Shutdown\n> The in-game server is currently on shutdown. Please refrain from attempting to join during this time.'))],
-  });
+  const _b = await sessionBannerContainer(SESSION_SHUTDOWN_BANNER_URL, 'Arkansas-shutdown.png', [C.text('## Session Shutdown\n> The in-game server is currently on shutdown. Please refrain from attempting to join during this time.')]);
+  await sendChannelMessage(CH.SESSION, { components: _b.components, files: _b.files });
   setTimeout(async () => {
     const open = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } });
     for (const s of open) {
@@ -1099,9 +1117,10 @@ app.post('/api/admin/session/shutdown', requireRole(MGMT_ROLES), async (req, res
 
 app.post('/api/admin/session/boost', requireRole(MGMT_ROLES), async (req, res) => {
   await sendErlcCommand(':hint Low player count! Join to skip queue!');
+  const _b = await sessionBannerContainer(SESSION_BOOST_BANNER_URL, 'Arkansas-boost.png', [C.actionRow(C.button({ label: 'Quick Join', style: C.BTN_STYLE.LINK, url: JOIN_URL }))]);
   await sendChannelMessage(CH.SESSION, {
     content: `<@&${ROLES.SESSION_NOTIF}> @here\n\nThe in-game server count is currently **low**. Join up to skip the queue!`,
-    components: [C.container(C.actionRow(C.button({ label: 'Quick Join', style: C.BTN_STYLE.LINK, url: JOIN_URL })))],
+    components: _b.components, files: _b.files,
     mentionRoles: [ROLES.SESSION_NOTIF],
   });
   res.json({ success: true });
@@ -3362,18 +3381,21 @@ async function _bannerUsable(url) {
 // (old messages render fine). Scan that channel for the attachment files
 // and reuse their fresh proxy URLs — so banners keep working even after
 // the signed CDN URLs baked into the code expire.
+const _bannerUrlCache = new Map();
 async function _findBannerInChannel(filename) {
+  if (_bannerUrlCache.has(filename)) return _bannerUrlCache.get(filename);
   const ch = process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205';
   try {
     // Page backwards through the banner channel — the original uploads
     // can be hundreds of messages deep, well past a single limit=50 fetch.
     let before = '';
-    for (let page = 0; page < 8; page++) {
+    for (let page = 0; page < 20; page++) {
       const msgs = await discordRest('GET', '/channels/' + ch + '/messages?limit=100' + (before ? '&before=' + before : ''));
       if (!Array.isArray(msgs) || !msgs.length) break;
       for (const m of msgs) {
         for (const att of (m.attachments || [])) {
-          if ((att.filename || att.name) === filename && (att.url || att.proxy_url)) return att.url || att.proxy_url;
+          const u = att.proxy_url || att.url;
+          if ((att.filename || att.name) === filename && u) { _bannerUrlCache.set(filename, u); return u; }
         }
       }
       before = msgs[msgs.length - 1].id;
@@ -3389,7 +3411,7 @@ async function _findBannerInChannel(filename) {
 // media gallery pointing at attachment://<filename>. Discord then serves
 // the image from its own storage forever, exactly like the bot's ticket
 // panels that upload local banner files.
-const BANNER_FILE_NAMES = ['Arkansas-infraction.png', 'Arkansas-footer.png', 'Arkansas-promotions.png', 'Arkansas-results.png', 'Arkansas-application.png', 'Arkansas_Banner11.png'];
+const BANNER_FILE_NAMES = ['Arkansas-infraction.png', 'Arkansas-footer.png', 'Arkansas-promotions.png', 'Arkansas-results.png', 'Arkansas-application.png', 'Arkansas_Banner11.png', 'Arkansas-innovation.png', 'Arkansas-sessions.png', 'Arkansas-startup.png', 'Arkansas-full.png', 'Arkansas-boost.png', 'Arkansas-shutdown.png'];
 const _bannerFileCache = new Map();
 async function fetchBannerFile(filename) {
   if (_bannerFileCache.has(filename)) return _bannerFileCache.get(filename);
@@ -3443,6 +3465,8 @@ async function prepareBannerFiles(components) {
           if (buffer) {
             node.media.url = `attachment://${fn}`;
             if (!seen.has(fn)) { seen.add(fn); files.push({ name: fn, buffer }); }
+          } else if (String(url).includes('cdn.discordapp.com')) {
+            delete node.media; // expired signed URL would reject the whole message
           }
         }
       }
@@ -4542,14 +4566,18 @@ app.get('/api/highranks/tickets/overview', requireRole(STAFF_ROLES), requireHigh
 
 // ─── SUGGESTIONS BOARD (same Suggestion collection + Discord posts as /suggest) ───
 const SUGGESTIONS_CHANNEL_ID_API = '1459609016043835403';
-function suggestionContainerApi(sg) {
+const SUGGESTION_TOP_BANNER_URL = process.env.SUGGESTION_BANNER_TOP_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574951757189180/Arkansas-innovation.png?ex=6b0d6b57&is=6b0c19d7&hm=b73edeb03e428d23482613c8b02e04dffdeefde23fc78552a2720df9412b9bc5&';
+async function suggestionContainerApi(sg) {
   const statusLabel = sg.status === 'approved'
     ? '<a:checkmark:1482036290022015014> **Approved**'
     : sg.status === 'denied'
       ? '<a:xmark:1482372774684000306> **Denied**'
       : '<:hazard:1516053028258451456> **Pending Review**';
   const up = (sg.upvotes || []).length, down = (sg.downvotes || []).length;
+  const topBanner = await usableBannerUrl(SUGGESTION_TOP_BANNER_URL, 'Arkansas-innovation.png').catch(() => null);
+  const bottomBanner = await usableBannerUrl(FOOTER_BANNER_URL, 'Arkansas-footer.png').catch(() => null);
   const components = [
+    ...(topBanner ? [{ type: 12, items: [{ media: { url: topBanner } }] }, sepComp(1)] : []),
     { type: 10, content: `# <:directive:1516048006699548794> New Suggestion` },
     { type: 10, content: `> **<:members:1509563971190001764> Suggested By:** <@${sg.userId}>\n> **<:folder:1509564562322751719> Suggestion ID:** \`${sg.suggestionId}\`\n> **Status:** ${statusLabel}` },
     sepComp(1),
@@ -4565,6 +4593,7 @@ function suggestionContainerApi(sg) {
     { type: 2, custom_id: `suggestion_vote_up_${sg.suggestionId}`, label: `Upvote (${up})`, style: 3, disabled: sg.status !== 'pending' },
     { type: 2, custom_id: `suggestion_vote_down_${sg.suggestionId}`, label: `Downvote (${down})`, style: 4, disabled: sg.status !== 'pending' },
   ] });
+  if (bottomBanner) components.push(sepComp(1), { type: 12, items: [{ media: { url: bottomBanner } }] });
   return { type: 17, components };
 }
 app.get('/api/suggestions', requireMember(), async (req, res) => {
@@ -4590,11 +4619,20 @@ app.post('/api/suggestions', requireMember(), async (req, res) => {
     const content = String(req.body?.content || '').trim().slice(0, 2000);
     if (content.length < 10) return res.status(400).json({ error: 'Suggestion is too short (minimum 10 characters).' });
     const suggestionId = `SUGG-${Date.now().toString(36).toUpperCase()}`;
-    const data = { suggestionId, userId: req.userId, content, status: 'pending', upvotes: [], downvotes: [] };
-    const sent = await sendChannelMessage(SUGGESTIONS_CHANNEL_ID_API, { components: [suggestionContainerApi(data)] }).catch(() => null);
-    if (!sent?.id) return res.status(502).json({ error: 'Could not post the suggestion to Discord. Try again shortly.' });
-    const saved = await Suggestion.create({ ...data, guildId: GUILD_ID, messageId: sent.id, channelId: sent.channel_id || SUGGESTIONS_CHANNEL_ID_API }).catch(() => null);
-    if (!saved) return res.status(500).json({ error: 'Database error saving the suggestion. Try again shortly.' });
+    // The bot's Suggestion schema has `sugId` required+unique (= suggestionId)
+    // and a unique index on it in the shared collection — omitting it made
+    // every web create fail with a duplicate-key error AFTER the Discord
+    // message had already posted (sent, but never saved to the panel).
+    // Save FIRST, then post, then persist the message ids.
+    const data = { suggestionId, sugId: suggestionId, userId: req.userId, content, status: 'pending', upvotes: [], downvotes: [], guildId: GUILD_ID, timestamp: new Date() };
+    let saved;
+    try { saved = await Suggestion.create(data); }
+    catch (e) { console.error('[Suggestions] create failed:', e.message); return res.status(500).json({ error: 'Database error saving the suggestion. Try again shortly.' }); }
+    const container = await suggestionContainerApi({ ...data, _id: saved._id });
+    const prep = await prepareBannerFiles([container]).catch(() => null);
+    const sent = await sendChannelMessage(SUGGESTIONS_CHANNEL_ID_API, prep ? { components: prep.components, files: prep.files } : { components: [container] }).catch(() => null);
+    if (!sent?.id) { await Suggestion.deleteOne({ _id: saved._id }).catch(() => null); return res.status(502).json({ error: 'Could not post the suggestion to Discord. Try again shortly.' }); }
+    await persistFields(Suggestion, saved, { messageId: sent.id, channelId: sent.channel_id || SUGGESTIONS_CHANNEL_ID_API }).catch(() => null);
     await writeAudit(req.userId, 'suggestion.create', 'suggestion', suggestionId, {});
     res.status(201).json({ success: true, suggestionId });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -4616,7 +4654,7 @@ app.post('/api/suggestions/:id/vote', requireMember(), async (req, res) => {
     else { sg.downvotes.push(uid); sg.upvotes = sg.upvotes.filter((x) => x !== uid); }
     await persistFields(Suggestion, sg, { upvotes: sg.upvotes, downvotes: sg.downvotes });
     if (sg.channelId && sg.messageId) {
-      await editChannelMessage(sg.channelId, sg.messageId, { components: [suggestionContainerApi(sg.toObject())] }).catch(() => null);
+      await editChannelMessage(sg.channelId, sg.messageId, { components: [await suggestionContainerApi(sg.toObject())] }).catch(() => null);
     }
     res.json({ success: true, upvotes: sg.upvotes.length, downvotes: sg.downvotes.length, myVote: sg.upvotes.includes(uid) ? 'up' : sg.downvotes.includes(uid) ? 'down' : null });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -4629,7 +4667,7 @@ app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, 
     if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
     await persistFields(Suggestion, sg, { status: decision, actionedBy: req.userId, actionReason: String(req.body?.reason || '').trim().slice(0, 500) || null });
     if (sg.channelId && sg.messageId) {
-      await editChannelMessage(sg.channelId, sg.messageId, { components: [suggestionContainerApi(sg.toObject())] }).catch(() => null);
+      await editChannelMessage(sg.channelId, sg.messageId, { components: [await suggestionContainerApi(sg.toObject())] }).catch(() => null);
     }
     await writeAudit(req.userId, 'suggestion.decide', 'suggestion', sg.suggestionId, { decision, reason: sg.actionReason });
     res.json({ success: true, suggestionId: sg.suggestionId, status: sg.status });
