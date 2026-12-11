@@ -2203,7 +2203,7 @@ app.post('/api/management/tickets/:id/close', requireRole(MGMT_ROLES), async (re
 
 // ─── STAFF LOOKUP ───
 let staffCache = { data: null, fetchedAt: 0 };
-app.get('/api/management/staff', requireRole(MGMT_ROLES), async (req, res) => {
+app.get('/api/management/staff', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
   try {
     if (staffCache.data && Date.now() - staffCache.fetchedAt < 5 * 60 * 1000) {
       return res.json(staffCache.data);
@@ -2466,7 +2466,16 @@ function enrichStaffNames(rows) {
   }));
 }
 
-app.get('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res) => {
+// Management-tier OR High-Rank access (live Discord role at/above
+// the bot's High Rank role) — used by the High Ranks page sections.
+async function requireMgmtOrHighRank(req, res, next) {
+  if (MGMT_ROLES.includes(req.userRole)) return next();
+  const ok = await userHighRankAccess(req.userId).catch(() => false);
+  if (ok) return next();
+  return res.status(403).json({ error: 'Management or High Rank access is required.' });
+}
+
+app.get('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
   try {
     const { type, staffId, status, q } = req.query;
     const filter = { guildId: GUILD_ID };
@@ -2483,7 +2492,7 @@ app.get('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res)
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res) => {
+app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
   try {
     const { staffId, type, reason, durationDays, evidenceUrls } = req.body || {};
     if (!/^\d{17,20}$/.test(String(staffId || ''))) return res.status(400).json({ error: 'Select a staff member first.' });
@@ -2631,11 +2640,11 @@ Your ${labelLower} (Case #${doc.caseNumber}) has been completed by staff.` + (ro
   } catch (err) { res.status(500).json({ error: err.message }); }
 }
 
-app.patch('/api/management/infractions/:id', requireRole(MGMT_ROLES), (req, res) => {
+app.patch('/api/management/infractions/:id', requireRole(STAFF_ROLES), requireMgmtOrHighRank, (req, res) => {
   endInfraction(req, res, (req.body || {}).status);
 });
 
-app.delete('/api/management/infractions/:id', requireRole(MGMT_ROLES), (req, res) => {
+app.delete('/api/management/infractions/:id', requireRole(STAFF_ROLES), requireMgmtOrHighRank, (req, res) => {
   endInfraction(req, res, 'voided');
 });
 
@@ -3232,6 +3241,34 @@ app.post('/api/highranks/applications/:id/decide', requireRole(STAFF_ROLES), req
     } catch (e) { editWarning = e.message; }
     await writeAudit(req.userId, approved ? 'application.approve' : 'application.deny', 'application', String(claimed._id), { type: claimed.type, applicantId: claimed.applicantId, reason });
     res.json({ success: true, decision, editWarning });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── HIGH RANKS: TICKET OVERVIEW (all tickets, read-only) ───
+app.get('/api/highranks/tickets/overview', requireRole(STAFF_ROLES), requireHighRank, async (req, res) => {
+  try {
+    const status = String(req.query.status || '');
+    const type = String(req.query.type || '');
+    const q = String(req.query.q || '').trim();
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const filter = { guildId: GUILD_ID };
+    if (['open', 'claimed', 'pending', 'closed'].includes(status)) filter.status = status;
+    if (type) filter.typeKey = type;
+    if (q) {
+      const or = [{ openerUsername: new RegExp(escapeRegExp(q), 'i') }, { openerId: q }];
+      if (/^\d+$/.test(q)) or.push({ ticketNumber: parseInt(q, 10) });
+      filter.$or = or;
+    }
+    const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+    const [tickets, total, openCount, pendingCount, closedToday, openedToday] = await Promise.all([
+      Ticket.find(filter).sort({ createdAt: -1 }).limit(limit).lean(),
+      Ticket.countDocuments(filter),
+      Ticket.countDocuments({ guildId: GUILD_ID, status: { $in: ['open', 'claimed', 'pending'] } }),
+      Ticket.countDocuments({ guildId: GUILD_ID, status: 'pending' }),
+      Ticket.countDocuments({ guildId: GUILD_ID, status: 'closed', closedAt: { $gte: startOfToday } }),
+      Ticket.countDocuments({ guildId: GUILD_ID, createdAt: { $gte: startOfToday } }),
+    ]);
+    res.json({ tickets, total, stats: { openNow: openCount, pending: pendingCount, closedToday, openedToday } });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
