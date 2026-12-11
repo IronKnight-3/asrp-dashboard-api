@@ -10,7 +10,7 @@ require('dotenv').config();
 
 const app = express();
 app.use(cors({ origin: process.env.FRONTEND_ORIGIN || '*' }));
-app.use(express.json());
+app.use(express.json({ limit: '30mb' }));
 
 async function connectMongoWithRetry(uri, attempts = 10) {
   for (let i = 1; i <= attempts; i++) {
@@ -1746,22 +1746,27 @@ app.get('/api/admin/marketplace/ads', requireRole(['ownership']), async (req, re
     res.json({ ads: ads.map(a => enrichAd(a, names)), tiers: MARKETPLACE_TIERS });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.post('/api/admin/marketplace/ads', requireRole(['ownership']), async (req, res) => {
+// Gift an ad/giveaway tier, mirroring bot /marketplace give: DM a Claim
+// Asset button (mp_claim_gift_<guild>_<tier>). On claim the bot creates
+// an 'awaiting_dm' MarketplaceAd (Roblox ID from their Verification) and
+// the member submits the advertisement text / giveaway prize themselves
+// via the DM modal — staff never write or queue the ad for them. Their
+// submission lands in Pending Review above like any bot submission.
+app.post('/api/admin/marketplace/grant-ad', requireRole(['ownership']), async (req, res) => {
   try {
-    const { discordId, robloxId, gamepassId, adContent, giveawayPrize, priority } = req.body || {};
+    const { discordId, gamepassId } = req.body || {};
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
     const tier = MARKETPLACE_TIERS[String(gamepassId)];
-    if (!tier || tier.type === 'role') return res.status(400).json({ error: 'Pick an ad/giveaway item (role items are granted below).' });
+    if (!tier || tier.type === 'role') return res.status(400).json({ error: 'Pick an ad/giveaway item (role items are gifted in Role mode).' });
     if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'A valid Discord user ID is required.' });
-    if (!/^\d+$/.test(String(robloxId || ''))) return res.status(400).json({ error: 'A numeric Roblox ID the item was purchased on is required.' });
-    if (tier.type === 'ad' && !String(adContent || '').trim()) return res.status(400).json({ error: 'Advertisement text is required.' });
-    if (tier.type === 'giveaway' && !String(giveawayPrize || '').trim()) return res.status(400).json({ error: 'Giveaway prize is required.' });
-    const ad = await MarketplaceAd.create({
-      guildId: GUILD_ID, userId: String(discordId), robloxId: String(robloxId), gamepassId: String(gamepassId),
-      adContent: String(adContent || ''), giveawayPrize: giveawayPrize ? String(giveawayPrize) : null,
-      priority: !!priority, status: 'queued', queuedAt: new Date(),
-    });
-    await writeAudit(req.userId, 'marketplace.ad_create', 'marketplace_ad', ad._id.toString(), { discordId, gamepassId });
-    res.status(201).json({ success: true, ad: enrichAd(ad.toObject(), staffNameMap()) });
+    const container = C.container(
+      C.text(`<a:checkmark:1482036290022015014> **You have been gifted a ${tier.name} for free!**\n> **Reason:** ${reason || 'Gifted by the staff team'}\n\nClick the button below to claim your asset.`),
+      C.actionRow(C.button({ customId: `mp_claim_gift_${GUILD_ID}_${String(gamepassId)}`, label: 'Claim Asset', style: C.BTN_STYLE.SUCCESS })),
+    );
+    const sent = await sendDM(String(discordId), { components: [container] }).catch(() => null);
+    if (!sent?.id) return res.status(502).json({ error: 'Could not DM the user (their DMs may be closed). Nothing was granted — ask them to open their DMs and try again.' });
+    await writeAudit(req.userId, 'marketplace.ad_grant_dm', 'marketplace', String(discordId), { gamepassId: String(gamepassId), reason: reason || null });
+    res.json({ success: true, dmSent: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.patch('/api/admin/marketplace/ads/:id', requireRole(['ownership']), async (req, res) => {
@@ -2439,8 +2444,13 @@ app.get('/api/discord-staff/appeals', requireDiscordStaff, async (req, res) => {
     const filter = { guildId: GUILD_ID };
     if (['pending', 'approved', 'denied'].includes(status)) filter.status = status;
     const rows = await Appeal.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    const [cPending, cApproved, cDenied] = await Promise.all([
+      Appeal.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      Appeal.countDocuments({ guildId: GUILD_ID, status: 'approved' }).catch(() => 0),
+      Appeal.countDocuments({ guildId: GUILD_ID, status: 'denied' }).catch(() => 0),
+    ]).catch(() => [0, 0, 0]);
     const _isOwner = req.userId === (await getGuildOwnerId().catch(() => null));
-    res.json({ appeals: rows, canReviewAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals, canReviewErlcAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals || await userHighRankAccess(req.userId).catch(() => false) });
+    res.json({ appeals: rows, counts: { pending: cPending, approved: cApproved, denied: cDenied, total: cPending + cApproved + cDenied }, canReviewAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals, canReviewErlcAppeals: _isOwner || discordStaffTierFlags(req.memberRoles, req.userId).canReviewAppeals || await userHighRankAccess(req.userId).catch(() => false) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4116,7 +4126,8 @@ function buildInfractionLog(doc, announcementUrl, banners) {
   const parts = [];
   if (_b.top) parts.push(C.mediaGallery([_b.top]), C.separator());
   parts.push(C.text(infractionClip(lines.join('\n'), 3900)));
-  if (evidenceRef) parts.push(C.mediaGallery([{ url: evidenceRef, spoiler: true }]));
+  const evidenceAll = [...new Set([evidenceRef, ...(Array.isArray(doc.evidenceUrls) ? doc.evidenceUrls : [])].filter(Boolean))].slice(0, 5);
+  if (evidenceAll.length) parts.push(C.mediaGallery(evidenceAll.map((u) => ({ url: u, spoiler: true }))));
   parts.push(C.actionRow(voidButton, liftButton));
   if (_b.bottom) parts.push(C.separator(), C.mediaGallery([_b.bottom]));
   return C.container(...parts);
@@ -4326,6 +4337,32 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
   return { ticketId: String(ticket._id), channelId: channel.id };
 }
 
+// Evidence upload (infraction proof from the web): the file is posted to
+// the infraction log channel and the returned Discord CDN URL is stored
+// on the infraction (evidenceUrls) and shown spoilered in the log post.
+// Body is JSON { name, mime, dataBase64 } (express.json limit raised above).
+app.post('/api/evidence/upload', requireMember(), async (req, res) => {
+  try {
+    const name = String(req.body?.name || 'evidence').replace(/[^\w.\-]+/g, '_').slice(0, 80) || 'evidence';
+    const mime = String(req.body?.mime || '').toLowerCase().trim();
+    const dataB64 = String(req.body?.dataBase64 || '');
+    if (!dataB64) return res.status(400).json({ error: 'No file data received.' });
+    if (!/^(image|video)\//.test(mime)) return res.status(400).json({ error: 'Only images and videos can be uploaded as evidence.' });
+    const buf = Buffer.from(dataB64, 'base64');
+    if (!buf.length) return res.status(400).json({ error: 'Empty file.' });
+    if (buf.length > 25 * 1024 * 1024) return res.status(400).json({ error: 'File is too large (max 25MB).' });
+    const fd = new FormData();
+    fd.append('payload_json', JSON.stringify({ content: `Evidence upload by <@${req.userId}>`, allowed_mentions: { parse: [] } }));
+    fd.append('files[0]', new Blob([buf], { type: mime }), name);
+    const r = await fetch(`${DISCORD_API}/channels/${CH.INFRACTION_LOG}/messages`, { method: 'POST', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` }, body: fd });
+    if (!r.ok) { const t = await r.text().catch(() => ''); return res.status(502).json({ error: `Discord rejected the upload (${r.status}). ${t.slice(0, 200)}` }); }
+    const msg = await r.json().catch(() => null);
+    const att = msg?.attachments?.[0];
+    if (!att?.url) return res.status(502).json({ error: 'Discord did not return the uploaded file.' });
+    await writeAudit(req.userId, 'evidence.upload', 'evidence', String(att.id), { name, mime, size: buf.length });
+    res.status(201).json({ success: true, url: att.url, proxyUrl: att.proxy_url || null, filename: att.filename || name });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
   try {
     const { staffId, type, reason, durationDays, evidenceUrls } = req.body || {};
