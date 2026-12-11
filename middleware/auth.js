@@ -90,4 +90,74 @@ function requireRole(allowedTeams) {
   };
 }
 
-module.exports = { requireRole, TEAM_ROLES, ROLE_TO_TEAM, getUserRole, getRoleFromMember };
+// ── Community-member access (the public /play page) ──
+// A "member" is a Discord guild member who isn't staff. If the deployment
+// sets DISCORD_MEMBER_ROLE_ID, membership additionally requires that exact
+// role; without it, simply being in the guild qualifies. Staff always
+// qualify either way.
+const MEMBER_ROLE_ID = process.env.DISCORD_MEMBER_ROLE_ID || null;
+const memberCache = new Map();
+
+async function getIsMember(discordId) {
+  if (discordId === OWNER_ID) return true;
+  const cached = memberCache.get(discordId);
+  if (cached && cached.expiresAt >= Date.now()) return cached.value;
+  try {
+    const res = await fetch(`https://discord.com/api/v10/guilds/${GUILD_ID}/members/${discordId}`, {
+      headers: { Authorization: `Bot ${BOT_TOKEN}` },
+    });
+    if (!res.ok) {
+      if (res.status === 404) {
+        memberCache.set(discordId, { value: false, expiresAt: Date.now() + CACHE_TTL_MS });
+        return false;
+      }
+      console.error(`[Auth] member check Discord ${res.status} for ${discordId}`);
+      return undefined; // transient — callers decide fallback
+    }
+    const member = await res.json();
+    const roles = member.roles || [];
+    const isMember = !MEMBER_ROLE_ID || roles.includes(MEMBER_ROLE_ID);
+    memberCache.set(discordId, { value: isMember, expiresAt: Date.now() + CACHE_TTL_MS });
+    return isMember;
+  } catch (err) {
+    console.error('[Auth] member fetch error:', err.message);
+    return undefined;
+  }
+}
+
+// Like requireRole, but also admits community members (role 'member').
+// Used by the member-facing endpoints (server status, timezone submission).
+// Staff tiers keep their real tier in req.userRole.
+function requireMember() {
+  return async (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
+    try {
+      const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
+      const fresh = await getUserRole(decoded.sub);
+      if (fresh) {
+        req.userRole = fresh;
+        req.userId = decoded.sub;
+        return next();
+      }
+      if (fresh === undefined && decoded.role && decoded.role !== 'member') {
+        // Discord unreachable — fall back to the staff claim in the JWT
+        // (same behaviour as requireRole).
+        req.userRole = decoded.role;
+        req.userId = decoded.sub;
+        return next();
+      }
+      const isMember = await getIsMember(decoded.sub);
+      if (isMember) {
+        req.userRole = 'member';
+        req.userId = decoded.sub;
+        return next();
+      }
+      return res.status(403).json({ error: 'Members only' });
+    } catch {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+  };
+}
+
+module.exports = { requireRole, requireMember, getIsMember, MEMBER_ROLE_ID, TEAM_ROLES, ROLE_TO_TEAM, getUserRole, getRoleFromMember };

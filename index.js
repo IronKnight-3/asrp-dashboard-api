@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const crypto = require('crypto');
-const { requireRole, getUserRole, getRoleFromMember } = require('./middleware/auth');
+const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember } = require('./middleware/auth');
 const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole } = require('./utils/discord');
 const C = require('./utils/components');
 require('dotenv').config();
@@ -177,8 +177,12 @@ app.get('/api/me/role', async (req, res) => {
   if (!meRes.ok) return res.status(401).json({ error: 'Invalid token' });
   const me = await meRes.json();
   const role = await getUserRole(me.id);
-  if (!role) return res.status(403).json({ error: 'Not staff', discordId: me.id });
-  res.json({ role, discordId: me.id, username: me.username });
+  if (role) return res.json({ role, isMember: true, discordId: me.id, username: me.username });
+  // Community member (in the guild — and holding the member role when one is
+  // configured) but not staff: they get the member-facing site only.
+  const isMember = await getIsMember(me.id);
+  if (isMember) return res.json({ role: 'member', isMember: true, discordId: me.id, username: me.username });
+  return res.status(403).json({ error: 'Not a member', isMember: false, discordId: me.id });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -199,7 +203,7 @@ app.get('/api/me/preferences', async (req, res) => {
   const me = await getBearerDiscordUser(req);
   if (!me) return res.status(401).json({ error: 'No token' });
   const role = await getUserRole(me.id);
-  if (!role) return res.status(403).json({ error: 'Not staff' });
+  if (!role && !(await getIsMember(me.id))) return res.status(403).json({ error: 'Not a member' });
   const pref = await UserPreference.findOne({ discordId: me.id }).lean().catch(() => null);
   res.json(pref || { discordId: me.id, timezone: null, preferredName: '', afkDefault: '', activeStart: 10, activeEnd: 22 });
 });
@@ -208,7 +212,7 @@ app.put('/api/me/preferences', async (req, res) => {
   const me = await getBearerDiscordUser(req);
   if (!me) return res.status(401).json({ error: 'No token' });
   const role = await getUserRole(me.id);
-  if (!role) return res.status(403).json({ error: 'Not staff' });
+  if (!role && !(await getIsMember(me.id))) return res.status(403).json({ error: 'Not a member' });
   const { timezone, preferredName, afkDefault, activeStart, activeEnd } = req.body || {};
   const update = { discordUsername: me.username, updatedAt: new Date() };
   if (timezone !== undefined) {
@@ -236,10 +240,38 @@ app.post('/api/auth/exchange', async (req, res) => {
     const meRes = await fetch(`${DISCORD_API}/users/@me`, { headers: { Authorization: `Bearer ${accessToken}` } });
     if (!meRes.ok) return res.status(401).json({ error: 'Invalid Discord token' });
     const me = await meRes.json();
-    const role = await getUserRole(me.id);
-    if (!role) return res.status(403).json({ error: 'Not staff' });
+    let role = await getUserRole(me.id);
+    if (!role && (await getIsMember(me.id))) role = 'member';
+    if (!role) return res.status(403).json({ error: 'Not a member' });
     const token = require('jsonwebtoken').sign({ sub: me.id, role }, process.env.JWT_SECRET, { expiresIn: '7d' });
     res.json({ token, role, discordId: me.id });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── MEMBER-FACING (public /play page) ───
+// Sanitized ER:LC status for community members: online/offline, player
+// count, queue, staff in-game/on-duty, join code + quick-join link. No
+// player lists or staff identities.
+app.get('/api/member/server-status', requireMember(), async (req, res) => {
+  try {
+    let erlc = { isOnline: false, players: 0, maxPlayers: 40, queue: 0, staff: 0, joinCode: null };
+    try { erlc = await fetchErlcStatus(); } catch (e) { console.error('[member/status] ERLC:', e.message); }
+    const [staffOnDuty, staffOnBreak] = await Promise.all([
+      Shift.countDocuments({ guildId: GUILD_ID, status: 'active' }).catch(() => 0),
+      Shift.countDocuments({ guildId: GUILD_ID, status: 'break' }).catch(() => 0),
+    ]);
+    res.json({
+      isOnline: !!erlc.isOnline,
+      players: erlc.players ?? 0,
+      maxPlayers: erlc.maxPlayers || 40,
+      queue: erlc.queue ?? 0,
+      staffInGame: erlc.staff ?? 0,
+      staffOnDuty,
+      staffOnBreak,
+      joinCode: erlc.joinCode && erlc.joinCode !== 'N/A' ? erlc.joinCode : null,
+      joinUrl: JOIN_URL,
+      checkedAt: new Date().toISOString(),
+    });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -661,6 +693,12 @@ app.get('/api/management/session-insights', requireRole(MGMT_ROLES), async (req,
       }))
       .sort((a, b) => a.username.localeCompare(b.username));
 
+    // Label each row staff vs community member (member timezones submitted
+    // from the /play page are included in the same calculation).
+    const kinds = await Promise.all(staffRows.map(async (s) => ((await getUserRole(s.discordId).catch(() => null)) ? 'staff' : 'member')));
+    staffRows.forEach((s, i) => { s.kind = kinds[i]; });
+    const staffCount = kinds.filter((k) => k === 'staff').length;
+
     const hourlyCounts = Array.from({ length: 24 }, (_, h) => {
       const ref = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), h));
       return staffRows.filter((s) => withinActiveWindow(localHourInTz(ref, s.timezone), s.activeStart, s.activeEnd)).length;
@@ -701,7 +739,7 @@ app.get('/api/management/session-insights', requireRole(MGMT_ROLES), async (req,
       activeVote: activeVote ? { voters: activeVote.voters || [], requiredVotes: activeVote.requiredVotes || null, createdAt: activeVote.createdAt || null } : null,
       recentBotVotes: recentVoteCount,
       shiftActivity: { byDay: [...byDayMap.values()], last7DaysMinutes: last7Minutes, last7DaysShifts: last7Shifts, onDutyNow },
-      timezone: { total: staffRows.length, hourlyCounts, bestWindow, byTimezone, staff: staffRows },
+      timezone: { total: staffRows.length, staffCount, memberCount: staffRows.length - staffCount, hourlyCounts, bestWindow, byTimezone, staff: staffRows },
     });
   } catch (err) {
     console.error('[session-insights]', err.message);
