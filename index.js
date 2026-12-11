@@ -750,6 +750,127 @@ app.patch('/api/management/shifts/:id', requireRole(MGMT_ROLES), async (req, res
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── ADMINISTRATION (Ownership only) ───
+async function countStaffTiers() {
+  const tally = (list) => {
+    const counts = {};
+    for (const s of list) counts[s.role] = (counts[s.role] || 0) + 1;
+    return counts;
+  };
+  if (Array.isArray(staffCache.data)) return tally(staffCache.data);
+  // Cold cache: page through guild members exactly like GET /api/management/staff
+  // (and warm that cache while we're at it).
+  const all = [];
+  let after = '0';
+  for (let i = 0; i < 10; i++) {
+    const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/members?limit=1000&after=${after}`, {
+      headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` },
+    });
+    if (!r.ok) break;
+    const batch = await r.json();
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    all.push(...batch);
+    if (batch.length < 1000) break;
+    after = batch[batch.length - 1].user.id;
+  }
+  const staff = [];
+  for (const m of all) {
+    if (m.user.bot) continue;
+    const role = getRoleFromMember(m);
+    if (!role) continue;
+    staff.push({ discordId: m.user.id, username: m.user.global_name || m.user.username, avatar: m.user.avatar, role, joinedAt: m.joined_at });
+  }
+  staff.sort((a, b) => a.username.localeCompare(b.username));
+  staffCache = { data: staff, fetchedAt: Date.now() };
+  return tally(staff);
+}
+
+app.get('/api/admin/overview', requireRole(['ownership']), async (req, res) => {
+  try {
+    const [counts, staffTiers] = await Promise.all([
+      Promise.all([
+        Shift.countDocuments({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }),
+        Ticket.countDocuments({ guildId: GUILD_ID, status: { $in: ['open', 'claimed', 'pending'] } }),
+        StaffInfraction.countDocuments({ guildId: GUILD_ID, status: 'active' }),
+        LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }),
+        ErlcPunishment.countDocuments({ guildId: GUILD_ID, type: 'bolo', status: 'pending' }),
+      ]),
+      countStaffTiers().catch(() => ({})),
+    ]);
+    const [activeShifts, openTickets, activeInfractions, pendingLOA, pendingBOLO] = counts;
+
+    let guild = null;
+    try {
+      const gRes = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}?with_counts=true`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+      if (gRes.ok) {
+        const g = await gRes.json();
+        guild = {
+          name: g.name || 'Unknown',
+          icon: g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=128` : null,
+          memberCount: g.approximate_member_count ?? 0,
+          onlineCount: g.approximate_presence_count ?? 0,
+        };
+      }
+    } catch (e) { console.error('[admin/overview] guild:', e.message); }
+
+    let bot = null;
+    try {
+      const bRes = await fetch(`${DISCORD_API}/users/@me`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+      if (bRes.ok) { const b = await bRes.json(); bot = { username: b.username, id: b.id }; }
+    } catch (e) { console.error('[admin/overview] bot:', e.message); }
+
+    res.json({
+      guild,
+      bot,
+      system: {
+        uptimeSec: Math.floor(process.uptime()),
+        memoryMB: Math.round(process.memoryUsage().rss / 1048576),
+        node: process.version,
+        mongo: mongoose.connection.readyState === 1 ? 'connected' : `state ${mongoose.connection.readyState}`,
+      },
+      counts: { activeShifts, openTickets, activeInfractions, pendingLOA, pendingBOLO },
+      staffTiers,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/admin/shifts/end-all', requireRole(['ownership']), async (req, res) => {
+  try {
+    const shifts = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } });
+    const now = new Date();
+    let ended = 0;
+    for (const shift of shifts) {
+      if (shift.status === 'break' && shift.breakStartedAt) {
+        shift.totalBreakMs = (shift.totalBreakMs || 0) + (now.getTime() - new Date(shift.breakStartedAt).getTime());
+      }
+      shift.status = 'ended';
+      shift.endedAt = now;
+      shift.durationMs = Math.max(0, (shift.startedAt ? (now.getTime() - new Date(shift.startedAt).getTime()) : 0) - (shift.totalBreakMs || 0));
+      shift.source = 'admin_force_end';
+      shift.adjustedBy = req.userId;
+      shift.adjustedReason = 'Ended all shifts via Administration panel';
+      await shift.save();
+      await removeRole(shift.discordId, ROLES.ON_DUTY, 'All shifts ended by Ownership').catch(() => {});
+      await removeRole(shift.discordId, ROLES.ON_BREAK, 'All shifts ended by Ownership').catch(() => {});
+      ended++;
+    }
+    if (ended > 0) {
+      await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(req.userId, 'end', [`> **All active shifts were ended by Ownership** (${ended} shift${ended === 1 ? '' : 's'})`])] });
+    }
+    await writeAudit(req.userId, 'shift.end_all', 'shift', 'all', { ended });
+    res.json({ success: true, ended });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/admin/cache/clear', requireRole(['ownership']), async (req, res) => {
+  try {
+    staffCache = { data: null, fetchedAt: 0 };
+    try { guildRolesCache = { data: null, fetchedAt: 0 }; } catch (e) { /* defined below; always set by the time this runs */ }
+    await writeAudit(req.userId, 'cache.clear', 'system', 'api', {});
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── MANAGEMENT OVERVIEW ───
 app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) => {
   try {
