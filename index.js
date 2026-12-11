@@ -2532,15 +2532,98 @@ async function _bannerUsable(url) {
 async function _findBannerInChannel(filename) {
   const ch = process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205';
   try {
-    const msgs = await discordRest('GET', '/channels/' + ch + '/messages?limit=50');
-    if (!Array.isArray(msgs)) return null;
-    for (const m of msgs) {
-      for (const att of (m.attachments || [])) {
-        if (att.filename === filename) return att.proxy_url || att.url || null;
+    // Page backwards through the banner channel — the original uploads
+    // can be hundreds of messages deep, well past a single limit=50 fetch.
+    let before = '';
+    for (let page = 0; page < 8; page++) {
+      const msgs = await discordRest('GET', '/channels/' + ch + '/messages?limit=100' + (before ? '&before=' + before : ''));
+      if (!Array.isArray(msgs) || !msgs.length) break;
+      for (const m of msgs) {
+        for (const att of (m.attachments || [])) {
+          if ((att.filename || att.name) === filename && (att.url || att.proxy_url)) return att.url || att.proxy_url;
+        }
       }
+      before = msgs[msgs.length - 1].id;
     }
   } catch {}
   return null;
+}
+// ── Banner file uploads (the durable fix for “banners not existing”) ──────
+// Signed CDN URLs expire and Discord sometimes can't fetch external image
+// hosts, so instead of embedding a URL we download each banner ONCE from
+// the banner-upload channel (server-side, automatic — no manual imgbb
+// uploads) and attach the file to the outgoing Discord message, with the
+// media gallery pointing at attachment://<filename>. Discord then serves
+// the image from its own storage forever, exactly like the bot's ticket
+// panels that upload local banner files.
+const BANNER_FILE_NAMES = ['Arkansas-infraction.png', 'Arkansas-footer.png', 'Arkansas-promotions.png', 'Arkansas-results.png', 'Arkansas-application.png', 'Arkansas_Banner11.png'];
+const _bannerFileCache = new Map();
+async function fetchBannerFile(filename) {
+  if (_bannerFileCache.has(filename)) return _bannerFileCache.get(filename);
+  const url = await _findBannerInChannel(filename).catch(() => null);
+  if (!url) return null;
+  const r = await fetch(url).catch(() => null);
+  if (!r || !r.ok) return null;
+  const buffer = Buffer.from(await r.arrayBuffer());
+  if (!buffer.length) return null;
+  _bannerFileCache.set(filename, buffer);
+  return buffer;
+}
+// Deep-clone components, rewrite known banner media URLs to
+// attachment://<filename>, and collect the files to upload with the send.
+// Unknown media (e.g. infraction evidence) is left untouched.
+async function prepareBannerFiles(components) {
+  const cloned = JSON.parse(JSON.stringify(components));
+  const files = [];
+  const seen = new Set();
+  async function walk(node) {
+    if (Array.isArray(node)) { for (const n of node) await walk(n); return; }
+    if (node && typeof node === 'object') {
+      // Media gallery: rewrite known banners to attached files; drop a
+      // gallery item whose banner we could NOT fetch from the channel
+      // when its URL is a signed CDN link (expired = whole message
+      // rejected), keeping non-expiring fallback URLs (imgbb/env) as-is.
+      if (node.type === 12 && Array.isArray(node.items)) {
+        const kept = [];
+        for (const item of node.items) {
+          const url = item.media?.url;
+          let fn = null;
+          try { fn = typeof url === 'string' ? decodeURIComponent(new URL(url).pathname.split('/').pop()) : null; } catch {}
+          if (fn && BANNER_FILE_NAMES.includes(fn)) {
+            const buffer = await fetchBannerFile(fn).catch(() => null);
+            if (buffer) {
+              item.media.url = `attachment://${fn}`;
+              if (!seen.has(fn)) { seen.add(fn); files.push({ name: fn, buffer }); }
+              kept.push(item);
+            } else if (!String(url).includes('cdn.discordapp.com')) kept.push(item);
+          } else kept.push(item);
+        }
+        node.items = kept;
+        return;
+      }
+      const url = node.media?.url;
+      if (typeof url === 'string') {
+        let fn = null;
+        try { fn = decodeURIComponent(new URL(url).pathname.split('/').pop()); } catch {}
+        if (fn && BANNER_FILE_NAMES.includes(fn)) {
+          const buffer = await fetchBannerFile(fn).catch(() => null);
+          if (buffer) {
+            node.media.url = `attachment://${fn}`;
+            if (!seen.has(fn)) { seen.add(fn); files.push({ name: fn, buffer }); }
+          }
+        }
+      }
+      for (const v of Object.values(node)) await walk(v);
+    }
+  }
+  await walk(cloned);
+  // Remove any galleries left empty by dropped banners.
+  const prune = (node) => {
+    if (Array.isArray(node)) return node.filter(n => !(n && typeof n === 'object' && n.type === 12 && Array.isArray(n.items) && !n.items.length)).map(prune);
+    if (node && typeof node === 'object') { const out = {}; for (const [k, v] of Object.entries(node)) out[k] = prune(v); return out; }
+    return node;
+  };
+  return { components: prune(cloned), files };
 }
 async function infractionBanners() {
   if (_infractionBannerCache.top !== null && Date.now() - _infractionBannerCache.at < 3600e3) return { top: _infractionBannerCache.top, bottom: _infractionBannerCache.bottom };
@@ -2787,13 +2870,15 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     const banners = await infractionBanners().catch(() => ({ top: null, bottom: null }));
     const announcementContainer = buildInfractionAnnouncement(doc.toObject(), avatarUrl, banners);
     try {
-      let ann = await sendChannelMessage(CH.INFRACTION, { components: [announcementContainer], mentionUsers: [doc.userId] });
+      const _annPrep = await prepareBannerFiles([announcementContainer]);
+      let ann = await sendChannelMessage(CH.INFRACTION, { components: _annPrep.components, files: _annPrep.files, mentionUsers: [doc.userId] });
       if (!ann) ann = await sendChannelMessage(CH.INFRACTION, { components: stripMediaGalleries([announcementContainer]), mentionUsers: [doc.userId] });
       if (!ann) deliveryErrors.push('announcement');
       if (ann) { delivered.announcement = true; updates.announcementChannelId = CH.INFRACTION; updates.announcementMessageId = ann.id; }
     } catch (e) { console.error('[Infractions] announcement failed:', e.message); }
     try {
-      let dm = await sendDM(doc.userId, { components: [announcementContainer] });
+      const _dmPrep = await prepareBannerFiles([announcementContainer]);
+      let dm = await sendDM(doc.userId, { components: _dmPrep.components, files: _dmPrep.files });
       if (!dm) dm = await sendDM(doc.userId, { components: stripMediaGalleries([announcementContainer]) });
       if (!dm) deliveryErrors.push('dm');
       if (dm) { delivered.dm = true; updates.dmDelivered = true; }
@@ -2801,8 +2886,10 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     try {
       const plain = { ...doc.toObject(), ...updates };
       const announcementUrl = updates.announcementMessageId ? infractionMessageUrl(CH.INFRACTION, updates.announcementMessageId) : null;
-      let logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: [buildInfractionLog(plain, announcementUrl, banners)] });
-      if (!logMsg) logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: stripMediaGalleries([buildInfractionLog(plain, announcementUrl, banners)]) });
+      const _logContainer = buildInfractionLog(plain, announcementUrl, banners);
+      const _logPrep = await prepareBannerFiles([_logContainer]);
+      let logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: _logPrep.components, files: _logPrep.files });
+      if (!logMsg) logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: stripMediaGalleries([_logContainer]) });
       if (!logMsg) deliveryErrors.push('log');
       if (logMsg) { delivered.log = true; updates.logChannelId = CH.INFRACTION_LOG; updates.logMessageId = logMsg.id; }
     } catch (e) { console.error('[Infractions] log failed:', e.message); }
@@ -3032,7 +3119,8 @@ app.post('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res)
     let announced = false;
     const deliveryErrors = [];
     try {
-      let msg = await sendChannelMessage(CH.PROMOTION, { components: [container], mentionUsers: [doc.discordId, doc.promotedById] });
+      const _promoPrep = await prepareBannerFiles([container]);
+      let msg = await sendChannelMessage(CH.PROMOTION, { components: _promoPrep.components, files: _promoPrep.files, mentionUsers: [doc.discordId, doc.promotedById] });
       if (!msg) msg = await sendChannelMessage(CH.PROMOTION, { components: stripMediaGalleries([container]), mentionUsers: [doc.discordId, doc.promotedById] });
       if (!msg) msg = await sendChannelMessage(CH.PROMOTION, { components: [container] });
       if (msg) {
@@ -3042,7 +3130,7 @@ app.post('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res)
     } catch (e) { console.error('[Promotions] announcement failed:', e.message); deliveryErrors.push('announcement'); }
     let dmDelivered = false;
     try {
-      let dm = await sendDM(doc.discordId, { components: [container] });
+      let dm = await sendDM(doc.discordId, { components: _promoPrep.components, files: _promoPrep.files });
       if (!dm) dm = await sendDM(doc.discordId, { components: stripMediaGalleries([container]) });
       dmDelivered = !!dm;
       if (!dm) deliveryErrors.push('dm');
@@ -3206,15 +3294,8 @@ async function requireHighRank(req, res, next) {
 async function usableBannerUrl(url, filename) {
   if (!url) return null;
   try { const r = await fetch(url, { headers: { Range: 'bytes=0-0' } }); if (r.ok) return url; } catch {}
-  try {
-    const chId = process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205';
-    const msgs = await discordRest('GET', `/channels/${chId}/messages?limit=50`).catch(() => null);
-    for (const m of msgs || []) {
-      const att = (m.attachments || []).find((a) => a.name === filename);
-      if (att?.url) return att.url;
-    }
-  } catch {}
-  return null;
+  const found = await _findBannerInChannel(filename).catch(() => null);
+  return found || null;
 }
 const galleryComp = (url) => (url ? [{ type: 12, items: [{ media: { url } }] }] : []);
 const sepComp = (spacing = 1) => ({ type: 14, divider: true, spacing });
@@ -3317,6 +3398,7 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
     const container = {
       type: 17,
       components: [
+        { type: 12, items: [{ media: { url: 'https://cdn.discordapp.com/attachments/1459609025254527205/1579513889849221170/Arkansas_Banner11.png?ex=6b181c71&is=6b16caf1&hm=ed872ce1880381daf6b19b5effff6acc8c2d61e9f5de4846a15e6327cbcd97f7' } }] },
         { type: 10, content: `##  <:Arkansas_Logo:1576645425304183095>  AKSRP Player report\n-# CC: <@&1459609014873620795> \nNew player report submitted:\n- Submitted by: <@${req.userId}>\n\n### Report: \n- Reported user: ${player}\n- Roblox account: [${player}](${robloxProfile}) \n- Reported for: **${rule}**\n- Description: ${desc}\n- Proof: ||${evidence || 'None provided'}|| \n-# Submitted via the web dashboard` },
         sepComp(1),
         { type: 1, components: [
@@ -3324,12 +3406,126 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
           { type: 2, custom_id: `report_deny_${report._id}`, label: 'Deny report', emoji: { id: '1482372774684000306', name: 'xmark', animated: true }, style: 4 },
           { type: 2, custom_id: `report_ticket_${report._id}`, label: 'Open a ticket with submitter', emoji: { id: '1509567078250582056', name: 'shield' }, style: 2 },
         ] },
+        sepComp(1),
+        { type: 12, items: [{ media: { url: 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b17fec3&is=6b16ad43&hm=509c5b94e9fedb98c6a34a648821522d8616432d3594c51fc35b3616a5960dc7' } }] },
       ],
     };
-    const sent = await sendChannelMessage(REPORT_LOG_CHANNEL_ID_API, { components: [container], mentionRoles: ['1459609014873620795'] }).catch(() => null);
+    const _reportPrep = await prepareBannerFiles([container]);
+    const sent = await sendChannelMessage(REPORT_LOG_CHANNEL_ID_API, { components: _reportPrep.components, files: _reportPrep.files, mentionRoles: ['1459609014873620795'] }).catch(() => null);
     if (sent?.id) { report.staffMessageId = sent.id; await report.save().catch(() => null); }
     await writeAudit(req.userId, 'report.create', 'playerReport', String(report._id), { player, rule });
     res.status(201).json({ success: true, reportId: String(report._id), posted: !!sent?.id });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── STAFF PANEL: PLAYER REPORTS (mirrors bot report approve/deny modals) ───
+// Decisions here do everything the Discord buttons do: run the ER:LC
+// punishment, DM the submitter, and flip the Discord report card to its
+// resolved state (buttons removed). The claim is atomic so a report can
+// never be decided twice from web + Discord at the same time.
+function playerReportResolvedContainer(report, reviewerId, approved, punishmentType, reason) {
+  const content = approved
+    ? `### <a:checkmark:1482036290022015014> Report Approved\nApproved by <@${reviewerId}>.\nPunishment: **${String(punishmentType || '').toUpperCase()}**\nReason: ${reason}`
+    : `### <a:xmark:1482372774684000306> Report Denied\nDenied by <@${reviewerId}>.\nReason: ${reason}`;
+  return { type: 17, components: [{ type: 10, content }] };
+}
+async function updatePlayerReportCard(report, reviewerId, approved, punishmentType, reason) {
+  try {
+    let messageId = report.staffMessageId || null;
+    if (!messageId) {
+      const msgs = await fetchChannelMessages(REPORT_LOG_CHANNEL_ID_API, 100).catch(() => []);
+      const hit = (Array.isArray(msgs) ? msgs : []).find(m => JSON.stringify(m.components || []).includes(String(report._id)));
+      if (hit) messageId = hit.id;
+    }
+    if (!messageId) return false;
+    const edited = await editChannelMessage(REPORT_LOG_CHANNEL_ID_API, messageId, { components: [playerReportResolvedContainer(report, reviewerId, approved, punishmentType, reason)] });
+    return !!edited;
+  } catch (e) { console.error('[PlayerReports] card update failed:', e.message); return false; }
+}
+async function executeReportPunishment(req, report, type, reason) {
+  const robloxUsername = report.reportedRobloxName;
+  const robloxId = report.reportedRobloxId && report.reportedRobloxId !== 'Unknown' ? report.reportedRobloxId : null;
+  if (type === 'kick' || type === 'ban') {
+    const ok = await sendErlcCommand(`:${type} ${robloxUsername} ${reason}`);
+    if (!ok) throw new Error(`ER:LC rejected the ${type}. Check the ERLC API key.`);
+  }
+  if (type === 'bolo') {
+    const existing = await ErlcPunishment.findOne({ guildId: GUILD_ID, type: 'bolo', status: 'pending', robloxUsername: new RegExp(`^${escapeRegExp(robloxUsername)}$`, 'i') });
+    if (existing) throw new Error(`A BOLO for ${robloxUsername} is already pending (${existing.punishmentId}).`);
+  }
+  const doc = await ErlcPunishment.create({
+    punishmentId: genPunishmentId(type), guildId: GUILD_ID, type, robloxUsername, robloxId, reason,
+    loggedByUsername: 'Dashboard', loggedById: req.userId, status: type === 'bolo' ? 'pending' : 'active', timestamp: new Date(),
+  });
+  await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(doc)] }).catch(() => null);
+  if (type === 'bolo') {
+    const reviewMsg = await sendChannelMessage(CH.BOLO_LOG, { components: [C.boloApprovalContainer(doc, ROLES.BOLO_APPROVER)] }).catch(() => null);
+    if (reviewMsg?.id) await ErlcPunishment.updateOne({ _id: doc._id }, { $set: { boloReviewChannelId: CH.BOLO_LOG, boloReviewMessageId: reviewMsg.id } }).catch(() => null);
+  }
+  if (type === 'warning') await sendInGamePm(robloxUsername, `You have been warned. Reason: ${reason}. Case ID: ${doc.punishmentId}.`).catch(() => null);
+  return doc;
+}
+app.get('/api/staff/player-reports', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const docs = await PlayerReport.find({ guildId: GUILD_ID, status: 'pending' }).sort({ createdAt: -1 }).limit(50).lean();
+    const cache = new Map();
+    const reports = [];
+    for (const d of docs) {
+      reports.push({
+        _id: String(d._id), reportedRobloxName: d.reportedRobloxName || 'Unknown',
+        reportedRobloxId: d.reportedRobloxId || null, reason: d.reason || '', evidence: d.evidence || '',
+        submitterId: d.submitterId, submitterName: await discordUsername(d.submitterId, cache).catch(() => null),
+        status: d.status, createdAt: d.createdAt || null,
+      });
+    }
+    res.json({ reports });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+async function claimPlayerReport(req, res, decision, extra) {
+  const claimed = await PlayerReport.findOneAndUpdate(
+    { _id: req.params.id, guildId: GUILD_ID, status: 'pending' },
+    { $set: { status: decision, reviewedById: req.userId, reviewedAt: new Date(), ...extra } },
+    { new: true },
+  );
+  if (claimed) return claimed;
+  const existing = await PlayerReport.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+  if (!existing) { res.status(404).json({ error: 'Report not found.' }); return null; }
+  const who = existing.reviewedById ? ` by <@${existing.reviewedById}>` : '';
+  res.status(409).json({ error: `This report was already ${existing.status}${who}.` });
+  return null;
+}
+app.post('/api/staff/player-reports/:id/approve', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    let type = String(req.body?.punishmentType || '').trim().toLowerCase();
+    if (type === 'warn') type = 'warning';
+    const reason = String(req.body?.reason || '').trim().slice(0, 1500);
+    if (!['warning', 'kick', 'ban', 'bolo'].includes(type)) return res.status(400).json({ error: 'Punishment must be Warning, Kick, Ban, or BOLO.' });
+    if (!reason) return res.status(400).json({ error: 'A reason is required.' });
+    if (type === 'ban' && !BAN_ROLES.includes(req.userRole)) return res.status(403).json({ error: 'Only Administration+ can approve a report with a ban.' });
+    const report = await claimPlayerReport(req, res, 'approved', { punishmentType: type, reviewReason: reason });
+    if (!report) return;
+    let doc = null;
+    try { doc = await executeReportPunishment(req, report, type, reason); }
+    catch (e) {
+      await PlayerReport.updateOne({ _id: report._id }, { $set: { status: 'pending', reviewedById: null, reviewedAt: null, punishmentType: null, reviewReason: null } }).catch(() => null);
+      return res.status(502).json({ error: e.message });
+    }
+    await sendDM(report.submitterId, { components: [C.container(C.text(`<a:checkmark:1482036290022015014> **Report Approved**\nYour report against **${report.reportedRobloxName}** has been approved and action has been taken.\n> **Punishment:** ${type.toUpperCase()}\n> **Reason:** ${reason}`))] }).catch(() => null);
+    const cardUpdated = await updatePlayerReportCard(report, req.userId, true, type, reason);
+    await writeAudit(req.userId, 'report.approve', 'playerReport', String(report._id), { punishmentType: type, reason, punishmentId: doc?.punishmentId || null });
+    res.json({ success: true, report, punishment: doc, cardUpdated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/staff/player-reports/:id/deny', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim().slice(0, 1500);
+    if (!reason) return res.status(400).json({ error: 'A reason is required.' });
+    const report = await claimPlayerReport(req, res, 'denied', { reviewReason: reason });
+    if (!report) return;
+    await sendDM(report.submitterId, { components: [C.container(C.text(`<a:xmark:1482372774684000306> **Report Denied**\nYour report against **${report.reportedRobloxName}** has been reviewed and denied.\n> **Reason:** ${reason}`))] }).catch(() => null);
+    const cardUpdated = await updatePlayerReportCard(report, req.userId, false, null, reason);
+    await writeAudit(req.userId, 'report.deny', 'playerReport', String(report._id), { reason });
+    res.json({ success: true, report, cardUpdated });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -3465,7 +3661,8 @@ app.post('/api/highranks/applications/:id/decide', requireRole(STAFF_ROLES), req
         await discordRest('PATCH', `/guilds/${GUILD_ID}/members/${claimed.applicantId}`, { roles: [...new Set([...(member.roles || []), ...assignable])] });
       }
       const resultContainer = await buildApplicationResultContainerApi({ approved, applicantId: claimed.applicantId, reviewerId: req.userId, typeLabel: typeInfo.label });
-      const posted = await sendChannelMessage(APPLICATION_RESULT_CHANNEL_ID, { components: [resultContainer], mentionUsers: [...new Set([claimed.applicantId, req.userId])] }).catch(() => null);
+      const _resultPrep = await prepareBannerFiles([resultContainer]);
+      const posted = await sendChannelMessage(APPLICATION_RESULT_CHANNEL_ID, { components: _resultPrep.components, files: _resultPrep.files, mentionUsers: [...new Set([claimed.applicantId, req.userId])] }).catch(() => null);
       if (!posted?.id) throw new Error(`Application results channel ${APPLICATION_RESULT_CHANNEL_ID} is unavailable.`);
       const guildName = (await discordRest('GET', `/guilds/${GUILD_ID}`).catch(() => null))?.name || 'AKSRP';
       const text = approved
