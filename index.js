@@ -1868,11 +1868,55 @@ function appealContainer(appeal) {
   if (appeal.status !== 'pending') {
     lines.push('', `**Reviewed by:** <@${appeal.reviewedBy}>`);
     if (appeal.reviewNote) lines.push(`**Review note:** ${appeal.reviewNote}`);
+  } else {
+    lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may approve or deny this appeal.`);
   }
   const parts = [C.text(lines.join('\n').slice(0, 3900))];
+  if (appeal.status === 'pending') {
+    parts.push(C.actionRow(
+      C.button({ customId: `appeal_approve_${appeal._id}`, label: 'Approve Appeal', style: C.BTN_STYLE.SUCCESS }),
+      C.button({ customId: `appeal_deny_${appeal._id}`, label: 'Deny Appeal', style: C.BTN_STYLE.DANGER }),
+    ));
+  }
   const reviewUrl = sitePageUrl('/discord-staff');
   if (reviewUrl) parts.push(C.actionRow(C.button({ label: 'Review on the dashboard', style: C.BTN_STYLE.LINK, url: reviewUrl })));
   return C.container(...parts);
+}
+
+// Eligibility gate: only real cases can be appealed. Ban appeals need an
+// actual ban on record (a Discord ban entry, a ban ModCase with no later
+// unban, or an active ER:LC ban for the Roblox name given); kick appeals
+// need a kick on record; blacklist appeals need an active blacklist
+// entry. 'Other' stays open for general help requests.
+async function appealEligibility(discordId, type, robloxUsername) {
+  if (type === 'ban') {
+    try {
+      const b = await discordRest('GET', `/guilds/${GUILD_ID}/bans/${discordId}`);
+      if (b?.user) return { ok: true };
+    } catch {}
+    const latest = await ModCase.findOne({ userId: discordId }).sort({ timestamp: -1 }).lean().catch(() => null);
+    if (latest && ['ban', 'ban-request'].includes(latest.action)) return { ok: true };
+    const name = String(robloxUsername || '').trim();
+    if (name) {
+      const erlcBan = await ErlcPunishment.findOne({
+        guildId: GUILD_ID, type: 'ban', status: 'active',
+        robloxUsername: new RegExp(`^${escapeRegExp(name)}$`, 'i'),
+      }).lean().catch(() => null);
+      if (erlcBan) return { ok: true };
+    }
+    return { ok: false, error: "We couldn't find an active ban for your account, so a ban appeal isn't available. If you think that's a mistake, choose 'Something else' below and explain — Discord Staff will look into it." };
+  }
+  if (type === 'kick') {
+    const k = await ModCase.findOne({ userId: discordId, action: 'kick' }).lean().catch(() => null);
+    if (k) return { ok: true };
+    return { ok: false, error: "We couldn't find a kick on record for your account, so a kick appeal isn't available. If something else happened, choose 'Something else' below." };
+  }
+  if (type === 'ticket_blacklist') {
+    const bl = await TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId: discordId }, { discordId }] }).lean().catch(() => null);
+    if (bl) return { ok: true };
+    return { ok: false, error: "You're not currently on the ticket blacklist, so that appeal type isn't available. If you need help with something else, choose 'Something else' below." };
+  }
+  return { ok: true };
 }
 
 // What the appeals form shows the appellant about themselves before they
@@ -1883,9 +1927,12 @@ app.get('/api/appeals/context', async (req, res) => {
   try {
     const discordId = getJwtDiscordId(req);
     if (!discordId) return res.status(401).json({ error: 'Sign in with Discord first.' });
-    const [me, latestCase] = await Promise.all([
+    const [me, latestCase, banEligibility, kickEligibility, blacklistEligibility] = await Promise.all([
       fetchDiscordUserById(discordId),
       getLatestModCase(discordId, 'ban').catch(() => null),
+      appealEligibility(discordId, 'ban').catch(() => ({ ok: true })),
+      appealEligibility(discordId, 'kick').catch(() => ({ ok: true })),
+      appealEligibility(discordId, 'ticket_blacklist').catch(() => ({ ok: true })),
     ]);
     const created = snowflakeCreatedAt(discordId);
     res.json({
@@ -1894,6 +1941,7 @@ app.get('/api/appeals/context', async (req, res) => {
       avatar: me?.avatar || null,
       accountCreatedAt: created ? created.toISOString() : null,
       latestCase,
+      eligibility: { ban: banEligibility.ok !== false, kick: kickEligibility.ok !== false, ticket_blacklist: blacklistEligibility.ok !== false },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1928,6 +1976,9 @@ app.post('/api/appeals', async (req, res) => {
       }
     }
 
+    const eligibility = await appealEligibility(discordId, type, robloxUsername);
+    if (!eligibility.ok) return res.status(400).json({ error: eligibility.error });
+
     const latestModCase = await getLatestModCase(discordId, type).catch(() => null);
     let blacklistSnapshot = null;
     if (type === 'ticket_blacklist') {
@@ -1954,7 +2005,7 @@ app.post('/api/appeals', async (req, res) => {
       createdAt: new Date(),
     });
     try {
-      const msg = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [appealContainer(appeal.toObject())] });
+      const msg = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [appealContainer(appeal.toObject())], mentionRoles: APPEAL_REVIEWER_ROLE_IDS });
       if (msg) { appeal.logMessageId = msg.id; await appeal.save(); }
     } catch (e) { console.error('[Appeals] log post failed:', e.message); }
     await writeAudit(discordId, 'appeal.create', 'appeal', String(appeal._id), { type });
