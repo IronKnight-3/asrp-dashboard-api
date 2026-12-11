@@ -1863,7 +1863,7 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
 // Administration → Partnerships tracker. Rows come from the bot's
 // Partnership collection (written by /partner when an ad is posted); old
 // rows may have guildId null because the bot schema defaults it that way.
-app.get('/api/admin/partnerships', requireOwnership, async (req, res) => {
+app.get('/api/admin/partnerships', requireRole(['ownership']), async (req, res) => {
   try {
     const rows = await Partnership.find({ $or: [{ guildId: GUILD_ID }, { guildId: null }] })
       .sort({ createdAt: -1 })
@@ -1897,7 +1897,7 @@ app.get('/api/admin/partnerships', requireOwnership, async (req, res) => {
 
 // Administration → Tickets: every ticket (full browser, unlike the
 // management tab which only sees the recent open/claimed ones).
-app.get('/api/admin/tickets/all', requireOwnership, async (req, res) => {
+app.get('/api/admin/tickets/all', requireRole(['ownership']), async (req, res) => {
   try {
     const status = String(req.query.status || '');
     const type = String(req.query.type || '');
