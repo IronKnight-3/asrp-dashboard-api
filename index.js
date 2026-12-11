@@ -168,6 +168,7 @@ const GuildConfig = mongoose.model('GuildConfig', new mongoose.Schema({}, { stri
 const Quota = mongoose.model('Quota', new mongoose.Schema({}, { strict: false }));
 const AuditLog = mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
 const Ticket = mongoose.model('Ticket', new mongoose.Schema({}, { strict: false }));
+const TicketCounter = mongoose.model('TicketCounter', new mongoose.Schema({}, { strict: false }));
 // Personal settings (dashboard Settings page). Same collection name the bot
 // uses (models/UserPreference.js there) so /afk can read afkDefault.
 const UserPreference = mongoose.model('UserPreference', new mongoose.Schema({}, { strict: false }));
@@ -4031,6 +4032,150 @@ app.get('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrHi
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ── Bot-parity helpers for strip types + investigation tickets ──────────
+// Mirrors the bot's utils/infractions.js (stripStaffRoles /
+// restoreStaffRoles / syncInGame / investigation ticket via
+// utils/tickets.js openTicket 'management') so web-issued suspensions
+// and investigations behave exactly like bot-issued ones: staff roles
+// are removed (and restored on end), ER:LC perms are revoked/granted
+// via the bot relay, and investigations open a restricted management
+// ticket with the investigated member + the issuer.
+const INFRACTION_STAFF_ROLE_IDS = new Set([
+  // bot utils/ranks.js ALL_MANAGED_ROLE_IDS (RANKS)
+  '1482145804440305785', '1482023429719724225', '1459609014886338682', '1459609014873620799', '1459609014873620800', '1482035269480747250', '1482128498716966972', '1482128426579132536', '1482128358811631656', '1482128299479142492', '1482128227760869397', '1482033864108150935', '1482127770359169045', '1482127446110109788', '1482045796483469444', '1482127069281521815', '1482029595703378031', '1482030104774184990', '1482030032187818126', '1482029777165619401', '1459609014475166025', '1482029423518552095', '1482029280077676595', '1482028849582706769', '1482028541037252692',
+  '1482033963781325002', // HIGH_RANK_ROLE_ID
+  '1459609014865236034', // PROMOTABLE_STAFF_ROLE_ID (= ER:LC :mod threshold)
+  '1459609014873620795', // ON_DUTY_ROLE_ID
+  '1459609014873620794', // ON_BREAK_ROLE_ID
+  '1459609014865236030', '1482017095117176873', '1459609014852784441', '1573703357091020811', '1509607296421068890', // APPLICATION_STAFF_ROLE_IDS
+]);
+const INVESTIGATION_TICKET_CATEGORY_ID = '1459609024507940967'; // bot tickets.js 'management' categoryId
+const INVESTIGATION_TICKET_ROLE_ID = '1482035269480747250'; // bot tickets.js 'management' roleId (andAbove)
+const ER_LC_ADMIN_ROLE_ID = '1482029595703378031'; // bot rankSync ADMIN_ROLE_ID
+const ER_LC_MOD_ROLE_ID = '1459609014865236034'; // bot rankSync MOD_ROLE_ID
+let _guildRolesMapCache = { at: 0, map: null };
+async function guildRolesMap() {
+  if (_guildRolesMapCache.map && Date.now() - _guildRolesMapCache.at < 60000) return _guildRolesMapCache.map;
+  const roles = await discordRest('GET', `/guilds/${GUILD_ID}/roles`);
+  const map = new Map((Array.isArray(roles) ? roles : []).map((r) => [r.id, r]));
+  _guildRolesMapCache = { at: Date.now(), map };
+  return map;
+}
+let _botIdCache = { id: null, at: 0 };
+async function botDiscordId() {
+  if (_botIdCache.id && Date.now() - _botIdCache.at < 600000) return _botIdCache.id;
+  const me = await discordRest('GET', '/users/@me');
+  _botIdCache = { id: me.id, at: Date.now() };
+  return me.id;
+}
+async function memberRoleIdsApi(userId) {
+  const m = await discordRest('GET', `/guilds/${GUILD_ID}/members/${userId}`);
+  return Array.isArray(m?.roles) ? m.roles : [];
+}
+async function memberHighestPositionApi(userId, rolesMap) {
+  const ids = await memberRoleIdsApi(userId).catch(() => []);
+  let top = 0;
+  for (const id of ids) { const r = rolesMap.get(id); if (r) top = Math.max(top, r.position || 0); }
+  return top;
+}
+async function stripStaffRolesApi(userId) {
+  const rolesMap = await guildRolesMap();
+  const botId = await botDiscordId();
+  const botTop = await memberHighestPositionApi(botId, rolesMap);
+  const current = (await memberRoleIdsApi(userId)).filter((id) => INFRACTION_STAFF_ROLE_IDS.has(id));
+  const removable = [];
+  const skipped = [];
+  for (const id of current) {
+    const role = rolesMap.get(id);
+    if (role && !role.managed && (role.position || 0) < botTop) removable.push(id);
+    else skipped.push(id);
+  }
+  const removed = [];
+  for (const id of removable) {
+    try { await discordRest('DELETE', `/guilds/${GUILD_ID}/members/${userId}/roles/${id}`); removed.push(id); }
+    catch (e) { console.error('[Infractions] role remove failed:', id, e.message); skipped.push(id); }
+  }
+  return { removed, skipped };
+}
+async function syncInGameAfterStripApi(userId) {
+  const verif = await Verification.findOne({ discordId: userId }).lean().catch(() => null);
+  if (!verif?.robloxId) return 'no_roblox';
+  const a = await runErlcCommand(`:unadmin ${verif.robloxId}`).catch(() => ({ ok: false }));
+  const b = await runErlcCommand(`:unmod ${verif.robloxId}`).catch(() => ({ ok: false }));
+  return (a.ok || b.ok) ? 'synced' : 'error';
+}
+async function syncInGameAfterRestoreApi(userId) {
+  const verif = await Verification.findOne({ discordId: userId }).lean().catch(() => null);
+  if (!verif?.robloxId) return 'no_roblox';
+  try {
+    const rolesMap = await guildRolesMap();
+    const top = await memberHighestPositionApi(userId, rolesMap);
+    const adminPos = rolesMap.get(ER_LC_ADMIN_ROLE_ID)?.position;
+    const modPos = rolesMap.get(ER_LC_MOD_ROLE_ID)?.position;
+    let result = { ok: true };
+    if (adminPos != null && top >= adminPos) result = await runErlcCommand(`:admin ${verif.robloxId}`);
+    else if (modPos != null && top >= modPos) { await runErlcCommand(`:unadmin ${verif.robloxId}`).catch(() => {}); result = await runErlcCommand(`:mod ${verif.robloxId}`); }
+    else { await runErlcCommand(`:unadmin ${verif.robloxId}`).catch(() => {}); result = await runErlcCommand(`:unmod ${verif.robloxId}`); }
+    return result?.ok ? 'synced' : 'error';
+  } catch { return 'error'; }
+}
+function slugifyTicketName(str) {
+  return (str || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'user';
+}
+async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reason }) {
+  const category = await discordRest('GET', `/channels/${INVESTIGATION_TICKET_CATEGORY_ID}`).catch(() => null);
+  if (!category) throw new Error('Investigation ticket category not found');
+  const counter = await TicketCounter.findOneAndUpdate({ guildId: GUILD_ID }, { $inc: { seq: 1 } }, { upsert: true, new: true });
+  const ticketNumber = counter.seq;
+  const user = await discordRest('GET', `/users/${targetId}`).catch(() => ({}));
+  const username = user.username || targetId;
+  const channelName = `management-${slugifyTicketName(username)}-${String(ticketNumber).padStart(4, '0')}`;
+  const rolesMap = await guildRolesMap().catch(() => new Map());
+  const botId = await botDiscordId().catch(() => null);
+  const baseRole = rolesMap.get(INVESTIGATION_TICKET_ROLE_ID);
+  const eligible = baseRole ? [...rolesMap.values()].filter((r) => r.id !== GUILD_ID && (r.position || 0) >= (baseRole.position || 0)).map((r) => r.id) : [INVESTIGATION_TICKET_ROLE_ID];
+  const sum = (...xs) => String(xs.reduce((a, b) => a + b, 0));
+  const overwrites = [
+    { id: GUILD_ID, type: 0, deny: '1024' },
+    { id: targetId, type: 0, allow: sum(1024, 2048, 65536, 32768) },
+  ];
+  if (botId) overwrites.push({ id: botId, type: 0, allow: sum(1024, 2048, 65536, 32768, 8192) });
+  for (const rid of eligible) overwrites.push({ id: rid, type: 0, allow: sum(1024, 2048, 65536, 32768) });
+  if (issuerId && issuerId !== targetId && issuerId !== botId && !eligible.includes(issuerId)) overwrites.push({ id: issuerId, type: 0, allow: sum(1024, 2048, 65536) });
+  const channel = await discordRest('POST', `/guilds/${GUILD_ID}/channels`, {
+    name: channelName, type: 0, parent_id: INVESTIGATION_TICKET_CATEGORY_ID,
+    permission_overwrites: overwrites,
+    topic: `Ticket #${ticketNumber} — Management Support — opened by ${user.tag || username}`,
+  });
+  const description = `Staff investigation opened by <@${issuerId}> — ${reason}`;
+  const ticket = await Ticket.create({
+    guildId: GUILD_ID, ticketNumber, typeKey: 'management', channelId: channel.id, channelName,
+    openerId: targetId, openerUsername: username,
+    modalAnswers: { description },
+    restrictedOpener: true, ticketPurpose: null, infractionCase: caseNumber,
+    extraViewerIds: issuerId && issuerId !== targetId ? [issuerId] : [],
+    status: 'open', createdAt: new Date(),
+  });
+  const verif = await Verification.findOne({ discordId: targetId }).lean().catch(() => null);
+  const robloxLine = verif?.robloxId ? `[${verif.robloxId}](https://www.roblox.com/users/${verif.robloxId}/profile)` : '*Not linked*';
+  const container = C.container(
+    C.text(`## Management Support\n-# CC: <@${targetId}> | <@&${INVESTIGATION_TICKET_ROLE_ID}>\n\n> A staff investigation (Case #${caseNumber}) has been opened for <@${targetId}>. Please discuss anything regarding it here and remain respectful. Only staff can close this ticket.`),
+    C.separator(),
+    C.text(`### Information:\n> - <:roblox:1509564878560690356> Roblox account: ${robloxLine}\n> - <:members:1509563971190001764> Opened by: <@${targetId}>\n> - <:folder:1509564562322751719> Investigation: ${description}`),
+    C.separator(),
+    C.text(`**Ticket guidelines:**\n-# Violating these guidelines will lead to your ticket being closed.\n- Do not ping Staff\n- Be patient\n- Remain active within the ticket`),
+    C.separator(),
+    C.text(`<:shield1:1515840442023805089> **Awaiting claim**`),
+    C.actionRow(
+      C.button({ customId: `ticket_claim_${ticket._id}`, label: 'Claim', style: C.BTN_STYLE.SUCCESS }),
+      C.button({ customId: `ticket_close_${ticket._id}`, label: 'Close', style: C.BTN_STYLE.DANGER }),
+      C.button({ customId: `ticket_reqclose_${ticket._id}`, label: 'Close request', style: C.BTN_STYLE.SECONDARY }),
+    ),
+  );
+  await sendChannelMessage(channel.id, { components: [container], mentionUsers: [targetId], mentionRoles: [INVESTIGATION_TICKET_ROLE_ID] }).catch(() => null);
+  return { ticketId: String(ticket._id), channelId: channel.id };
+}
+
 app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
   try {
     const { staffId, type, reason, durationDays, evidenceUrls } = req.body || {};
@@ -4044,6 +4189,16 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       const days = Math.min(30, Math.max(1, parseInt(durationDays, 10) || 3));
       durationMs = days * 24 * 60 * 60 * 1000;
       endsAt = new Date(Date.now() + durationMs);
+    }
+
+    // Bot checkTypeRules parity: one active investigation/suspension each.
+    if (type === 'investigation') {
+      const existing = await StaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'investigation', status: 'active' }).lean().catch(() => null);
+      if (existing) return res.status(400).json({ error: `They're already under investigation (Case #${existing.caseNumber}).` });
+    }
+    if (type === 'suspension') {
+      const existing = await StaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'suspension', status: 'active' }).lean().catch(() => null);
+      if (existing) return res.status(400).json({ error: `They're already suspended (Case #${existing.caseNumber}, ends <t:${Math.floor(new Date(existing.endsAt).getTime() / 1000)}:R>).` });
     }
 
     const caseNumber = await nextInfractionCaseNumber();
@@ -4078,6 +4233,28 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     const delivered = { announcement: false, log: false, dm: false };
     const deliveryErrors = [];
     const updates = {};
+    // Strip-type parity (bot issueInfraction): end any active shift,
+    // strip staff roles (saved for restore on end), sync ER:LC perms,
+    // and for investigations open the restricted management ticket
+    // with the investigated member + the issuer.
+    if (INFRACTION_STRIP_TYPES.includes(type)) {
+      try { await endOpenShiftDocs(doc.userId, { extra: { source: 'infraction_strip', adjustedBy: req.userId, adjustedReason: `Case #${caseNumber}` } }); } catch (e) { console.error('[Infractions] shift end failed:', e.message); }
+      try {
+        const stripped = await stripStaffRolesApi(doc.userId);
+        updates.savedRoleIds = stripped.removed;
+        updates.skippedRoleIds = stripped.skipped;
+        if (stripped.skipped.length) deliveryErrors.push(`roles not removable: ${stripped.skipped.length}`);
+      } catch (e) { console.error('[Infractions] role strip failed:', e.message); deliveryErrors.push('role strip'); }
+      updates.inGameStatus = await syncInGameAfterStripApi(doc.userId).catch(() => 'error');
+      if (type === 'investigation') {
+        try {
+          const t = await openInvestigationTicketApi({ targetId: doc.userId, issuerId: req.userId, caseNumber, reason: String(reason).trim() });
+          updates.ticketId = t.ticketId;
+          updates.ticketChannelId = t.ticketChannelId;
+          delivered.ticket = true;
+        } catch (e) { console.error('[Infractions] investigation ticket failed:', e.message); deliveryErrors.push('investigation ticket'); }
+      }
+    }
     const avatarUrl = await getDiscordAvatarUrl(doc.userId).catch(() => null);
     const banners = await infractionBanners().catch(() => ({ top: null, bottom: null }));
     const announcementContainer = buildInfractionAnnouncement(doc.toObject(), avatarUrl, banners);
@@ -4112,7 +4289,7 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     }
 
     await writeAudit(req.userId, 'infraction.create', 'infraction', doc._id.toString(), { staffId, type, caseNumber, typeNumber });
-    res.status(201).json({ success: true, infraction: doc, delivered, deliveryErrors });
+    res.status(201).json({ success: true, infraction: doc, delivered, deliveryErrors, ticketChannelId: updates.ticketChannelId || null });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4130,20 +4307,36 @@ async function endInfraction(req, res, status) {
     const reason = String((req.body || {}).endReason || '').slice(0, 500);
     await persistFields(StaffInfraction, doc, { status, endedAt: new Date(), endedById: req.userId, endReason: reason || null });
 
+    // Bot parity (releaseStripRecord + unrestrictInvestigationTicket):
+    // investigations unrestrict their ticket first (opener can close
+    // again + a conclusion note is posted in the ticket channel).
+    if (wasActive && doc.type === 'investigation' && doc.ticketId) {
+      const ticket = await Ticket.findById(doc.ticketId).catch(() => null);
+      if (ticket) {
+        await persistFields(Ticket, ticket, { restrictedOpener: false }).catch(() => {});
+        if (ticket.status !== 'closed') {
+          await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(`### Investigation ${status === 'voided' ? 'voided' : 'concluded'}\nCase #${doc.caseNumber} was ${status === 'voided' ? 'voided' : 'lifted'} by <@${req.userId}>. Staff can close this ticket whenever they're ready.`))] }).catch(() => null);
+        }
+      }
+    }
     // Restore stripped roles like the bot does — unless another active
     // suspension/investigation/termination case still holds them (the
     // bot hands the saved roles over to that remaining case instead).
     let rolesRestored = false;
     if (wasActive && INFRACTION_STRIP_TYPES.includes(doc.type) && Array.isArray(doc.savedRoleIds) && doc.savedRoleIds.length) {
-      const remaining = await StaffInfraction.countDocuments({
+      const remainingDoc = await StaffInfraction.findOne({
         guildId: GUILD_ID, userId: doc.userId, _id: { $ne: doc._id },
         type: { $in: INFRACTION_STRIP_TYPES }, status: 'active',
-      }).catch(() => 0);
-      if (!remaining) {
+      }).sort({ createdAt: 1 }).catch(() => null);
+      if (remainingDoc) {
+        const merged = [...new Set([...(remainingDoc.savedRoleIds || []), ...doc.savedRoleIds])];
+        await persistFields(StaffInfraction, remainingDoc, { savedRoleIds: merged }).catch(() => {});
+      } else {
         for (const roleId of doc.savedRoleIds) {
           await addRole(doc.userId, roleId, `Staff ${doc.type} ended — Case #${doc.caseNumber}`).catch(() => {});
         }
         rolesRestored = true;
+        await syncInGameAfterRestoreApi(doc.userId).catch(() => {});
       }
     }
 
@@ -5322,6 +5515,39 @@ app.get('/api/management/timeline/:discordId', requireRole(MGMT_ROLES), async (r
     await run(LicenseApplication, ['discordId'], (r) => ({ at: at(r), type: 'License', label: `${r.type} license application`, detail: r.denyReason || null, status: r.status || null }));
     entries.sort((a, b2) => new Date(b2.at || 0) - new Date(a.at || 0));
     res.json({ discordId: id, entries: entries.slice(0, 250) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Verified members (Administration → Verified Members) ─────────────
+const _robloxNameCache = new Map();
+async function robloxNamesForIds(ids) {
+  const want = [...new Set((ids || []).map(String))].filter((id) => /^\d+$/.test(id) && !_robloxNameCache.has(id));
+  for (let i = 0; i < want.length; i += 100) {
+    const chunk = want.slice(i, i + 100);
+    try {
+      const r = await fetch('https://users.roblox.com/v1/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userIds: chunk.map(Number) }) });
+      if (!r.ok) continue;
+      const d = await r.json();
+      for (const u of (d.data || [])) _robloxNameCache.set(String(u.id), u.name);
+    } catch {}
+  }
+  return _robloxNameCache;
+}
+app.get('/api/admin/verifications', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const rows = await Verification.find({}).sort({ verifiedAt: -1 }).limit(2000).lean();
+    await robloxNamesForIds(rows.map((r) => r.robloxId));
+    const list = staffCache.data;
+    const byId = Array.isArray(list) ? new Map(list.map((s) => [s.discordId, s.username])) : new Map();
+    res.json({
+      verifications: rows.map((r) => ({
+        discordId: r.discordId,
+        discordUsername: byId.get(r.discordId) || null,
+        robloxId: r.robloxId,
+        robloxUsername: _robloxNameCache.get(String(r.robloxId)) || null,
+        verifiedAt: r.verifiedAt || null,
+      })),
+    });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
