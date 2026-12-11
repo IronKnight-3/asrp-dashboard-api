@@ -44,6 +44,11 @@ const CH = {
   LOA_REQUEST: '1482053386793648209',
   SHIFT_LOG: '1482052375832297635',
   SESSION: '1482039980506349598',
+  // Staff infractions + promotions — same channels the Discord bot posts to
+  // (utils/infractions.js / utils/promotions.js in the bot repo).
+  INFRACTION: '1459609024805732369',
+  INFRACTION_LOG: '1459609025783136391',
+  PROMOTION: '1459609024805732368',
 };
 const ROLES = {
   BOLO_APPROVER: '1482029595703378031',
@@ -97,7 +102,14 @@ const StaffRequest = mongoose.model('StaffRequest', new mongoose.Schema({}, { st
 const Verification = mongoose.model('Verification', new mongoose.Schema({}, { strict: false }));
 const SessionPanel = mongoose.model('SessionPanel', new mongoose.Schema({}, { strict: false }));
 const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { strict: false }));
-const Infraction = mongoose.model('Infraction', new mongoose.Schema({}, { strict: false }));
+// Staff infractions/promotions use the SAME collections + document shape as
+// the Discord bot (models/StaffInfraction.js, models/Promotion.js there) so
+// records issued here show up in the bot's /infractions list and vice versa.
+// There is no "severity" anywhere in the bot system — type + typeNumber +
+// status are the model.
+const StaffInfraction = mongoose.model('StaffInfraction', new mongoose.Schema({}, { strict: false }));
+const InfractionCounter = mongoose.model('InfractionCounter', new mongoose.Schema({}, { strict: false }));
+const Promotion = mongoose.model('Promotion', new mongoose.Schema({}, { strict: false }));
 const Quota = mongoose.model('Quota', new mongoose.Schema({}, { strict: false }));
 const AuditLog = mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
 const Ticket = mongoose.model('Ticket', new mongoose.Schema({}, { strict: false }));
@@ -747,7 +759,7 @@ app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) =>
       Shift.countDocuments({ guildId: GUILD_ID, status: 'break' }),
       LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }),
       ErlcPunishment.countDocuments({ guildId: GUILD_ID, type: 'bolo', status: 'pending' }),
-      Infraction.countDocuments({ guildId: GUILD_ID, status: 'open' }),
+      StaffInfraction.countDocuments({ guildId: GUILD_ID, status: 'active' }),
     ]);
 
     let erlc = null;
@@ -832,53 +844,312 @@ app.get('/api/management/staff', requireRole(MGMT_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── INFRACTIONS ───
+// ─── INFRACTIONS (bot StaffInfraction system) ───
+// Mirrors the Discord bot's utils/infractions.js: case numbers from
+// InfractionCounter, typeNumber = nth non-voided infractions of that type
+// for the user, announcement + log containers in the bot's infraction
+// channels, and a DM to the staff member. Demotions/terminations stay in
+// Discord because the bot gates them behind rank changes and a Management
+// approval flow the dashboard can't replicate.
+const INFRACTION_TYPES = {
+  verbal_warning: 'Verbal Warning',
+  warning: 'Warning',
+  strike: 'Strike',
+  suspension: 'Suspension',
+  investigation: 'Investigation',
+};
+const INFRACTION_END_STATUSES = ['completed', 'lifted', 'voided'];
+
+function ordinalLabel(n) {
+  const v = Number(n) || 0;
+  if (!v) return '';
+  const s = ['th', 'st', 'nd', 'rd'];
+  const mod100 = v % 100;
+  return v + (s[(mod100 >= 11 && mod100 <= 13) ? 0 : (v % 10 > 3 ? 0 : v % 10)] || 'th');
+}
+
+function infractionContainer(doc, variant) {
+  const label = INFRACTION_TYPES[doc.type] || doc.type;
+  const title = variant === 'log' ? 'Staff Infraction Log' : 'Staff Infraction';
+  const lines = [
+    `**Case**\n#${doc.caseNumber}`,
+    `**Staff Member**\n<@${doc.userId}>`,
+    `**Issued By**\n<@${doc.issuedById}>`,
+    `**Type**\n${label}${doc.typeNumber ? ` (${ordinalLabel(doc.typeNumber)})` : ''}`,
+  ];
+  if (doc.type === 'suspension' && doc.endsAt) {
+    const ts = Math.floor(new Date(doc.endsAt).getTime() / 1000);
+    lines.push(`**Suspended Until**\n<t:${ts}:F> (<t:${ts}:R>)`);
+  }
+  lines.push(`**Reason**\n> ${doc.reason || 'No reason provided'}`);
+  if (Array.isArray(doc.evidenceUrls) && doc.evidenceUrls.length) {
+    lines.push(`**Evidence**\n${doc.evidenceUrls.join('\n')}`);
+  }
+  return C.container(
+    C.text(`### <:document:1515840428996562946> ${title}\n-# ${label} · Case #${doc.caseNumber}`),
+    C.separator(),
+    C.text(lines.join('\n\n')),
+  );
+}
+
+async function nextInfractionCaseNumber() {
+  const counter = await InfractionCounter.findOneAndUpdate(
+    { guildId: GUILD_ID }, { $inc: { seq: 1 } }, { upsert: true, new: true },
+  );
+  return counter.seq;
+}
+
+function enrichStaffNames(rows) {
+  // Best effort: only when the staff-list cache is already warm.
+  const list = staffCache.data;
+  if (!Array.isArray(list)) return rows;
+  const byId = new Map(list.map(s => [s.discordId, s.username]));
+  return rows.map(r => ({
+    ...r,
+    staffName: byId.get(r.userId) || null,
+    issuerName: byId.get(r.issuedById) || null,
+  }));
+}
+
 app.get('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const { type, staffId, status, q } = req.query;
     const filter = { guildId: GUILD_ID };
     if (type) filter.type = type;
-    if (staffId) filter.staffId = staffId;
+    if (staffId) filter.userId = String(staffId);
     if (status) filter.status = status;
-    if (q) filter.$or = [{ staffName: new RegExp(escapeRegExp(q), 'i') }, { reason: new RegExp(escapeRegExp(q), 'i') }];
-    const rows = await Infraction.find(filter).sort({ createdAt: -1 }).limit(200);
-    res.json(rows);
+    if (q) {
+      const or = [{ reason: new RegExp(escapeRegExp(q), 'i') }];
+      if (/^\d+$/.test(String(q).trim())) or.push({ caseNumber: parseInt(q, 10) });
+      filter.$or = or;
+    }
+    const rows = await StaffInfraction.find(filter).sort({ caseNumber: -1, timestamp: -1 }).limit(200).lean();
+    res.json(enrichStaffNames(rows));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/management/infractions', requireRole(MGMT_ROLES), async (req, res) => {
   try {
-    const { staffId, staffName, type, reason, evidenceUrls, severity } = req.body;
-    if (!staffId || !type || !reason) return res.status(400).json({ error: 'staffId, type, reason required' });
-    const doc = await Infraction.create({
-      guildId: GUILD_ID, staffId, staffName: staffName || null, type, reason,
-      evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls : [],
-      severity: severity || 'low', status: 'open', issuedBy: req.userId, createdAt: new Date(),
+    const { staffId, type, reason, durationDays, evidenceUrls } = req.body || {};
+    if (!/^\d{17,20}$/.test(String(staffId || ''))) return res.status(400).json({ error: 'Select a staff member first.' });
+    if (!INFRACTION_TYPES[type]) return res.status(400).json({ error: 'Invalid infraction type.' });
+    if (!String(reason || '').trim()) return res.status(400).json({ error: 'A reason is required.' });
+
+    let durationMs = null;
+    let endsAt = null;
+    if (type === 'suspension') {
+      const days = Math.min(30, Math.max(1, parseInt(durationDays, 10) || 3));
+      durationMs = days * 24 * 60 * 60 * 1000;
+      endsAt = new Date(Date.now() + durationMs);
+    }
+
+    const caseNumber = await nextInfractionCaseNumber();
+    const typeNumber = (await StaffInfraction.countDocuments({
+      guildId: GUILD_ID, userId: String(staffId), type, status: { $ne: 'voided' },
+    })) + 1;
+
+    const now = new Date();
+    let doc = await StaffInfraction.create({
+      guildId: GUILD_ID,
+      caseNumber,
+      userId: String(staffId),
+      issuedById: req.userId,
+      type,
+      typeNumber,
+      status: 'active',
+      reason: String(reason).trim().slice(0, 2000),
+      durationMs,
+      endsAt,
+      blacklisted: false,
+      evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls.filter(u => typeof u === 'string' && u.trim()).slice(0, 5) : [],
+      source: 'dashboard',
+      timestamp: now,
+      createdAt: now,
     });
-    await writeAudit(req.userId, 'infraction.create', 'infraction', doc._id.toString(), { staffId, type, severity: doc.severity });
-    res.status(201).json({ success: true, infraction: doc });
+
+    // Post through the same Discord channels + DM the bot uses. Best
+    // effort: a failed Discord call must not lose the infraction record.
+    const delivered = { announcement: false, log: false, dm: false };
+    const updates = {};
+    try {
+      const ann = await sendChannelMessage(CH.INFRACTION, { components: [infractionContainer(doc, 'announcement')], mentionUsers: [doc.userId, doc.issuedById] });
+      if (ann) { delivered.announcement = true; updates.announcementChannelId = CH.INFRACTION; updates.announcementMessageId = ann.id; }
+    } catch (e) { console.error('[Infractions] announcement failed:', e.message); }
+    try {
+      const logMsg = await sendChannelMessage(CH.INFRACTION_LOG, { components: [infractionContainer(doc, 'log')], mentionUsers: [doc.userId, doc.issuedById] });
+      if (logMsg) { delivered.log = true; updates.logChannelId = CH.INFRACTION_LOG; updates.logMessageId = logMsg.id; }
+    } catch (e) { console.error('[Infractions] log failed:', e.message); }
+    try {
+      const dm = await sendDM(doc.userId, { components: [infractionContainer(doc, 'announcement')] });
+      if (dm) { delivered.dm = true; updates.dmDelivered = true; }
+    } catch (e) { console.error('[Infractions] DM failed:', e.message); }
+    if (Object.keys(updates).length) {
+      doc = await StaffInfraction.findByIdAndUpdate(doc._id, { $set: updates }, { new: true });
+    }
+
+    await writeAudit(req.userId, 'infraction.create', 'infraction', doc._id.toString(), { staffId, type, caseNumber, typeNumber });
+    res.status(201).json({ success: true, infraction: doc, delivered });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.patch('/api/management/infractions/:id', requireRole(MGMT_ROLES), async (req, res) => {
+async function endInfraction(req, res, status) {
   try {
-    // Whitelist editable fields — spreading req.body let callers overwrite
-    // guildId / staffId / arbitrary fields (mass assignment).
-    const ALLOWED = ['type', 'reason', 'severity', 'status', 'evidenceUrls', 'staffName'];
-    const updates = { updatedAt: new Date() };
-    for (const k of ALLOWED) if (req.body[k] !== undefined) updates[k] = req.body[k];
-    const doc = await Infraction.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true });
+    if (!INFRACTION_END_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+    const doc = await StaffInfraction.findOne({ _id: req.params.id, guildId: GUILD_ID });
     if (!doc) return res.status(404).json({ error: 'Not found' });
-    await writeAudit(req.userId, 'infraction.update', 'infraction', doc._id.toString(), req.body);
+    if (doc.status === 'voided') return res.status(400).json({ error: 'This infraction is already voided.' });
+    const from = doc.status;
+    doc.status = status;
+    doc.endedAt = new Date();
+    doc.endedById = req.userId;
+    doc.endReason = String((req.body || {}).endReason || 'Updated via Dashboard').slice(0, 500);
+    await doc.save();
+    // If the bot stripped roles for this suspension/investigation, give
+    // them back now that the case is ended (same restore the bot does).
+    if (Array.isArray(doc.savedRoleIds) && doc.savedRoleIds.length) {
+      for (const roleId of doc.savedRoleIds) {
+        await addRole(doc.userId, roleId, `Infraction #${doc.caseNumber} ended via Dashboard`).catch(() => {});
+      }
+    }
+    await writeAudit(req.userId, 'infraction.end', 'infraction', doc._id.toString(), { from, to: status, caseNumber: doc.caseNumber });
     res.json({ success: true, infraction: doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
+}
+
+app.patch('/api/management/infractions/:id', requireRole(MGMT_ROLES), (req, res) => {
+  endInfraction(req, res, (req.body || {}).status);
 });
 
-app.delete('/api/management/infractions/:id', requireRole(MGMT_ROLES), async (req, res) => {
+app.delete('/api/management/infractions/:id', requireRole(MGMT_ROLES), (req, res) => {
+  endInfraction(req, res, 'voided');
+});
+
+// ─── PROMOTIONS (bot Promotion system) ───
+// Mirrors the bot's /promote + utils/promotions.js applyPromotion(): swap
+// the rank role in Discord, announce in the promotions channel, DM the
+// member, then store the Promotion record. The 7-day cooldown between
+// promotions is enforced too (Ownership may override).
+let guildRolesCache = { data: null, fetchedAt: 0 };
+async function fetchGuildRoles() {
+  if (guildRolesCache.data && Date.now() - guildRolesCache.fetchedAt < 60 * 1000) return guildRolesCache.data;
+  const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/roles`, {
+    headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` },
+  });
+  if (!r.ok) throw new Error(`Discord roles fetch failed (${r.status})`);
+  const all = await r.json();
+  const roles = (Array.isArray(all) ? all : [])
+    .filter(role => role.id !== GUILD_ID && !role.managed)
+    .sort((a, b) => b.position - a.position)
+    .map(role => ({ id: role.id, name: role.name, color: role.color, position: role.position }));
+  guildRolesCache = { data: roles, fetchedAt: Date.now() };
+  return roles;
+}
+
+async function fetchMemberRoleIds(discordId) {
   try {
-    await Infraction.findByIdAndUpdate(req.params.id, { $set: { status: 'archived', deletedAt: new Date(), deletedBy: req.userId } });
-    await writeAudit(req.userId, 'infraction.archive', 'infraction', req.params.id);
-    res.json({ success: true });
+    const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/members/${discordId}`, {
+      headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` },
+    });
+    if (!r.ok) return [];
+    const m = await r.json();
+    return Array.isArray(m.roles) ? m.roles : [];
+  } catch { return []; }
+}
+
+function promotionContainer(doc) {
+  const lines = [
+    `**Staff Member**\n<@${doc.discordId}>`,
+    `**Promoted By**\n<@${doc.promotedById}>`,
+    `**New Rank**\n${doc.newRankName || doc.newRankId}`,
+  ];
+  if (doc.oldRankName) lines.push(`**Previous Rank**\n${doc.oldRankName}`);
+  lines.push(`**Reason**\n> ${doc.reason || 'No reason provided'}`);
+  if (doc.cooldownOverridden) lines.push('**Cooldown**\n7-day cooldown overridden by Ownership');
+  return C.container(
+    C.text(`### <:staff:1535976101682090005> Staff Promotion\n-# ${doc.oldRankName ? `${doc.oldRankName} → ` : ''}${doc.newRankName || 'New rank'}`),
+    C.separator(),
+    C.text(lines.join('\n\n')),
+  );
+}
+
+app.get('/api/management/rank-roles', requireRole(MGMT_ROLES), async (req, res) => {
+  try { res.json(await fetchGuildRoles()); }
+  catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const rows = await Promotion.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(50).lean();
+    const list = staffCache.data;
+    const byId = Array.isArray(list) ? new Map(list.map(s => [s.discordId, s.username])) : null;
+    res.json(byId ? rows.map(r => ({ ...r, staffName: byId.get(r.discordId) || null })) : rows);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const { discordId, newRankId, oldRankId, reason, notes } = req.body || {};
+    if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'Select a staff member first.' });
+    if (!String(reason || '').trim()) return res.status(400).json({ error: 'A reason is required.' });
+
+    const roles = await fetchGuildRoles();
+    const newRank = roles.find(r => r.id === String(newRankId));
+    if (!newRank) return res.status(400).json({ error: 'Pick a valid new rank role.' });
+
+    let oldRank = null;
+    if (oldRankId) {
+      oldRank = roles.find(r => r.id === String(oldRankId)) || null;
+      if (!oldRank) return res.status(400).json({ error: 'Pick a valid previous rank role.' });
+    } else {
+      const memberRoleIds = await fetchMemberRoleIds(String(discordId));
+      oldRank = roles.find(r => memberRoleIds.includes(r.id)) || null;
+    }
+    if (oldRank && oldRank.id === newRank.id) return res.status(400).json({ error: 'That is already their rank.' });
+
+    const last = await Promotion.findOne({ guildId: GUILD_ID, discordId: String(discordId) }).sort({ timestamp: -1 });
+    let cooldownOverridden = false;
+    if (last?.timestamp && (Date.now() - new Date(last.timestamp).getTime()) < 7 * 24 * 60 * 60 * 1000) {
+      if (req.userRole === 'ownership') cooldownOverridden = true;
+      else return res.status(400).json({ error: 'This member was promoted less than 7 days ago — the promotion cooldown is still active. Ownership can override it.' });
+    }
+
+    // Role swap first (bot aborts the promotion if Discord rejects it):
+    // grant the new rank, then remove the previous one.
+    try {
+      await addRole(String(discordId), newRank.id, `Promoted to ${newRank.name} via Dashboard`);
+    } catch (e) {
+      return res.status(502).json({ error: `Discord rejected the role change: ${e.message}` });
+    }
+    if (oldRank) await removeRole(String(discordId), oldRank.id, 'Promoted via Dashboard').catch(() => {});
+
+    let doc = await Promotion.create({
+      guildId: GUILD_ID,
+      discordId: String(discordId),
+      oldRankId: oldRank?.id || null,
+      oldRankName: oldRank?.name || null,
+      newRankId: newRank.id,
+      newRankName: newRank.name,
+      promotedById: req.userId,
+      reason: String(reason).trim().slice(0, 2000),
+      notes: notes ? String(notes).slice(0, 2000) : null,
+      cooldownOverridden,
+      source: 'dashboard',
+      timestamp: new Date(),
+    });
+
+    const container = promotionContainer(doc);
+    let announced = false;
+    try {
+      const msg = await sendChannelMessage(CH.PROMOTION, { components: [container], mentionUsers: [doc.discordId, doc.promotedById] });
+      if (msg) {
+        announced = true;
+        doc = await Promotion.findByIdAndUpdate(doc._id, { $set: { announcementMessageId: msg.id } }, { new: true });
+      }
+    } catch (e) { console.error('[Promotions] announcement failed:', e.message); }
+    await sendDM(doc.discordId, { components: [container] }).catch(() => null);
+
+    await writeAudit(req.userId, 'promotion.create', 'infraction', doc._id.toString(), { discordId: doc.discordId, from: doc.oldRankName, to: doc.newRankName });
+    res.status(201).json({ success: true, promotion: doc, announced });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
