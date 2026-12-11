@@ -568,32 +568,57 @@ async function updateLoaRequestMessage(loa) {
 }
 
 app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req, res) => {
-  const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
-  if (!loa) return res.status(404).json({ error: 'LOA not found' });
-  if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
-  loa.status = 'approved'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); await loa.save();
+  let loa = null;
+  try {
+    loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
+    if (!loa) return res.status(404).json({ error: 'LOA not found' });
+    if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
+    // Atomic updateOne (not doc.save) so the decision always lands and
+    // can never be double-decided; nothing after this can fail the request.
+    const upd = await LeaveOfAbsence.updateOne(
+      { _id: loa._id, status: 'pending' },
+      { $set: { status: 'approved', reviewerId: req.userId, reviewedAt: new Date() } },
+    );
+    if (!upd.modifiedCount) return res.status(409).json({ error: 'This LOA was already reviewed.' });
+    loa.status = 'approved'; loa.reviewerId = req.userId; loa.reviewedAt = new Date();
 
-  let requestMessageUpdated = false;
-  try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA approve message update failed:', e.message); }
+    let requestMessageUpdated = false;
+    try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA approve message update failed:', e.message); }
 
-  await addRole(loa.discordId, ROLES.LOA, 'Approved LOA via Dashboard').catch(err => console.error('addRole LOA:', err.message));
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}\n\nYou're exempt from shift quota and can't clock into a shift while this is active.`))] }).catch(() => null);
-  await writeAudit(req.userId, 'loa.approve', 'loa', loa._id.toString(), { staffId: loa.discordId });
-  res.json({ success: true, loa, requestMessageUpdated });
+    await addRole(loa.discordId, ROLES.LOA, 'Approved LOA via Dashboard').catch(err => console.error('addRole LOA:', err.message));
+    await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}\n\nYou're exempt from shift quota and can't clock into a shift while this is active.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'loa.approve', 'loa', loa._id.toString(), { staffId: loa.discordId });
+    return res.json({ success: true, loa, requestMessageUpdated });
+  } catch (err) {
+    console.error('LOA approve failed:', err);
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, res) => {
-  const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
-  if (!loa) return res.status(404).json({ error: 'LOA not found' });
-  if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
-  loa.status = 'denied'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); loa.denyReason = req.body.denyReason || null; await loa.save();
+  let loa = null;
+  try {
+    loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
+    if (!loa) return res.status(404).json({ error: 'LOA not found' });
+    if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
+    const denyReason = String((req.body || {}).denyReason || '').trim().slice(0, 500) || null;
+    const upd = await LeaveOfAbsence.updateOne(
+      { _id: loa._id, status: 'pending' },
+      { $set: { status: 'denied', reviewerId: req.userId, reviewedAt: new Date(), denyReason } },
+    );
+    if (!upd.modifiedCount) return res.status(409).json({ error: 'This LOA was already reviewed.' });
+    loa.status = 'denied'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); loa.denyReason = denyReason;
 
-  let requestMessageUpdated = false;
-  try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA deny message update failed:', e.message); }
+    let requestMessageUpdated = false;
+    try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA deny message update failed:', e.message); }
 
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:xmark:1482372774684000306> LOA Denied\nDenied by <@${req.userId}>.${loa.denyReason ? `\n\n> **Reason:** ${loa.denyReason}` : ''}`))] }).catch(() => null);
-  await writeAudit(req.userId, 'loa.deny', 'loa', loa._id.toString(), { staffId: loa.discordId, denyReason: loa.denyReason });
-  res.json({ success: true, loa, requestMessageUpdated });
+    await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:xmark:1482372774684000306> LOA Denied\nDenied by <@${req.userId}>.${loa.denyReason ? `\n\n> **Reason:** ${loa.denyReason}` : ''}`))] }).catch(() => null);
+    await writeAudit(req.userId, 'loa.deny', 'loa', loa._id.toString(), { staffId: loa.discordId, denyReason: loa.denyReason });
+    return res.json({ success: true, loa, requestMessageUpdated });
+  } catch (err) {
+    console.error('LOA deny failed:', err);
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 // Force-end an ACTIVE approved LOA (management override). Mirrors the
