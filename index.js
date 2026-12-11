@@ -91,7 +91,21 @@ async function fetchErlcStatus() {
   const rawText = await r.text();
   if (!r.ok) throw new Error(`ERLC ${r.status}: ${rawText.slice(0, 200)}`);
   const d = JSON.parse(rawText);
-  const parse = (arr) => (arr || []).map((p) => { const [u, i] = (p || '').split(':'); return { username: u, robloxId: i }; });
+  // ER:LC v2 returns player OBJECTS ({ Player, RobloxId, DiscordId, Team });
+  // v1 returned "username:id" strings. Handle both shapes.
+  const parse = (arr) => (arr || []).map((p) => {
+    if (p && typeof p === 'object') {
+      const rid = p.RobloxId ?? p.robloxId ?? p.UserId ?? p.Id ?? p.id;
+      return {
+        username: p.Player || p.Username || p.username || p.Name || 'Unknown',
+        robloxId: rid !== undefined && rid !== null && rid !== '' ? String(rid) : undefined,
+        discordId: p.DiscordId || p.discordId || undefined,
+        team: p.Team || p.team || undefined,
+      };
+    }
+    const [u, i] = String(p || '').split(':');
+    return { username: u, robloxId: i || undefined };
+  });
   return {
     players: (d.Players || []).length,
     queue: (d.Queue || []).length,
@@ -231,15 +245,16 @@ app.get('/api/me/role', async (req, res) => {
   const isServerOwner = (await getGuildOwnerId().catch(() => null)) === me.id;
   const memberRoles = await getMemberRoleIds(me.id).catch(() => []);
   const staffFlags = discordStaffTierFlags(memberRoles, me.id);
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags });
+  const highRankAccess = await userHighRankAccess(me.id, memberRoles).catch(() => false);
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(me.id);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, discordId: me.id, username: me.username, ...staffFlags });
+  return res.json({ role: null, isMember: false, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -488,22 +503,42 @@ app.get('/api/management/loa', requireRole(MGMT_ROLES), async (req, res) => {
   res.json(loas);
 });
 
+// Rebuilds the Discord request message exactly like the bot does
+// (bot utils/loa.js updateRequestMessage): details container + result
+// footer, buttons removed. Returns true when the edit landed; throws on
+// Discord errors so callers can surface requestMessageUpdated=false.
+async function updateLoaRequestMessage(loa) {
+  if (!loa.requestChannelId || !loa.requestMessageId) return false;
+  const fmt = (d) => { const t = Math.floor(new Date(d).getTime() / 1000); return `<t:${t}:F> (<t:${t}:R>)`; };
+  const label = loa.forceEndReason ? 'Force Ended' : loa.status === 'approved' ? 'Approved' : loa.status === 'denied' ? 'Denied' : loa.status === 'cancelled' ? 'Cancelled by requester' : 'Reviewed';
+  const suffix = loa.denyReason || loa.forceEndReason;
+  const container = {
+    type: 17,
+    components: [
+      { type: 10, content: `### <:clock_var_2:1515840425628270653> Leave of Absence Request` },
+      { type: 10, content: `> **Staff Member:** <@${loa.discordId}>\n> **Duration:** ${loa.days} day${loa.days === 1 ? '' : 's'}\n> **Starts:** ${fmt(loa.startsAt)}\n> **Ends:** ${fmt(loa.endsAt)}\n> **Reason:** ${loa.reason}` },
+      { type: 10, content: `-# **${label}** by <@${loa.reviewerId}>${suffix ? ` — ${suffix}` : ''}` },
+    ],
+  };
+  await discordRest('PATCH', `/channels/${loa.requestChannelId}/messages/${loa.requestMessageId}`, {
+    components: [container], allowed_mentions: { parse: [] },
+  });
+  return true;
+}
+
 app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req, res) => {
   const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
   if (!loa) return res.status(404).json({ error: 'LOA not found' });
   if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
   loa.status = 'approved'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); await loa.save();
 
-  if (loa.requestChannelId && loa.requestMessageId) {
-    await editChannelMessage(loa.requestChannelId, loa.requestMessageId, {
-      components: [C.loaResolvedContainer(loa, { action: 'approved', reviewerId: req.userId })],
-    });
-  }
+  let requestMessageUpdated = false;
+  try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA approve message update failed:', e.message); }
 
   await addRole(loa.discordId, ROLES.LOA, 'Approved LOA via Dashboard').catch(err => console.error('addRole LOA:', err.message));
-  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}`))] });
+  await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> LOA Approved\nApproved by <@${req.userId}>.\n\n> **Starts:** ${fmtDiscordTs(loa.startsAt)}\n> **Ends:** ${fmtDiscordTs(loa.endsAt)}\n\nYou're exempt from shift quota and can't clock into a shift while this is active.`))] });
   await writeAudit(req.userId, 'loa.approve', 'loa', loa._id.toString(), { staffId: loa.discordId });
-  res.json({ success: true, loa });
+  res.json({ success: true, loa, requestMessageUpdated });
 });
 
 app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, res) => {
@@ -512,15 +547,41 @@ app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, re
   if (loa.status !== 'pending') return res.status(400).json({ error: `Already ${loa.status}` });
   loa.status = 'denied'; loa.reviewerId = req.userId; loa.reviewedAt = new Date(); loa.denyReason = req.body.denyReason || null; await loa.save();
 
-  if (loa.requestChannelId && loa.requestMessageId) {
-    await editChannelMessage(loa.requestChannelId, loa.requestMessageId, {
-      components: [C.loaResolvedContainer(loa, { action: 'denied', reviewerId: req.userId, denyReason: loa.denyReason })],
-    });
-  }
+  let requestMessageUpdated = false;
+  try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA deny message update failed:', e.message); }
 
   await sendDM(loa.discordId, { components: [C.container(C.text(`# <a:xmark:1482372774684000306> LOA Denied\nDenied by <@${req.userId}>.${loa.denyReason ? `\n\n> **Reason:** ${loa.denyReason}` : ''}`))] });
   await writeAudit(req.userId, 'loa.deny', 'loa', loa._id.toString(), { staffId: loa.discordId, denyReason: loa.denyReason });
-  res.json({ success: true, loa });
+  res.json({ success: true, loa, requestMessageUpdated });
+});
+
+// Force-end an ACTIVE approved LOA (management override). Mirrors the
+// bot's endEarly semantics — endsAt pulled to now, LOA role removed —
+// plus a reasoned DM and the Discord request message switched to
+// "Force Ended". The role is removed here, so the bot's expiry sweep
+// finds nothing to do afterwards (no duplicate welcome-back DM).
+app.post('/api/management/loa/:id/force-end', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (reason.length < 3) return res.status(400).json({ error: 'A reason (at least 3 characters) is required to force-end an LOA.' });
+    const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
+    if (!loa) return res.status(404).json({ error: 'LOA not found.' });
+    if (loa.status !== 'approved') return res.status(400).json({ error: 'Only an approved, active LOA can be force-ended.' });
+    if (new Date(loa.endsAt) < new Date()) return res.status(400).json({ error: 'This LOA has already ended.' });
+    const originalEndsAt = loa.endsAt;
+    loa.endsAt = new Date();
+    loa.forceEndedBy = req.userId;
+    loa.forceEndedAt = new Date();
+    loa.forceEndReason = reason;
+    loa.reviewerId = req.userId;
+    await loa.save();
+    await removeRole(loa.discordId, ROLES.LOA, 'LOA force ended via Dashboard').catch(() => null);
+    let requestMessageUpdated = false;
+    try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA force-end message update failed:', e.message); }
+    await sendDM(loa.discordId, { components: [C.container(C.text(`# <:clock_var_2:1515840425628270653> LOA Force Ended\nYour Leave of Absence has been ended early by <@${req.userId}>.\n\n> **Reason:** ${reason}\n> **Was due to end:** ${fmtDiscordTs(originalEndsAt)}\n\nQuota tracking resumes as normal.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'loa.force_end', 'loa', loa._id.toString(), { staffId: loa.discordId, reason });
+    res.json({ success: true, loa, requestMessageUpdated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ─── BOLO ───
@@ -1235,7 +1296,7 @@ app.get('/api/admin/discord/channels', requireRole(['ownership']), async (req, r
     res.json({ channels: list });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-const AUDIT_ACTION_LABELS = { 1: 'Server Update', 10: 'Channel Created', 11: 'Channel Updated', 12: 'Channel Deleted', 13: 'Channel Overwrites Created', 14: 'Channel Overwrites Updated', 15: 'Channel Overwrites Deleted', 16: 'Channel Position Updated', 20: 'Member Kicked', 21: 'Members Pruned', 22: 'Member Banned', 23: 'Member Unbanned', 24: 'Member Updated', 25: 'Member Roles Updated', 26: 'Member Moved', 27: 'Member Disconnected', 28: 'Bot Added', 30: 'Role Created', 31: 'Role Updated', 32: 'Role Deleted', 33: 'Role Position Updated', 40: 'Invite Created', 41: 'Invite Updated', 42: 'Invite Deleted', 50: 'Webhook Created', 51: 'Webhook Updated', 52: 'Webhook Deleted', 60: 'Emoji Created', 61: 'Emoji Updated', 62: 'Emoji Deleted', 72: 'Message Deleted', 73: 'Messages Bulk Deleted', 74: 'Message Pinned', 75: 'Message Unpinned', 80: 'Integration Created', 81: 'Integration Updated', 82: 'Integration Deleted', 110: 'Thread Created', 111: 'Thread Updated', 112: 'Thread Deleted', 140: 'AutoMod Rule Created', 141: 'AutoMod Rule Updated', 142: 'AutoMod Rule Deleted', 143: 'AutoMod Blocked Message', 144: 'AutoMod Flagged to Channel', 145: 'AutoMod User Timeout', 146: 'AutoMod User Quarantined' };
+const AUDIT_ACTION_LABELS = { 1: 'Server Update', 10: 'Channel Created', 11: 'Channel Updated', 12: 'Channel Deleted', 13: 'Channel Overwrites Created', 14: 'Channel Overwrites Updated', 15: 'Channel Overwrites Deleted', 16: 'Channel Position Updated', 20: 'Member Updated', 21: 'Member Roles Updated', 22: 'Members Pruned', 23: 'Member Banned', 24: 'Member Unbanned', 25: 'Member Kicked', 26: 'Member Disconnected', 27: 'Member Moved', 28: 'Bot Added', 30: 'Role Created', 31: 'Role Updated', 32: 'Role Deleted', 33: 'Role Position Updated', 40: 'Invite Created', 41: 'Invite Updated', 42: 'Invite Deleted', 50: 'Webhook Created', 51: 'Webhook Updated', 52: 'Webhook Deleted', 60: 'Emoji Created', 61: 'Emoji Updated', 62: 'Emoji Deleted', 72: 'Message Deleted', 73: 'Messages Bulk Deleted', 74: 'Message Pinned', 75: 'Message Unpinned', 80: 'Integration Created', 81: 'Integration Updated', 82: 'Integration Deleted', 110: 'Thread Created', 111: 'Thread Updated', 112: 'Thread Deleted', 140: 'AutoMod Rule Created', 141: 'AutoMod Rule Updated', 142: 'AutoMod Rule Deleted', 143: 'AutoMod Blocked Message', 144: 'AutoMod Flagged to Channel', 145: 'AutoMod User Timeout', 146: 'AutoMod User Quarantined' };
 app.get('/api/admin/discord/audit-logs', requireRole(['ownership']), async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit, 10) || 25, 50);
@@ -1341,25 +1402,49 @@ app.post('/api/admin/marketplace/ads/:id/move', requireRole(['ownership']), asyn
     res.json({ success: true, ads: queued.map(x => enrichAd(x.toObject(), names)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Mirrors bot /marketplace give: DM a Claim Asset button (custom_id
+// mp_claim_gift_<guild>_<tier>); the bot's claim handler assigns the
+// role on click (+ Premium VC setup DM for Premium). No instant role.
 app.post('/api/admin/marketplace/grant-role', requireRole(['ownership']), async (req, res) => {
   try {
     const { discordId, gamepassId } = req.body || {};
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
     const tier = MARKETPLACE_TIERS[String(gamepassId)];
     if (!tier || tier.type !== 'role') return res.status(400).json({ error: 'Pick a role item (AKSRP Plus / Premium).' });
     if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'A valid Discord user ID is required.' });
-    await addRole(String(discordId), tier.roleId, `Marketplace ${tier.name} granted via dashboard by ${req.userId}`);
-    await writeAudit(req.userId, 'marketplace.role_grant', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId });
-    res.json({ success: true });
+    const container = C.container(
+      C.text(`<a:checkmark:1482036290022015014> **You have been gifted a ${tier.name} for free!**\n> **Reason:** ${reason || 'Gifted by the staff team'}\n\nClick the button below to claim your asset.`),
+      C.actionRow(C.button({ customId: `mp_claim_gift_${GUILD_ID}_${String(gamepassId)}`, label: 'Claim Asset', style: C.BTN_STYLE.SUCCESS })),
+    );
+    const sent = await sendDM(String(discordId), { components: [container] }).catch(() => null);
+    if (!sent?.id) return res.status(502).json({ error: 'Could not DM the user (their DMs may be closed). Nothing was granted — ask them to open their DMs and try again.' });
+    await writeAudit(req.userId, 'marketplace.role_grant_dm', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId, reason: reason || null });
+    res.json({ success: true, dmSent: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Mirrors bot /marketplace revoke (role path): remove role, delete
+// their Premium VC if Premium, and DM a plain-text revocation notice.
 app.post('/api/admin/marketplace/revoke-role', requireRole(['ownership']), async (req, res) => {
   try {
     const { discordId, gamepassId } = req.body || {};
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
     const tier = MARKETPLACE_TIERS[String(gamepassId)];
     if (!tier || tier.type !== 'role') return res.status(400).json({ error: 'Pick a role item (AKSRP Plus / Premium).' });
     if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'A valid Discord user ID is required.' });
     await removeRole(String(discordId), tier.roleId, `Marketplace ${tier.name} revoked via dashboard by ${req.userId}`);
-    await writeAudit(req.userId, 'marketplace.role_revoke', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId });
+    if (tier.roleId === '1459609014840328386') {
+      const vc = await PremiumVC.findOne({ guildId: GUILD_ID, userId: String(discordId) }).lean().catch(() => null);
+      if (vc?.channelId) {
+        await discordRest('DELETE', `/channels/${vc.channelId}`).catch(() => null);
+        await PremiumVC.deleteOne({ _id: vc._id }).catch(() => null);
+      }
+    }
+    // Plain-text DM like the bot (no V2 flags on a content-only message)
+    try {
+      const dm = await discordRest('POST', '/users/@me/channels', { recipient_id: String(discordId) });
+      if (dm?.id) await discordRest('POST', `/channels/${dm.id}/messages`, { content: `<a:xmark:1482372774684000306> **Your ${tier.name} role has been revoked.**\n> **Reason:** ${reason || 'Revoked by the staff team'}` });
+    } catch {}
+    await writeAudit(req.userId, 'marketplace.role_revoke', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId, reason: reason || null });
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1914,31 +1999,46 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
 
 app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) => {
   try {
-    const data = await discordFetchAuditLog({ actionTypes: [22, 23, 20, 24], limit: 100 });
     const out = [];
-    for (const e of data.audit_log_entries || []) {
-      let kind = null;
-      if (e.action_type === 22) kind = 'ban';
-      else if (e.action_type === 23) kind = 'unban';
-      else if (e.action_type === 20) kind = 'kick';
-      else if (e.action_type === 24) {
-        const timeoutChange = (e.changes || []).find((c) => c.key === 'communication_disabled_until');
-        if (!timeoutChange) continue;
-        kind = timeoutChange.new_value ? 'timeout' : 'timeout_removed';
+    let auditError = null;
+    const auditUsers = new Map();
+    // Discord audit log (needs the bot's View Audit Log permission).
+    // Types: 23 = member ban add, 24 = member ban remove, 25 = member kick,
+    // 20 = member update (timeouts show as communication_disabled_until).
+    try {
+      const qs = [23, 24, 25, 20].map((t) => `action_type=${t}`).join('&');
+      const data = await discordRest('GET', `/guilds/${GUILD_ID}/audit-logs?limit=100&${qs}`);
+      for (const u of data?.users || []) if (u?.id) auditUsers.set(u.id, u.global_name || u.username);
+      for (const e of data?.audit_log_entries || []) {
+        let kind = null;
+        if (e.action_type === 23) kind = 'ban';
+        else if (e.action_type === 24) kind = 'unban';
+        else if (e.action_type === 25) kind = 'kick';
+        else if (e.action_type === 20) {
+          const ch = (e.changes || []).find((c) => c.key === 'communication_disabled_until');
+          if (!ch) continue;
+          kind = ch.new_value ? 'timeout' : 'timeout_removed';
+        }
+        if (!kind) continue;
+        const atMs = e.id ? Number((BigInt(e.id) >> 22n) + 1420070400000n) : 0;
+        out.push({ id: String(e.id), source: 'audit', action: kind, reason: e.reason || null, targetId: e.target_id, executorId: e.user_id, at: atMs ? new Date(atMs).toISOString() : null, _ts: atMs });
       }
-      if (!kind) continue;
-      out.push({
-        id: e.id,
-        action: kind,
-        reason: e.reason || null,
-        targetId: e.target_id,
-        executorId: e.user_id,
-        at: e.id ? new Date(Number(BigInt(e.id) >> 22n) + 1420070400000).toISOString() : null,
-      });
-    }
-    out.sort((a, b) => String(b.id).localeCompare(String(a.id)));
-    // Names (cached REST lookups, best effort).
-    const nameCache = new Map();
+    } catch (err) { auditError = err.message; }
+    // Bot ModCase records merged in (and used as fallback when the audit
+    // log is unavailable): /ban, unban, kicks and bot timeouts write these.
+    try {
+      const cases = await ModCase.find({ action: { $in: ['ban', 'unban', 'kick', 'timeout', 'timeout-remove', 'timeout_removed'] } }).sort({ timestamp: -1 }).limit(50).lean();
+      for (const c of cases) {
+        const kind = (c.action === 'timeout-remove' || c.action === 'timeout_removed') ? 'timeout_removed' : c.action;
+        const ts = c.timestamp ? new Date(c.timestamp).getTime() : 0;
+        const dupe = out.some((r) => r.targetId === c.userId && r.action === kind && ts && Math.abs((r._ts || 0) - ts) < 180000);
+        if (dupe) continue;
+        out.push({ id: `case-${c._id}`, source: 'bot', action: kind, reason: c.reason || null, targetId: c.userId, executorId: c.moderatorId || null, at: c.timestamp ? new Date(c.timestamp).toISOString() : null, _ts: ts });
+      }
+    } catch {}
+    if (!out.length && auditError) return res.status(502).json({ error: `Discord audit log unavailable: ${auditError}` });
+    out.sort((a, b) => (b._ts || 0) - (a._ts || 0));
+    const nameCache = new Map(auditUsers);
     const nameFor = async (id) => {
       if (!id || id === GUILD_ID) return 'Discord';
       if (nameCache.has(id)) return nameCache.get(id);
@@ -1950,11 +2050,13 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
       nameCache.set(id, name);
       return name;
     };
-    for (const row of out.slice(0, 50)) {
+    const rows = out.slice(0, 50);
+    for (const row of rows) {
       row.targetName = await nameFor(row.targetId);
       row.executorName = await nameFor(row.executorId);
+      delete row._ts;
     }
-    res.json(out.slice(0, 50));
+    res.json(rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -2172,8 +2274,8 @@ function ordinalLabel(n) {
 // all include banners) and it silently never posts. Guard: honour env
 // overrides (INFRACTION_BANNER_TOP_URL / _BOTTOM), HEAD-check hourly, and
 // omit dead galleries instead of losing the message.
-const INFRACTION_TOP_BANNER_URL = process.env.INFRACTION_BANNER_TOP_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576575056396423309/Arkansas-infraction.png?ex=6b0d6b70&is=6b0c19f0&hm=7205b9316241ee3dabce0495c4a510e96d36b76c4b2c581019081f410967d218&';;
-const INFRACTION_BOTTOM_BANNER_URL = process.env.INFRACTION_BANNER_BOTTOM_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';;
+const INFRACTION_TOP_BANNER_URL = process.env.INFRACTION_BANNER_TOP_URL || 'https://i.ibb.co/DfV8HZby/Arkansas-infraction.png';;
+const INFRACTION_BOTTOM_BANNER_URL = process.env.INFRACTION_BANNER_BOTTOM_URL || 'https://i.ibb.co/m5zMgn6K/Arkansas-footer.png';;
 let _infractionBannerCache = { at: 0, top: null, bottom: null };
 async function _bannerUsable(url) {
   if (!url) return false;
@@ -2810,4 +2912,427 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
 app.get('/', (req, res) => res.json({ message: 'ASRP API Live' }));
 
 const PORT = process.env.PORT || 3000;
+// ─── TRACKERS / MY STAFF / IN-GAME REPORTS / HIGH RANKS / SUGGESTIONS ───
+const ApplicationSubmission = mongoose.model('ApplicationSubmission', new mongoose.Schema({}, { strict: false }));
+const Suggestion = mongoose.model('Suggestion', new mongoose.Schema({}, { strict: false }));
+const PlayerReport = mongoose.model('PlayerReport', new mongoose.Schema({}, { strict: false }));
+const StaffBlacklist = mongoose.model('StaffBlacklist', new mongoose.Schema({}, { strict: false }));
+const PremiumVC = mongoose.model('PremiumVC', new mongoose.Schema({}, { strict: false }));
+
+const HIGH_RANK_ROLE_ID_API = '1482033963781325002'; // bot utils/ranks.js High Rank badge (REVIEW_ROLE_ID in applicationWorkflow)
+let _guildRolesCache = null;
+async function getGuildRolesCached() {
+  if (_guildRolesCache && Date.now() - _guildRolesCache.at < 300000) return _guildRolesCache.roles;
+  const roles = await discordRest('GET', `/guilds/${GUILD_ID}/roles?limit=250`);
+  _guildRolesCache = { at: Date.now(), roles: Array.isArray(roles) ? roles : [] };
+  return _guildRolesCache.roles;
+}
+// Mirrors bot hasRoleOrHigher(member, HIGH_RANK_ROLE_ID): server owner passes;
+// otherwise the member's highest role position must be >= the High Rank role's.
+async function userHighRankAccess(discordId, memberRoleIds) {
+  try {
+    if (!discordId) return false;
+    if (discordId === (await getGuildOwnerId().catch(() => null))) return true;
+    const roles = memberRoleIds || await getMemberRoleIds(discordId).catch(() => []);
+    if (!roles?.length) return false;
+    const all = await getGuildRolesCached();
+    const target = all.find((r) => r.id === HIGH_RANK_ROLE_ID_API);
+    if (!target) return false;
+    const pos = new Map(all.map((r) => [r.id, r.position || 0]));
+    return roles.some((id) => (pos.get(id) ?? -1) >= target.position);
+  } catch { return false; }
+}
+async function requireHighRank(req, res, next) {
+  if (!req.userId) return res.status(401).json({ error: 'Sign in required.' });
+  const ok = await userHighRankAccess(req.userId).catch(() => false);
+  if (!ok) return res.status(403).json({ error: 'Only the High Rank role or higher can review applications.' });
+  return next();
+}
+// Signed CDN banner URLs expire; verify before embedding or Discord rejects
+// the whole message. Falls back to scanning the banner upload channel.
+async function usableBannerUrl(url, filename) {
+  if (!url) return null;
+  try { const r = await fetch(url, { headers: { Range: 'bytes=0-0' } }); if (r.ok) return url; } catch {}
+  try {
+    const chId = process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205';
+    const msgs = await discordRest('GET', `/channels/${chId}/messages?limit=50`).catch(() => null);
+    for (const m of msgs || []) {
+      const att = (m.attachments || []).find((a) => a.name === filename);
+      if (att?.url) return att.url;
+    }
+  } catch {}
+  return null;
+}
+const galleryComp = (url) => (url ? [{ type: 12, items: [{ media: { url } }] }] : []);
+const sepComp = (spacing = 1) => ({ type: 14, divider: true, spacing });
+async function discordUsername(id, cache) {
+  if (!id) return null;
+  if (cache?.has(id)) return cache.get(id);
+  let name = null;
+  try {
+    const r = await fetch(`${DISCORD_API}/users/${id}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+    if (r.ok) name = (await r.json()).username || null;
+  } catch {}
+  cache?.set(id, name);
+  return name;
+}
+
+// ─── SELF-SERVICE TRACKERS (status only, no content) ───
+app.get('/api/track/application', async (req, res) => {
+  try {
+    const id = String(req.query.discordId || '').trim();
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
+    const doc = await ApplicationSubmission.findOne({ guildId: GUILD_ID, applicantId: id }).sort({ createdAt: -1 }).lean();
+    if (!doc) return res.json({ found: false });
+    res.json({
+      found: true, type: doc.type, status: doc.status, decision: doc.decision || null,
+      reviewReason: doc.decision === 'denied' ? (doc.reviewReason || null) : null,
+      submittedAt: doc.submittedAt || doc.createdAt || null, reviewedAt: doc.reviewedAt || null, updatedAt: doc.updatedAt || null,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/track/appeal', async (req, res) => {
+  try {
+    const id = String(req.query.discordId || '').trim();
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
+    const doc = await Appeal.findOne({ discordId: id }).sort({ createdAt: -1 }).lean();
+    if (!doc) return res.json({ found: false });
+    res.json({
+      found: true, type: doc.type, status: doc.status,
+      reviewNote: doc.status === 'denied' ? (doc.reviewNote || null) : null,
+      createdAt: doc.createdAt || null, reviewedAt: doc.reviewedAt || null,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── MY STAFF SUMMARY ───
+app.get('/api/me/staff-summary', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const meId = req.userId;
+    const now = new Date();
+    const weekStart = new Date(now);
+    weekStart.setDate(now.getDate() - now.getDay());
+    weekStart.setHours(0, 0, 0, 0);
+    const [agg, quotaDoc, activeShift, loa, receivedActive, issuedCount, pendingApps] = await Promise.all([
+      Shift.aggregate([
+        { $match: { guildId: GUILD_ID, discordId: meId, status: 'ended', startedAt: { $gte: weekStart } } },
+        { $group: { _id: '$discordId', totalMs: { $sum: '$durationMs' }, shifts: { $sum: 1 } } },
+      ]).catch(() => []),
+      Quota.findOne({ guildId: GUILD_ID, discordId: meId }).lean().catch(() => null),
+      Shift.findOne({ guildId: GUILD_ID, discordId: meId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }).lean().catch(() => null),
+      LeaveOfAbsence.findOne({ guildId: GUILD_ID, discordId: meId, $or: [{ status: 'pending' }, { status: 'approved', endsAt: { $gte: now } }] }).sort({ requestedAt: -1 }).lean().catch(() => null),
+      StaffInfraction.countDocuments({ guildId: GUILD_ID, userId: meId, status: 'active' }).catch(() => 0),
+      StaffInfraction.countDocuments({ guildId: GUILD_ID, issuedById: meId }).catch(() => 0),
+      userHighRankAccess(meId).then((ok) => (ok ? ApplicationSubmission.countDocuments({ guildId: GUILD_ID, status: 'submitted' }).catch(() => 0) : 0)).catch(() => 0),
+    ]);
+    const completedMinutes = agg[0] ? Math.floor((agg[0].totalMs || 0) / 60000) : 0;
+    const targetMinutes = quotaDoc?.targetMinutes ?? 120;
+    res.json({
+      weekStart,
+      completedMinutes, targetMinutes,
+      percent: targetMinutes > 0 ? Math.min(100, Math.round((completedMinutes / targetMinutes) * 100)) : 0,
+      shiftsThisWeek: agg[0]?.shifts || 0,
+      activeShift: activeShift ? { status: activeShift.status, startedAt: activeShift.startedAt } : null,
+      loa: loa ? { status: loa.status, startsAt: loa.startsAt, endsAt: loa.endsAt, days: loa.days } : null,
+      activeInfractions: receivedActive, issuedCount, pendingApplications: pendingApps,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── IN-GAME PLAYER REPORT (mirrors bot /report modal flow) ───
+const REPORT_LOG_CHANNEL_ID_API = '1503011051011051551';
+app.post('/api/member/report', requireMember(), async (req, res) => {
+  try {
+    const player = String(req.body?.player || '').trim().slice(0, 100);
+    const rule = String(req.body?.rule || '').trim().slice(0, 120);
+    const desc = String(req.body?.description || '').trim().slice(0, 1500);
+    const evidence = String(req.body?.evidence || '').trim().slice(0, 500);
+    if (!player || !rule || !desc) return res.status(400).json({ error: 'Player, rule and description are required.' });
+    let robloxId = 'Unknown', robloxProfile = 'Unknown';
+    try {
+      const r = await fetch('https://users.roblox.com/v1/usernames/users', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usernames: [player], excludeBannedUsers: true }),
+      });
+      const d = await r.json().catch(() => null);
+      if (d?.data?.length) { robloxId = String(d.data[0].id); robloxProfile = `https://www.roblox.com/users/${robloxId}/profile`; }
+    } catch {}
+    const report = await PlayerReport.create({
+      guildId: GUILD_ID, submitterId: req.userId, reportedRobloxId: robloxId, reportedRobloxName: player,
+      reason: `${rule} - ${desc}`, evidence: evidence || 'None provided', status: 'pending',
+    });
+    const container = {
+      type: 17,
+      components: [
+        { type: 10, content: `##  <:Arkansas_Logo:1576645425304183095>  AKSRP Player report\n-# CC: <@&1459609014873620795> \nNew player report submitted:\n- Submitted by: <@${req.userId}>\n\n### Report: \n- Reported user: ${player}\n- Roblox account: [${player}](${robloxProfile}) \n- Reported for: **${rule}**\n- Description: ${desc}\n- Proof: ||${evidence || 'None provided'}|| \n-# Submitted via the web dashboard` },
+        sepComp(1),
+        { type: 1, components: [
+          { type: 2, custom_id: `report_approve_${report._id}`, label: 'Approve report', emoji: { id: '1482036290022015014', name: 'checkmark', animated: true }, style: 3 },
+          { type: 2, custom_id: `report_deny_${report._id}`, label: 'Deny report', emoji: { id: '1482372774684000306', name: 'xmark', animated: true }, style: 4 },
+          { type: 2, custom_id: `report_ticket_${report._id}`, label: 'Open a ticket with submitter', emoji: { id: '1509567078250582056', name: 'shield' }, style: 2 },
+        ] },
+      ],
+    };
+    const sent = await sendChannelMessage(REPORT_LOG_CHANNEL_ID_API, { components: [container], mentionRoles: ['1459609014873620795'] }).catch(() => null);
+    if (sent?.id) { report.staffMessageId = sent.id; await report.save().catch(() => null); }
+    await writeAudit(req.userId, 'report.create', 'playerReport', String(report._id), { player, rule });
+    res.status(201).json({ success: true, reportId: String(report._id), posted: !!sent?.id });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── HIGH RANKS: APPLICATION REVIEWS (mirrors bot applicationWorkflow) ───
+const APPLICATION_RESULT_CHANNEL_ID = '1482131323895288071';
+const APPLICATION_TYPES_API = {
+  discord_staff: { label: 'Discord Staff Application', roleIds: ['1459609014865236030', '1482017095117176873'] },
+  erlc_staff: { label: 'ER:LC Staff', roleIds: ['1459609014852784441'] },
+  partnership_manager: { label: 'Partnership Manager', roleIds: ['1482026339790754085'] },
+};
+const APPLICATION_QUESTIONS_API = {
+  erlc_staff: [
+    { key: 'roblox', label: 'Roblox Username and User ID' }, { key: 'discord', label: 'Discord Username and User ID' },
+    { key: 'standout', label: 'What sets you apart?' }, { key: 'experience', label: 'Past experience (optional)' },
+    { key: 'rdm', label: 'What is RDM?' }, { key: 'vdm', label: 'What is VDM?' }, { key: 'ua', label: 'What is UA?' },
+    { key: 'modcall', label: 'How would you handle this modcall?', prompt: 'You arrive on a chaotic mod scene where people are talking over each other. How would you handle it?' },
+    { key: 'notes', label: 'Any notes? (optional)' },
+  ],
+  discord_staff: [
+    { key: 'discord', label: 'Discord Username and User ID' }, { key: 'why', label: 'Why do you want to become Discord Staff?' },
+    { key: 'standout', label: 'What sets you apart?' }, { key: 'history', label: 'Prior moderation history? (Yes/No)' },
+    { key: 'argument', label: 'How would you handle a major argument?' }, { key: 'notes', label: 'Experience or notes (optional)' },
+  ],
+  partnership_manager: [
+    { key: 'discord', label: 'Discord Username and User ID' }, { key: 'why', label: 'Why become a Partnership Manager?' },
+    { key: 'requirements', label: 'If a server does not meet our requirements, what would you do?' },
+  ],
+};
+const APPLICATION_RESULT_TOP = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574951362920591/Arkansas-results.png?ex=6b0d6b57&is=6b0c19d7&hm=03d3100aea6b9b1e7d4a38b6badb2423306d5af9e4e4ef9ec2bf9695ded52c52&';
+const APPLICATION_TOP_BANNER = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574950536515824/Arkansas-application.png?ex=6b0d6b57&is=6b0c19d7&hm=bebed77999d90ee0af350c05337eff9d5f8479bac8c5244783ce69b776b999c2&';
+const FOOTER_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
+
+async function buildApplicationResultContainerApi({ approved, applicantId, reviewerId, typeLabel }) {
+  const body = approved
+    ? `# Application Results\n \nHello <@${applicantId}>, we would like to announce that you have **passed** your application for ${typeLabel}, you can see information below!\n\n> ### Information:\n- Applicant: <@${applicantId}>\n- Reviewed by: <@${reviewerId}>\n- Application type: ${typeLabel}\n\n-# Information: If you did not recieve your roles within **24 hours** open a Directive ticket in  <#1459609015809085492>.\n `
+    : `# Application Results\n \nHello <@${applicantId}>, we regret to announce that you have **failed** your application for ${typeLabel}, you can see information below!\n\n> ### Information:\n- Applicant: <@${applicantId}>\n- Reviewed by: <@${reviewerId}>\n- Application type: ${typeLabel}\n\n-# Information: If you think that this choice was false or a mistake was made please open a ticket in  <#1459609015809085492>.\n `;
+  const top = await usableBannerUrl(APPLICATION_RESULT_TOP, 'Arkansas-results.png');
+  const bottom = await usableBannerUrl(FOOTER_BANNER_URL, 'Arkansas-footer.png');
+  const components = [];
+  components.push(...galleryComp(top));
+  if (top) components.push(sepComp(1));
+  components.push({ type: 9, components: [{ type: 10, content: body }], accessory: { type: 2, custom_id: 'p_344170687637753858', label: approved ? 'Status: Passed' : 'Status: Failed', style: approved ? 3 : 4, disabled: true } });
+  if (bottom) components.push(sepComp(1), ...galleryComp(bottom));
+  return { type: 17, accent_color: approved ? 1306958 : 15799063, components };
+}
+
+async function buildSubmissionContainerApi(doc) {
+  const typeInfo = APPLICATION_TYPES_API[doc.type] || { label: doc.type };
+  const robloxAnswer = doc.answers?.roblox || '';
+  const typedRobloxId = robloxAnswer.match(/\b\d{5,20}\b/)?.[0];
+  const verifiedId = String(doc.verifiedRoblox?.robloxId || '');
+  const robloxId = /^\d{5,20}$/.test(verifiedId) ? verifiedId : typedRobloxId;
+  const robloxName = robloxId === verifiedId ? doc.verifiedRoblox?.username : null;
+  const robloxLine = robloxId
+    ? `${robloxName ? `**${robloxName}** · ` : ''}[Roblox profile](https://www.roblox.com/users/${robloxId}/profile) · ID \`${robloxId}\`${robloxName ? ' · **Verified**' : ''}`
+    : 'Not provided';
+  const components = [];
+  const top = await usableBannerUrl(APPLICATION_TOP_BANNER, 'Arkansas-application.png');
+  components.push(...galleryComp(top));
+  components.push({ type: 10, content: `## New Application\n-# CC: <@&${HIGH_RANK_ROLE_ID_API}>\n<@${doc.applicantId}> has submitted a **${typeInfo.label}**. Review the answers below.\n\n### Application\n> Applicant: <@${doc.applicantId}>\n> Discord user ID: \`${doc.applicantId}\`\n> Roblox: ${robloxLine}\n\n**Application questions**` });
+  const questions = APPLICATION_QUESTIONS_API[doc.type] || [];
+  const answerBlocks = questions.map((q, idx) => `**${idx + 1}. ${q.prompt || q.label}**\n${doc.answers?.[q.key] || '*No answer provided*'}`);
+  for (let i = 0; i < answerBlocks.length; i += 3) components.push({ type: 10, content: answerBlocks.slice(i, i + 3).join('\n\n') });
+  const reviewed = doc.status === 'reviewed';
+  const decisionLabel = doc.decision === 'approved' ? 'Approved' : doc.decision === 'denied' ? 'Denied' : 'Reviewed';
+  const buttons = reviewed
+    ? [{ type: 2, custom_id: `application_review_status_${doc._id}`, label: decisionLabel, style: doc.decision === 'approved' ? 3 : doc.decision === 'denied' ? 4 : 2, disabled: true }]
+    : [
+        { type: 2, custom_id: `application_review_pass_${doc._id}`, label: 'Pass', emoji: { id: '1515840419848786012', name: 'check_mark' }, style: 3, disabled: doc.status !== 'submitted' },
+        { type: 2, custom_id: `application_review_fail_${doc._id}`, label: 'Fail', emoji: { id: '1515840442023805089', name: 'shield1' }, style: 4, disabled: doc.status !== 'submitted' },
+      ];
+  buttons.push({ type: 2, custom_id: `application_open_ticket_${doc._id}`, label: 'Open Ticket with Applicant', emoji: { id: '1515840433547116685', name: 'id_card' }, style: 2, disabled: !!doc.ticketId });
+  components.push({ type: 1, components: buttons });
+  components.push(sepComp(1));
+  components.push({ type: 10, content: `-# Application ID: \`${doc._id}\` · AI screening: **${doc.screening?.decision || 'review'}**` });
+  const bottom = await usableBannerUrl(FOOTER_BANNER_URL, 'Arkansas-footer.png');
+  components.push(...galleryComp(bottom));
+  return { type: 17, components };
+}
+
+app.get('/api/highranks/applications', requireRole(STAFF_ROLES), requireHighRank, async (req, res) => {
+  try {
+    const view = req.query.view === 'recent' ? 'recent' : 'pending';
+    const docs = view === 'pending'
+      ? await ApplicationSubmission.find({ guildId: GUILD_ID, status: 'submitted' }).sort({ submittedAt: 1 }).limit(50).lean()
+      : await ApplicationSubmission.find({ guildId: GUILD_ID, status: 'reviewed' }).sort({ reviewedAt: -1 }).limit(20).lean();
+    const cache = new Map();
+    const out = [];
+    for (const d of docs) {
+      out.push({
+        id: String(d._id), type: d.type, typeLabel: APPLICATION_TYPES_API[d.type]?.label || d.type,
+        applicantId: d.applicantId, applicantName: await discordUsername(d.applicantId, cache),
+        answers: d.answers || {}, screening: d.screening || null,
+        status: d.status, decision: d.decision || null, reviewerId: d.reviewerId || null,
+        reviewReason: d.reviewReason || null, submittedAt: d.submittedAt || d.createdAt || null, reviewedAt: d.reviewedAt || null,
+        verifiedRoblox: d.verifiedRoblox || null,
+      });
+    }
+    res.json({ applications: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/highranks/applications/:id/decide', requireRole(STAFF_ROLES), requireHighRank, async (req, res) => {
+  try {
+    const decision = req.body?.decision === 'approve' ? 'approved' : req.body?.decision === 'deny' ? 'denied' : null;
+    if (!decision) return res.status(400).json({ error: 'decision must be "approve" or "deny".' });
+    const approved = decision === 'approved';
+    const reason = approved ? 'Passed application.' : String(req.body?.reason || '').trim().slice(0, 500);
+    if (!approved && reason.length < 3) return res.status(400).json({ error: 'A denial reason (3–500 characters) is required.' });
+    const claimed = await ApplicationSubmission.findOneAndUpdate(
+      { _id: req.params.id, guildId: GUILD_ID, status: 'submitted' },
+      { $set: { status: 'processing' } }, { new: true },
+    ).lean().catch(() => null);
+    if (!claimed) return res.status(409).json({ error: 'This application has already been reviewed or is unavailable.' });
+    const revert = () => ApplicationSubmission.updateOne({ _id: claimed._id }, { $set: { status: 'submitted' } }).catch(() => null);
+    const typeInfo = APPLICATION_TYPES_API[claimed.type];
+    if (!typeInfo) { await revert(); return res.status(400).json({ error: 'Unknown application type.' }); }
+    try {
+      if (approved) {
+        const blacklist = await StaffBlacklist.findOne({ guildId: GUILD_ID, discordId: claimed.applicantId, active: true }).lean().catch(() => null);
+        if (blacklist) { await revert(); return res.status(400).json({ error: `This applicant is blacklisted from staff applications (Case #${blacklist.caseNumber || 'unknown'}).` }); }
+        const member = await discordRest('GET', `/guilds/${GUILD_ID}/members/${claimed.applicantId}`).catch(() => null);
+        if (!member) { await revert(); return res.status(400).json({ error: 'Applicant is no longer in the server; no roles were assigned.' }); }
+        const guildRoles = await getGuildRolesCached();
+        const roleById = new Map(guildRoles.map((r) => [r.id, r]));
+        const botId = (await discordRest('GET', '/users/@me').catch(() => null))?.id;
+        const botMember = botId ? await discordRest('GET', `/guilds/${GUILD_ID}/members/${botId}`).catch(() => null) : null;
+        const botHighest = botMember ? Math.max(0, ...(botMember.roles || []).map((id) => roleById.get(id)?.position || 0)) : 0;
+        const assignable = typeInfo.roleIds.filter((id) => roleById.has(id) && roleById.get(id).position < botHighest);
+        if (assignable.length !== typeInfo.roleIds.length) { await revert(); return res.status(400).json({ error: 'One or more application roles are missing or above the bot role. No result was applied.' }); }
+        await discordRest('PATCH', `/guilds/${GUILD_ID}/members/${claimed.applicantId}`, { roles: [...new Set([...(member.roles || []), ...assignable])] });
+      }
+      const resultContainer = await buildApplicationResultContainerApi({ approved, applicantId: claimed.applicantId, reviewerId: req.userId, typeLabel: typeInfo.label });
+      const posted = await sendChannelMessage(APPLICATION_RESULT_CHANNEL_ID, { components: [resultContainer], mentionUsers: [...new Set([claimed.applicantId, req.userId])] }).catch(() => null);
+      if (!posted?.id) throw new Error(`Application results channel ${APPLICATION_RESULT_CHANNEL_ID} is unavailable.`);
+      const guildName = (await discordRest('GET', `/guilds/${GUILD_ID}`).catch(() => null))?.name || 'AKSRP';
+      const text = approved
+        ? `Congratulations! Your **${typeInfo.label}** for **${guildName}** has been approved.`
+        : `Your **${typeInfo.label}** for **${guildName}** was not approved at this time.`;
+      const dmText = `# ${approved ? '<a:checkmark:1482036290022015014>' : '<a:xmark:1482372774684000306>'} Application ${approved ? 'Approved' : 'Denied'}\n${text}\n> Reviewed by: <@${req.userId}>\n> Reason: ${reason || 'No reason provided.'}`;
+      await sendDM(claimed.applicantId, { components: [{ type: 17, components: [{ type: 10, content: dmText }] }] }).catch(() => null);
+    } catch (err) {
+      await revert();
+      return res.status(500).json({ error: err.message });
+    }
+    await ApplicationSubmission.updateOne({ _id: claimed._id }, { $set: { status: 'reviewed', decision, reviewerId: req.userId, reviewReason: reason, reviewedAt: new Date() } }).catch(() => null);
+    let editWarning = null;
+    try {
+      if (claimed.reviewChannelId && claimed.reviewMessageId) {
+        const submissionContainer = await buildSubmissionContainerApi({ ...claimed, status: 'reviewed', decision });
+        await editChannelMessage(claimed.reviewChannelId, claimed.reviewMessageId, { components: [submissionContainer] });
+      }
+    } catch (e) { editWarning = e.message; }
+    await writeAudit(req.userId, approved ? 'application.approve' : 'application.deny', 'application', String(claimed._id), { type: claimed.type, applicantId: claimed.applicantId, reason });
+    res.json({ success: true, decision, editWarning });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── SUGGESTIONS BOARD (same Suggestion collection + Discord posts as /suggest) ───
+const SUGGESTIONS_CHANNEL_ID_API = '1459609016043835403';
+function suggestionContainerApi(sg) {
+  const statusLabel = sg.status === 'approved'
+    ? '<a:checkmark:1482036290022015014> **Approved**'
+    : sg.status === 'denied'
+      ? '<a:xmark:1482372774684000306> **Denied**'
+      : '<:hazard:1516053028258451456> **Pending Review**';
+  const up = (sg.upvotes || []).length, down = (sg.downvotes || []).length;
+  const components = [
+    { type: 10, content: `# <:directive:1516048006699548794> New Suggestion` },
+    { type: 10, content: `> **<:members:1509563971190001764> Suggested By:** <@${sg.userId}>\n> **<:folder:1509564562322751719> Suggestion ID:** \`${sg.suggestionId}\`\n> **Status:** ${statusLabel}` },
+    sepComp(1),
+    { type: 10, content: sg.content },
+    sepComp(1),
+    { type: 10, content: `**<:dot:1515840430938259588> Upvotes:** \`${up}\`    **<:dot:1515840430938259588> Downvotes:** \`${down}\`` },
+  ];
+  if (sg.status !== 'pending' && sg.actionedBy) {
+    components.push({ type: 10, content: `**<:staff:1535976101682090005> ${sg.status === 'approved' ? 'Approved' : 'Denied'} By:** <@${sg.actionedBy}>${sg.actionReason ? `\n**Reason:** ${sg.actionReason}` : ''}` });
+  }
+  components.push(sepComp(1));
+  components.push({ type: 1, components: [
+    { type: 2, custom_id: `suggestion_vote_up_${sg.suggestionId}`, label: `Upvote (${up})`, style: 3, disabled: sg.status !== 'pending' },
+    { type: 2, custom_id: `suggestion_vote_down_${sg.suggestionId}`, label: `Downvote (${down})`, style: 4, disabled: sg.status !== 'pending' },
+  ] });
+  return { type: 17, components };
+}
+app.get('/api/suggestions', requireMember(), async (req, res) => {
+  try {
+    const docs = await Suggestion.find({ guildId: { $in: [GUILD_ID, null] } }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []);
+    const cache = new Map();
+    const out = [];
+    for (const d of docs) {
+      const up = d.upvotes || [], down = d.downvotes || [];
+      out.push({
+        suggestionId: d.suggestionId, userId: d.userId, username: await discordUsername(d.userId, cache),
+        content: d.content, status: d.status, upvotes: up.length, downvotes: down.length,
+        myVote: up.includes(req.userId) ? 'up' : down.includes(req.userId) ? 'down' : null,
+        actionedBy: d.actionedBy || null, actionReason: d.actionReason || null,
+        timestamp: d.timestamp || d.createdAt || null,
+      });
+    }
+    res.json({ suggestions: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/suggestions', requireMember(), async (req, res) => {
+  try {
+    const content = String(req.body?.content || '').trim().slice(0, 2000);
+    if (content.length < 10) return res.status(400).json({ error: 'Suggestion is too short (minimum 10 characters).' });
+    const suggestionId = `SUGG-${Date.now().toString(36).toUpperCase()}`;
+    const data = { suggestionId, userId: req.userId, content, status: 'pending', upvotes: [], downvotes: [] };
+    const sent = await sendChannelMessage(SUGGESTIONS_CHANNEL_ID_API, { components: [suggestionContainerApi(data)] }).catch(() => null);
+    if (!sent?.id) return res.status(502).json({ error: 'Could not post the suggestion to Discord. Try again shortly.' });
+    const saved = await Suggestion.create({ ...data, guildId: GUILD_ID, messageId: sent.id, channelId: sent.channel_id || SUGGESTIONS_CHANNEL_ID_API }).catch(() => null);
+    if (!saved) return res.status(500).json({ error: 'Database error saving the suggestion. Try again shortly.' });
+    await writeAudit(req.userId, 'suggestion.create', 'suggestion', suggestionId, {});
+    res.status(201).json({ success: true, suggestionId });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/suggestions/:id/vote', requireMember(), async (req, res) => {
+  try {
+    const direction = req.body?.vote === 'down' ? 'down' : req.body?.vote === 'up' ? 'up' : null;
+    if (!direction) return res.status(400).json({ error: 'vote must be "up" or "down".' });
+    const sg = await Suggestion.findOne({ suggestionId: req.params.id }).catch(() => null);
+    if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
+    if (sg.status !== 'pending') return res.status(400).json({ error: 'Voting is closed on this suggestion.' });
+    const uid = req.userId;
+    sg.upvotes = sg.upvotes || []; sg.downvotes = sg.downvotes || [];
+    const isUp = direction === 'up';
+    const already = isUp ? sg.upvotes.includes(uid) : sg.downvotes.includes(uid);
+    if (already) {
+      if (isUp) sg.upvotes = sg.upvotes.filter((x) => x !== uid); else sg.downvotes = sg.downvotes.filter((x) => x !== uid);
+    } else if (isUp) { sg.upvotes.push(uid); sg.downvotes = sg.downvotes.filter((x) => x !== uid); }
+    else { sg.downvotes.push(uid); sg.upvotes = sg.upvotes.filter((x) => x !== uid); }
+    await sg.save();
+    if (sg.channelId && sg.messageId) {
+      await editChannelMessage(sg.channelId, sg.messageId, { components: [suggestionContainerApi(sg.toObject())] }).catch(() => null);
+    }
+    res.json({ success: true, upvotes: sg.upvotes.length, downvotes: sg.downvotes.length, myVote: sg.upvotes.includes(uid) ? 'up' : sg.downvotes.includes(uid) ? 'down' : null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, res) => {
+  try {
+    const decision = req.body?.decision === 'approved' ? 'approved' : req.body?.decision === 'denied' ? 'denied' : null;
+    if (!decision) return res.status(400).json({ error: 'decision must be "approved" or "denied".' });
+    const sg = await Suggestion.findOne({ suggestionId: req.params.id }).catch(() => null);
+    if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
+    sg.status = decision;
+    sg.actionedBy = req.userId;
+    sg.actionReason = String(req.body?.reason || '').trim().slice(0, 500) || null;
+    await sg.save();
+    if (sg.channelId && sg.messageId) {
+      await editChannelMessage(sg.channelId, sg.messageId, { components: [suggestionContainerApi(sg.toObject())] }).catch(() => null);
+    }
+    await writeAudit(req.userId, 'suggestion.decide', 'suggestion', sg.suggestionId, { decision, reason: sg.actionReason });
+    res.json({ success: true, suggestionId: sg.suggestionId, status: sg.status });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+
 app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
