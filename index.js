@@ -474,6 +474,16 @@ function finalizeShiftDoc(shift, now, extra = {}) {
   Object.assign(shift, extra);
   return shift;
 }
+// Empty-schema models (strict:false, no defined paths) do NOT track
+// direct-assignment changes — `doc.status = 'x'; doc.save()` silently
+// persists NOTHING. This was the stuck-shift bug (and silently broke
+// LOA force-end, BOLO approval, ad review, ticket close, suggestion
+// votes…). Always persist via updateOne $set with persistFields().
+async function persistFields(model, doc, fields) {
+  await model.updateOne({ _id: doc._id }, { $set: fields });
+  Object.assign(doc, fields);
+  return doc;
+}
 async function getOpenShifts(discordId) {
   // Match BOTH id field spellings (some older/bot-created docs carry the
   // user in `userId`, not `discordId`) and tolerate a missing guildId on
@@ -500,7 +510,7 @@ async function endOpenShiftDocs(discordId, { keepId = null, keepNewest = false, 
     finalizeShiftDoc(s, now, extra);
     ended.push(s);
   }
-  for (const s of ended) await s.save();
+  for (const s of ended) await persistFields(Shift, s, { status: 'ended', endedAt: s.endedAt, durationMs: s.durationMs, totalBreakMs: s.totalBreakMs || 0, breakStartedAt: null, ...extra });
   const kept = open.find((s) => !ended.includes(s)) || null;
   if (kept) {
     // Heal legacy field shapes on the surviving doc so every strict
@@ -508,7 +518,7 @@ async function endOpenShiftDocs(discordId, { keepId = null, keepNewest = false, 
     let healed = false;
     if (!kept.discordId && (kept.userId || discordId)) { kept.discordId = String(kept.userId || discordId); healed = true; }
     if (!kept.guildId) { kept.guildId = GUILD_ID; healed = true; }
-    if (healed) await kept.save().catch(() => null);
+    if (healed) await persistFields(Shift, kept, { discordId: kept.discordId, guildId: kept.guildId }).catch(() => null);
   }
   return { open, kept, ended };
 }
@@ -545,7 +555,7 @@ app.post('/api/staff/shift/pause', requireRole(STAFF_ROLES), async (req, res) =>
   if (!shift) return res.status(400).json({ error: 'No active shift' });
   await endOpenShiftDocs(req.userId, { keepId: shift._id }).catch(() => null);
   if (!shift.discordId) shift.discordId = req.userId;
-  shift.status = 'break'; shift.breakStartedAt = new Date(); await shift.save();
+  await persistFields(Shift, shift, { status: 'break', breakStartedAt: new Date() });
   try {
     await addRole(req.userId, ROLES.ON_BREAK, 'Shift break via Dashboard');
     await removeRole(req.userId, ROLES.ON_DUTY, 'Shift break via Dashboard');
@@ -561,7 +571,7 @@ app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) =
   if (!shift.discordId) shift.discordId = req.userId;
   // breakStartedAt can be missing on shifts created by the bot — guard it.
   shift.totalBreakMs = (shift.totalBreakMs || 0) + (shift.breakStartedAt ? (Date.now() - new Date(shift.breakStartedAt).getTime()) : 0);
-  shift.breakStartedAt = null; shift.status = 'active'; await shift.save();
+  await persistFields(Shift, shift, { totalBreakMs: shift.totalBreakMs || 0, breakStartedAt: null, status: 'active' });
   try {
     await addRole(req.userId, ROLES.ON_DUTY, 'Shift resumed via Dashboard');
     await removeRole(req.userId, ROLES.ON_BREAK, 'Shift resumed via Dashboard');
@@ -667,7 +677,7 @@ app.post('/api/staff/loa', requireRole(STAFF_ROLES), async (req, res) => {
     components: [C.loaRequestContainer(loa)],
     mentionRoles: [ROLES.LOA_REVIEWER],
   });
-  if (sent) { loa.requestChannelId = sent.channel_id; loa.requestMessageId = sent.id; await loa.save(); }
+  if (sent) { loa.requestChannelId = sent.channel_id; loa.requestMessageId = sent.id; await persistFields(LeaveOfAbsence, loa, { requestChannelId: sent.channel_id, requestMessageId: sent.id }); }
   await sendDM(req.userId, { components: [C.container(C.text(`# <:clock_var_2:1515840425628270653> LOA Request Submitted\nYour LOA request is pending review.\n\n> **Duration:** ${days} day${days === 1 ? '' : 's'}\n> **Reason:** ${reason.trim()}`))] });
   res.status(201).json({ success: true, loa });
 });
@@ -720,7 +730,7 @@ async function updateLoaRequestMessage(loa) {
     const sent = await discordRest('POST', `/channels/${loa.requestChannelId}/messages`, body);
     if (sent?.id) {
       loa.requestMessageId = sent.id;
-      await loa.save().catch(() => null);
+      await persistFields(LeaveOfAbsence, loa, { requestMessageId: sent.id }).catch(() => null);
       return true;
     }
   } catch (e) { console.error('LOA message re-post failed:', e.message); }
@@ -805,12 +815,7 @@ app.post('/api/management/loa/:id/force-end', requireRole(MGMT_ROLES), async (re
     if (loa.status !== 'approved') return res.status(400).json({ error: 'Only an approved, active LOA can be force-ended.' });
     if (new Date(loa.endsAt) < new Date()) return res.status(400).json({ error: 'This LOA has already ended.' });
     const originalEndsAt = loa.endsAt;
-    loa.endsAt = new Date();
-    loa.forceEndedBy = req.userId;
-    loa.forceEndedAt = new Date();
-    loa.forceEndReason = reason;
-    loa.reviewerId = req.userId;
-    await loa.save();
+    await persistFields(LeaveOfAbsence, loa, { endsAt: new Date(), forceEndedBy: req.userId, forceEndedAt: new Date(), forceEndReason: reason, reviewerId: req.userId });
     await removeRole(loa.discordId, ROLES.LOA, 'LOA force ended via Dashboard').catch(() => null);
     let requestMessageUpdated = false;
     try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA force-end message update failed:', e.message); }
@@ -859,7 +864,7 @@ app.post('/api/management/bolo/:id/approve', requireRole(BAN_ROLES), async (req,
     await ErlcPunishment.updateOne({ punishmentId: doc.punishmentId }, { $set: { status: 'pending', discordApproverId: null } });
     return res.status(500).json({ error: `ER:LC ban failed: ${_banRun.message} BOLO remains pending.` });
   }
-  doc.status = 'approved'; await doc.save();
+  await persistFields(ErlcPunishment, doc, { status: 'approved' });
   const banDoc = await ErlcPunishment.create({
     punishmentId: genPunishmentId('ban'), guildId: GUILD_ID, type: 'ban', robloxUsername: doc.robloxUsername,
     robloxId: doc.robloxId, reason: `BOLO approved: ${doc.reason}`, loggedByUsername: doc.loggedByUsername,
@@ -1083,7 +1088,7 @@ app.post('/api/admin/session/shutdown', requireRole(MGMT_ROLES), async (req, res
     const open = await Shift.find({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } });
     for (const s of open) {
       s.status = 'ended'; s.endedAt = new Date(); s.source = 'admin_force_end'; s.adjustedBy = 'dashboard';
-      s.adjustedReason = 'Auto-ended: Session shutdown'; await s.save();
+      await persistFields(Shift, s, { status: 'ended', endedAt: s.endedAt, source: 'admin_force_end', adjustedBy: 'dashboard', adjustedReason: 'Auto-ended: Session shutdown' });
       await removeRole(s.discordId, ROLES.ON_DUTY, 'Auto-end shift');
       await removeRole(s.discordId, ROLES.ON_BREAK, 'Auto-end shift');
     }
@@ -1222,8 +1227,8 @@ app.get('/api/shifts/on-duty', requireRole(STAFF_ROLES), async (req, res) => {
     for (const s of rawShifts) {
       const uid = s.discordId || s.userId;
       if (!uid) continue;
-      if (_seenUsers.has(uid)) { finalizeShiftDoc(s, _now); await s.save().catch(() => null); }
-      else { _seenUsers.add(uid); if (!s.discordId || !s.guildId) { s.discordId = s.discordId || uid; s.guildId = s.guildId || GUILD_ID; await s.save().catch(() => null); } }
+      if (_seenUsers.has(uid)) { finalizeShiftDoc(s, _now); await persistFields(Shift, s, { status: 'ended', endedAt: s.endedAt, durationMs: s.durationMs, totalBreakMs: s.totalBreakMs || 0, breakStartedAt: null }).catch(() => null); }
+      else { _seenUsers.add(uid); if (!s.discordId || !s.guildId) { await persistFields(Shift, s, { discordId: s.discordId || uid, guildId: s.guildId || GUILD_ID }).catch(() => null); } }
     }
     const shifts = rawShifts.filter((s) => s.status !== 'ended').map((s) => s.toObject());
     const enriched = await Promise.all(shifts.map(async (sh) => {
@@ -1248,7 +1253,7 @@ app.post('/api/management/shifts/:id/force-end', requireRole(MGMT_ROLES), async 
   const _reason = req.body.reason || 'Force ended via Dashboard';
   const { ended: _siblings } = await endOpenShiftDocs(shift.discordId || shift.userId, { keepId: shift._id, extra: { source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: _reason } }).catch(() => ({ ended: [] }));
   finalizeShiftDoc(shift, new Date(), { source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: _reason });
-  await shift.save();
+  await persistFields(Shift, shift, { status: 'ended', endedAt: shift.endedAt, durationMs: shift.durationMs, totalBreakMs: shift.totalBreakMs || 0, breakStartedAt: null, source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: _reason });
   await removeRole(shift.discordId, ROLES.ON_DUTY, 'Force end');
   await removeRole(shift.discordId, ROLES.ON_BREAK, 'Force end');
   await sendChannelMessage(CH.SHIFT_LOG, { components: [C.shiftLogContainer(shift.discordId, 'end', [`> **Duration:** ${Math.floor(shift.durationMs / 60000)}m`, `> (force-ended by <@${req.userId}>)`])] });
@@ -1261,15 +1266,13 @@ app.patch('/api/management/shifts/:id', requireRole(MGMT_ROLES), async (req, res
     const { startedAt, endedAt, status, reason } = req.body;
     const shift = await Shift.findById(req.params.id);
     if (!shift) return res.status(404).json({ error: 'Not found' });
-    if (startedAt) shift.startedAt = new Date(startedAt);
-    if (endedAt) shift.endedAt = new Date(endedAt);
-    if (status) shift.status = status;
-    if (shift.endedAt && shift.startedAt) {
-      shift.durationMs = Math.max(0, shift.endedAt.getTime() - shift.startedAt.getTime() - (shift.totalBreakMs || 0));
-    }
-    shift.adjustedBy = req.userId;
-    shift.adjustedReason = reason || 'Edited via Dashboard';
-    await shift.save();
+    const _fields = { adjustedBy: req.userId, adjustedReason: reason || 'Edited via Dashboard' };
+    if (startedAt) _fields.startedAt = new Date(startedAt);
+    if (endedAt) _fields.endedAt = new Date(endedAt);
+    if (status) _fields.status = status;
+    const _st = _fields.startedAt || shift.startedAt; const _en = _fields.endedAt || shift.endedAt;
+    if (_en && _st) _fields.durationMs = Math.max(0, new Date(_en).getTime() - new Date(_st).getTime() - (shift.totalBreakMs || 0));
+    await persistFields(Shift, shift, _fields);
     await writeAudit(req.userId, 'shift.edit', 'shift', shift._id.toString(), { startedAt, endedAt, status, reason });
     res.json({ success: true, shift });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1374,8 +1377,7 @@ app.post('/api/admin/shifts/end-all', requireRole(['ownership']), async (req, re
       shift.durationMs = Math.max(0, (shift.startedAt ? (now.getTime() - new Date(shift.startedAt).getTime()) : 0) - (shift.totalBreakMs || 0));
       shift.source = 'admin_force_end';
       shift.adjustedBy = req.userId;
-      shift.adjustedReason = 'Ended all shifts via Administration panel';
-      await shift.save();
+      await persistFields(Shift, shift, { status: 'ended', endedAt: shift.endedAt, durationMs: shift.durationMs, totalBreakMs: shift.totalBreakMs || 0, source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: 'Ended all shifts via Administration panel' });
       await removeRole(shift.discordId, ROLES.ON_DUTY, 'All shifts ended by Ownership').catch(() => {});
       await removeRole(shift.discordId, ROLES.ON_BREAK, 'All shifts ended by Ownership').catch(() => {});
       ended++;
@@ -1659,6 +1661,7 @@ app.get('/api/admin/discord/message-logs', requireRole(['ownership']), async (re
 });
 
 // ─── ADMINISTRATION: MARKETPLACE ───
+const MP_AD_LOG_CHANNEL = '1459609025783136397'; // bot's marketplace ad-review log (utils/marketplace)
 const MARKETPLACE_TIERS = {
   '1900140583': { name: 'No Ping Ad', ping: 'none', type: 'ad' },
   '1899559532': { name: '@here Ping Ad', ping: 'here', type: 'ad' },
@@ -1707,15 +1710,42 @@ app.patch('/api/admin/marketplace/ads/:id', requireRole(['ownership']), async (r
     const ad = await MarketplaceAd.findOne({ _id: req.params.id, guildId: GUILD_ID });
     if (!ad) return res.status(404).json({ error: 'Advertisement not found' });
     const { priority, status, denyReason } = req.body || {};
-    if (typeof priority === 'boolean') ad.priority = priority;
+    const fields = {};
+    if (typeof priority === 'boolean') fields.priority = priority;
+    const prevStatus = ad.status;
     if (status) {
       if (!['queued', 'revoked', 'denied', 'posted'].includes(status)) return res.status(400).json({ error: 'Invalid status.' });
-      if (status === 'queued' && ad.status === 'pending_review') ad.queuedAt = new Date();
-      ad.status = status;
-      if (status === 'posted') ad.postedAt = new Date();
+      if (status === 'queued' && ad.status === 'pending_review') fields.queuedAt = new Date();
+      fields.status = status;
+      if (status === 'posted') fields.postedAt = new Date();
     }
-    if (typeof denyReason === 'string') ad.denyReason = denyReason.slice(0, 500);
-    await ad.save();
+    if (typeof denyReason === 'string') fields.denyReason = denyReason.slice(0, 500);
+    if (fields.status === 'denied') {
+      const reason = String(fields.denyReason || '').trim();
+      if (reason.length < 3) return res.status(400).json({ error: 'A denial reason (at least 3 characters) is required.' });
+      fields.denyReason = reason;
+    }
+    if (fields.status && prevStatus === 'pending_review' && ['queued', 'denied'].includes(fields.status)) {
+      fields.reviewedBy = req.userId; fields.reviewedAt = new Date();
+    }
+    await persistFields(MarketplaceAd, ad, fields);
+    // Mirror the review into Discord like LOA decisions: edit the bot's
+    // review card in the marketplace log channel (buttons gone) and DM
+    // the member the outcome (approve = queued for posting).
+    if (fields.status && prevStatus === 'pending_review' && ['queued', 'denied'].includes(fields.status)) {
+      const approved = fields.status === 'queued';
+      const tierName = MARKETPLACE_TIERS[String(ad.gamepassId)]?.name || 'advertisement';
+      if (ad.logMessageId) {
+        const body = approved
+          ? `## <a:checkmark:1482036290022015014> Ad Approved\n\nApproved by <@${req.userId}> and added to the posting queue.\n\n> **User:** <@${ad.userId}>`
+          : `## <a:xmark:1482372774684000306> Ad Denied\n\nDenied by <@${req.userId}>.\n\n> **Reason:** ${fields.denyReason}\n> **User:** <@${ad.userId}>`;
+        await editChannelMessage(MP_AD_LOG_CHANNEL, ad.logMessageId, { components: [C.container(C.text(body))] }).catch(() => null);
+      }
+      const dm = approved
+        ? `# ✅ Advertisement Approved\nYour ${tierName} advertisement was approved and added to the posting queue — it will post to the marketplace channel in turn.`
+        : `# ❌ Advertisement Denied\nYour ${tierName} advertisement was denied by staff.\n\n> **Reason:** ${fields.denyReason}\n\nYou can edit your ad and resubmit it.`;
+      await sendDM(ad.userId, { components: [C.container(C.text(dm))] }).catch(() => null);
+    }
     await writeAudit(req.userId, 'marketplace.ad_update', 'marketplace_ad', ad._id.toString(), { priority: ad.priority, status: ad.status });
     res.json({ success: true, ad: enrichAd(ad.toObject(), staffNameMap()) });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1731,7 +1761,7 @@ app.post('/api/admin/marketplace/ads/:id/move', requireRole(['ownership']), asyn
     const a = queued[idx]; const b = queued[otherIdx];
     const t = a.queuedAt; a.queuedAt = b.queuedAt; b.queuedAt = t;
     if (a.priority !== b.priority) { const p = a.priority; a.priority = b.priority; b.priority = p; }
-    await a.save(); await b.save();
+    await persistFields(MarketplaceAd, a, { queuedAt: a.queuedAt, priority: a.priority }); await persistFields(MarketplaceAd, b, { queuedAt: b.queuedAt, priority: b.priority });
     await writeAudit(req.userId, 'marketplace.ad_move', 'marketplace_ad', a._id.toString(), { direction });
     const names = staffNameMap();
     res.json({ success: true, ads: queued.map(x => enrichAd(x.toObject(), names)) });
@@ -2229,7 +2259,7 @@ app.post('/api/appeals', async (req, res) => {
     });
     try {
       const msg = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [appealContainer(appeal.toObject())], mentionRoles: APPEAL_REVIEWER_ROLE_IDS });
-      if (msg) { appeal.logMessageId = msg.id; await appeal.save(); }
+      if (msg) { await persistFields(Appeal, appeal, { logMessageId: msg.id }); }
     } catch (e) { console.error('[Appeals] log post failed:', e.message); }
     await writeAudit(discordId, 'appeal.create', 'appeal', String(appeal._id), { type });
     res.status(201).json({ success: true, appealId: appeal._id.toString() });
@@ -2458,7 +2488,20 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
 // oldest pending item has waited more than 48 hours.
 app.get('/api/management/review-queue', requireRole(MGMT_ROLES), async (req, res) => {
   const OVERDUE_MS = 48 * 60 * 60 * 1000;
-  const stat = async (model, filter, sort, fields) => {
+  const nameCache = new Map();
+  const resolveName = async (id, fallback) => {
+    if (fallback) return fallback;
+    if (!id) return null;
+    if (nameCache.has(id)) return nameCache.get(id);
+    let name = id;
+    try {
+      const u = await fetch(`${DISCORD_API}/users/${id}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+      if (u.ok) name = (await u.json()).username || id;
+    } catch {}
+    nameCache.set(id, name);
+    return name;
+  };
+  const stat = async (model, filter, sort, fields, describe) => {
     try {
       const [count, oldest] = await Promise.all([
         model.countDocuments(filter),
@@ -2467,23 +2510,58 @@ app.get('/api/management/review-queue', requireRole(MGMT_ROLES), async (req, res
       let oldestAt = null;
       if (oldest && oldest[0]) { for (const f of fields) { if (oldest[0][f]) { oldestAt = new Date(oldest[0][f]); break; } } }
       const ageMs = oldestAt ? Date.now() - oldestAt.getTime() : null;
-      return { count, oldestAt: oldestAt ? oldestAt.toISOString() : null, ageMs, overdue: ageMs != null && ageMs > OVERDUE_MS };
-    } catch { return { count: null, oldestAt: null, ageMs: null, overdue: false }; }
+      let oldestLabel = null, oldestById = null, oldestByName = null;
+      if (oldest && oldest[0] && describe) {
+        const d = describe(oldest[0]) || {};
+        oldestLabel = d.label || null; oldestById = d.byId || null;
+        oldestByName = await resolveName(d.byId, d.fallbackName);
+      }
+      return { count, oldestAt: oldestAt ? oldestAt.toISOString() : null, ageMs, overdue: ageMs != null && ageMs > OVERDUE_MS, oldestLabel, oldestById, oldestByName };
+    } catch { return { count: null, oldestAt: null, ageMs: null, overdue: false, oldestLabel: null, oldestById: null, oldestByName: null }; }
   };
   const [appeals, loa, bolo, applications, reports] = await Promise.all([
-    stat(Appeal, { guildId: GUILD_ID, status: 'pending' }, { createdAt: 1 }, ['createdAt', 'submittedAt']),
-    stat(LeaveOfAbsence, { guildId: GUILD_ID, status: 'pending' }, { requestedAt: 1 }, ['requestedAt', 'createdAt', 'startsAt']),
-    stat(ErlcPunishment, { guildId: GUILD_ID, type: 'bolo', status: 'pending' }, { timestamp: 1 }, ['timestamp', 'createdAt']),
-    stat(ApplicationSubmission, { guildId: GUILD_ID, status: 'submitted' }, { submittedAt: 1 }, ['submittedAt', 'createdAt']),
-    stat(PlayerReport, { guildId: GUILD_ID, status: 'pending' }, { createdAt: 1 }, ['createdAt', 'submittedAt', 'timestamp']),
+    stat(Appeal, { guildId: GUILD_ID, status: 'pending' }, { createdAt: 1 }, ['createdAt', 'submittedAt'], (d) => ({ label: `${d.type || 'Ban'} appeal${d.caseNumber ? ` · case #${d.caseNumber}` : ''}`, byId: d.discordId, fallbackName: d.discordUsername })),
+    stat(LeaveOfAbsence, { guildId: GUILD_ID, status: 'pending' }, { requestedAt: 1 }, ['requestedAt', 'createdAt', 'startsAt'], (d) => ({ label: `${d.days || '?'} day LOA`, byId: d.discordId })),
+    stat(ErlcPunishment, { guildId: GUILD_ID, type: 'bolo', status: 'pending' }, { timestamp: 1 }, ['timestamp', 'createdAt'], (d) => ({ label: `BOLO: ${d.robloxUsername || d.punishmentId || 'unknown'}`, byId: d.loggedById, fallbackName: d.loggedByUsername })),
+    stat(ApplicationSubmission, { guildId: GUILD_ID, status: 'submitted' }, { submittedAt: 1 }, ['submittedAt', 'createdAt'], (d) => ({ label: d.applicationType || d.type || 'Application', byId: d.applicantId })),
+    stat(PlayerReport, { guildId: GUILD_ID, status: 'pending' }, { createdAt: 1 }, ['createdAt', 'submittedAt', 'timestamp'], (d) => ({ label: `Report on ${d.targetUsername || d.targetId || 'unknown'}`, byId: d.submitterId || d.reporterId || d.userId })),
   ]);
-  res.json({ generatedAt: new Date().toISOString(), queues: [
+  const queues = [
     { key: 'appeals', label: 'Ban appeals', href: '/discord-staff', ...appeals },
     { key: 'loa', label: 'LOA requests', href: '/staff/loa', ...loa },
     { key: 'bolo', label: 'BOLOs awaiting decision', href: '/management', ...bolo },
     { key: 'applications', label: 'Applications', href: '/high-ranks', ...applications },
     { key: 'reports', label: 'Player reports', href: '/staff', ...reports },
-  ] });
+  ].sort((a, b) => (b.ageMs ?? -1) - (a.ageMs ?? -1));
+  res.json({ generatedAt: new Date().toISOString(), queues });
+});
+
+// Infraction analytics (Management → Infractions): totals by type /
+// issuing staff / day, plus repeat offenders, over a rolling window.
+app.get('/api/management/infraction-analytics', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
+  try {
+    const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
+    const since = new Date(Date.now() - days * 86400000);
+    const docs = await StaffInfraction.find({ guildId: GUILD_ID, timestamp: { $gte: since } }).select('type timestamp issuedById userId status').lean().catch(() => []);
+    const tally = (keyFn) => {
+      const m = new Map();
+      for (const d of docs) { const k = keyFn(d); if (!k) continue; m.set(k, (m.get(k) || 0) + 1); }
+      return [...m.entries()].map(([key, count]) => ({ key, count })).sort((a, b) => b.count - a.count);
+    };
+    const byDayMap = new Map();
+    for (let i = days - 1; i >= 0; i--) byDayMap.set(new Date(Date.now() - i * 86400000).toISOString().slice(0, 10), 0);
+    for (const d of docs) { const k = new Date(d.timestamp).toISOString().slice(0, 10); if (byDayMap.has(k)) byDayMap.set(k, byDayMap.get(k) + 1); }
+    const byStatus = {};
+    for (const d of docs) byStatus[d.status || 'active'] = (byStatus[d.status || 'active'] || 0) + 1;
+    res.json({
+      days, total: docs.length,
+      byType: tally((d) => d.type),
+      byStaff: tally((d) => d.issuedById).slice(0, 10),
+      repeatOffenders: tally((d) => d.userId).filter((x) => x.count >= 2).slice(0, 10),
+      byStatus,
+      byDay: [...byDayMap.entries()].map(([date, count]) => ({ date, count })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Administration → Partnerships tracker. Rows come from the bot's
@@ -2614,8 +2692,7 @@ app.post('/api/management/tickets/:id/close', requireRole(MGMT_ROLES), async (re
     if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
     if (ticket.status === 'closed') return res.status(400).json({ error: 'This ticket is already closed.' });
     const reason = String(req.body?.reason || 'Closed via the dashboard.').slice(0, 500);
-    ticket.status = 'closed'; ticket.closedAt = new Date(); ticket.closedBy = req.userId; ticket.closeReason = reason;
-    await ticket.save();
+    await persistFields(Ticket, ticket, { status: 'closed', closedAt: new Date(), closedBy: req.userId, closeReason: reason });
     if (ticket.channelId) {
       const closeText = '### <\:lock\:1515840425628270653> Ticket Closed\nClosed by <@' + req.userId + '> — ' + reason + '\n-# Closing in 10 seconds…';
       await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(closeText))] }).catch(() => {});
@@ -3095,12 +3172,8 @@ async function endInfraction(req, res, status) {
     if (status === 'lifted' && doc.status !== 'active') return res.status(400).json({ error: 'This infraction is not active.' });
     const from = doc.status;
     const wasActive = doc.status === 'active';
-    doc.status = status;
-    doc.endedAt = new Date();
-    doc.endedById = req.userId;
     const reason = String((req.body || {}).endReason || '').slice(0, 500);
-    doc.endReason = reason || null;
-    await doc.save();
+    await persistFields(StaffInfraction, doc, { status, endedAt: new Date(), endedById: req.userId, endReason: reason || null });
 
     // Restore stripped roles like the bot does — unless another active
     // suspension/investigation/termination case still holds them (the
@@ -3422,11 +3495,7 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
       const ok = await sendErlcCommand(`:${action} ${alert.targetUsername}`);
       if (!ok) return res.status(502).json({ error: `ER:LC rejected the ${action}; alert left pending` });
     }
-    alert.status = action === 'dismiss' ? 'dismissed' : 'actioned';
-    alert.actionTaken = action;
-    alert.actionBy = req.userId;
-    alert.actedAt = new Date();
-    await alert.save();
+    await persistFields(WatchdogAlert, alert, { status: action === 'dismiss' ? 'dismissed' : 'actioned', actionTaken: action, actionBy: req.userId, actedAt: new Date() });
     await writeAudit(req.userId, 'watchdog.action', 'watchdog', alert._id.toString(), { action, targetUsername: alert.targetUsername });
     res.json({ success: true, alert });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -3594,7 +3663,7 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
     };
     const _reportPrep = await prepareBannerFiles([container]);
     const sent = await sendChannelMessage(REPORT_LOG_CHANNEL_ID_API, { components: _reportPrep.components, files: _reportPrep.files, mentionRoles: ['1459609014873620795'] }).catch(() => null);
-    if (sent?.id) { report.staffMessageId = sent.id; await report.save().catch(() => null); }
+    if (sent?.id) { await persistFields(PlayerReport, report, { staffMessageId: sent.id }).catch(() => null); }
     await writeAudit(req.userId, 'report.create', 'playerReport', String(report._id), { player, rule });
     res.status(201).json({ success: true, reportId: String(report._id), posted: !!sent?.id });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -3971,7 +4040,7 @@ app.post('/api/suggestions/:id/vote', requireMember(), async (req, res) => {
       if (isUp) sg.upvotes = sg.upvotes.filter((x) => x !== uid); else sg.downvotes = sg.downvotes.filter((x) => x !== uid);
     } else if (isUp) { sg.upvotes.push(uid); sg.downvotes = sg.downvotes.filter((x) => x !== uid); }
     else { sg.downvotes.push(uid); sg.upvotes = sg.upvotes.filter((x) => x !== uid); }
-    await sg.save();
+    await persistFields(Suggestion, sg, { upvotes: sg.upvotes, downvotes: sg.downvotes });
     if (sg.channelId && sg.messageId) {
       await editChannelMessage(sg.channelId, sg.messageId, { components: [suggestionContainerApi(sg.toObject())] }).catch(() => null);
     }
@@ -3984,10 +4053,7 @@ app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, 
     if (!decision) return res.status(400).json({ error: 'decision must be "approved" or "denied".' });
     const sg = await Suggestion.findOne({ suggestionId: req.params.id }).catch(() => null);
     if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
-    sg.status = decision;
-    sg.actionedBy = req.userId;
-    sg.actionReason = String(req.body?.reason || '').trim().slice(0, 500) || null;
-    await sg.save();
+    await persistFields(Suggestion, sg, { status: decision, actionedBy: req.userId, actionReason: String(req.body?.reason || '').trim().slice(0, 500) || null });
     if (sg.channelId && sg.messageId) {
       await editChannelMessage(sg.channelId, sg.messageId, { components: [suggestionContainerApi(sg.toObject())] }).catch(() => null);
     }
