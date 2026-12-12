@@ -2398,7 +2398,7 @@ app.get('/api/appeals/mine', async (req, res) => {
 // can't help, it redirects the user to a human support ticket.
 const SUPPORT_KB = [
   { keys: ['sign in', 'login', 'log in', 'discord login', 'cant login', "can't login", 'sign-in'], answer: "To sign in, use the \"Sign in with Discord\" button. Make sure:\n1) You're signing in with the Discord account you use for the server.\n2) Popup/redirect blockers are off for this site.\n3) You accept the Discord authorization screen.\nAfter login, staff roles are detected automatically — if you still land on the wrong page, tell support which page you see." },
-  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — you don't need to be in the Discord anymore, just sign in with Discord. Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time, and 7 days between a denied appeal and the next one." },
+  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — while signed in it's in the left sidebar under Community → Appeals (path: /appeals on this dashboard). You don't need to be in the Discord anymore, just sign in with Discord. The form types are exactly: Ban appeal, ER:LC ban appeal, Ticket blacklist appeal, and Something else (use Something else for anything else and explain). Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time, and 7 days between a denied appeal and the next one." },
   { keys: ['banned', 'ban appeal status', 'my appeal', 'pending appeal'], answer: "Your appeal status is shown under \"Your appeals\" on the Appeals page, and you'll get a DM when Discord Staff reviews it. Reviews can take a few days — please don't file duplicates, it slows things down." },
   { keys: ['play', 'join', 'server status', 'session', 'timezone'], answer: "The Play page (in the sidebar, for server members) shows live ER:LC server status and a Quick Join link. Session times are calculated from member timezones — set yours in Personal Settings (gear icon) so we schedule sessions at good times." },
   { keys: ['afk'], answer: "Your default AFK reason is set in Personal Settings (gear icon next to your profile) under \"Default AFK reason\". /afk in Discord uses it when you don't type a reason." },
@@ -2427,13 +2427,35 @@ function kbAnswer(message) {
   }
   return bestScore >= 2 ? best.answer : null;
 }
-async function aiChatAnswer(message, history) {
+async function officialAppealsLink() {
+  const fromEnv = sitePageUrl('/appeals');
+  if (fromEnv) return fromEnv;
+  try { const cfg = await banRequestConfig(); if (cfg?.appealUrl) return cfg.appealUrl; } catch {}
+  return 'https://appeal.gg/BgPTxgPsPd';
+}
+function chatReplyHasInventedUrl(text, allowedUrl) {
+  if (!text || !allowedUrl) return false;
+  const urls = String(text).match(/https?:\/\/[^\s`<>\])]+/g) || [];
+  return urls.some((u) => u.replace(/[.。,]+$/, '') !== allowedUrl);
+}
+async function aiChatAnswer(message, history, appealsUrl) {
   const key = process.env.GROQ_API_KEY;
   if (!key) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 9000);
   try {
-    const system = 'You are the friendly help assistant for the AKSRP (Arkansas State Roleplay) Discord server website/dashboard. Answer ONLY basic questions about using this website: signing in with Discord, the Appeals page, the Play page (ER:LC server status/quick join), Personal Settings (timezone, default AFK reason), tickets, and general page access/roles. Keep answers short (2-5 sentences), steps numbered when helpful. Never invent staff-only information, never discuss moderation decisions, punishments, or other users. If the question is about a specific punishment/appeal outcome, account problems you cannot verify, or anything outside basic website help, say you cannot help with that and direct them to open a support ticket in the Discord server — or, if they are banned and cannot access the Discord, to submit an appeal of type "Other" on the Appeals page describing the problem.';
+    const appealsFact = appealsUrl ? `Official appeals link (use exactly this if you give a direct link): ${appealsUrl}` : 'No configured appeals URL is available right now; refer only to the in-dashboard Appeals page and do not invent a domain.';
+    const system = [
+      'You are the friendly help assistant for the AKSRP (Arkansas State Roleplay) Discord server website/dashboard. Answer ONLY basic questions about using this website: signing in with Discord, the Appeals page, the Play page (ER:LC server status/quick join), Personal Settings (timezone, default AFK reason), tickets, and general page access/roles. Keep answers short (2-5 sentences), steps numbered when helpful.',
+      'GROUNDING RULES (strict): Do not invent/guess URLs, domains, page names, sidebar/menu locations, button labels, form fields, appeal types, counts, times, or features. Only state facts listed below. Never output a full URL/domain unless it is the official appeals link listed below. If a detail is not listed, say you cannot verify that and direct the user to a human support ticket — or, if banned and unable to access Discord, to an appeal of type "Something else" describing the problem.',
+      'FACTS YOU MAY USE:',
+      `- Appeals are filed on this dashboard at the /appeals path. ${appealsFact}`,
+      '- While signed in, Appeals is in the LEFT SIDEBAR under the Community section, labelled "Appeals" (not a top navigation bar).',
+      '- The appeal form types are exactly: Ban appeal; ER:LC ban appeal; Ticket blacklist appeal; Something else. There is NO Kick appeal type and NO Mute appeal type. For kicks, mutes, or anything else, tell the user to choose "Something else" and explain what happened.',
+      '- Banned users do not need to be in the Discord to appeal; signing in with Discord is enough. Ban appeal approved = unbanned automatically and DM\'d. One pending appeal at a time; 7 days after a denial before filing again.',
+      '- Play is in the left sidebar labelled "Play" for server members and shows ER:LC status/quick join. Personal Settings is the gear icon by the profile in the sidebar bottom.',
+      'Never invent staff-only information, never discuss moderation decisions, punishments, or specific users. If the question is about a specific punishment/appeal outcome or anything outside basic website help, use the cannot-verify/support-ticket direction above.',
+    ].join('\n');
     const msgs = [{ role: 'system', content: system }];
     for (const h of (Array.isArray(history) ? history.slice(-6) : [])) {
       if (h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string') msgs.push({ role: h.role, content: h.content.slice(0, 1000) });
@@ -2461,7 +2483,9 @@ app.post('/api/chat/support', async (req, res) => {
     if (chatRateLimited(discordId)) return res.status(429).json({ error: 'You are sending messages too quickly — wait a moment and try again.' });
     const message = String(req.body?.message || '').trim().slice(0, 500);
     if (!message) return res.status(400).json({ error: 'Ask a question first.' });
-    const ai = await aiChatAnswer(message, req.body?.history).catch(() => null);
+    const appealsUrl = await officialAppealsLink().catch(() => sitePageUrl('/appeals') || 'https://appeal.gg/BgPTxgPsPd');
+    const aiRaw = await aiChatAnswer(message, req.body?.history, appealsUrl).catch(() => null);
+    const ai = aiRaw && !chatReplyHasInventedUrl(aiRaw, appealsUrl) ? aiRaw : null;
     if (ai) return res.json({ reply: ai, source: 'ai' });
     const kb = kbAnswer(message);
     if (kb) return res.json({ reply: kb, source: 'faq' });
