@@ -5955,6 +5955,23 @@ app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, 
     res.json({ success: true, suggestionId: sg.suggestionId, status: sg.status });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.delete('/api/suggestions/:id', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const sg = await Suggestion.findOne({ suggestionId: req.params.id }).catch(() => null);
+    if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
+    const suggestionId = sg.suggestionId;
+    await Suggestion.deleteOne({ _id: sg._id });
+    let discordDeleted = false;
+    if (sg.channelId && sg.messageId) {
+      try {
+        await discordRest('DELETE', `/channels/${sg.channelId}/messages/${sg.messageId}`);
+        discordDeleted = true;
+      } catch (e) { console.error('[Suggestions] Discord message delete failed:', e.message); }
+    }
+    await writeAudit(req.userId, 'suggestion.delete', 'suggestion', suggestionId, { discordDeleted, status: sg.status });
+    res.json({ success: true, suggestionId, discordDeleted });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 
 
 // ─── CAD warrants + record checks + flags ───
