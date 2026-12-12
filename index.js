@@ -5588,6 +5588,22 @@ async function fetchBannerFile(filename) {
   _bannerFileCache.set(filename, buffer);
   return buffer;
 }
+// Public banner URLs for the BOT's giveaway posts: the bot's hardcoded
+// Discord CDN attachment links expire (signed `ex=` URLs), so the bot
+// host env vars GIVEAWAY_BANNER_TOP_URL/_BOTTOM_URL can point here —
+// the API resolves the current file from the banner channel (same
+// fetchBannerFile the web giveaways use) and serves stable PNG bytes.
+app.get('/api/public/banner/:name', rateLimit('banner', 60000, 60), async (req, res) => {
+  try {
+    const name = String(req.params.name || '');
+    if (!BANNER_FILE_NAMES.includes(name)) return res.status(404).json({ error: 'Unknown banner.' });
+    const buffer = await fetchBannerFile(name).catch(() => null);
+    if (!buffer) return res.status(404).json({ error: 'Banner not found.' });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(buffer);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 // Deep-clone components, rewrite known banner media URLs to
 // attachment://<filename>, and collect the files to upload with the send.
 // Unknown media (e.g. infraction evidence) is left untouched.
