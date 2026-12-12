@@ -166,9 +166,16 @@ async function _fetchErlcStatusLive() {
   const staffArr = asArray(root.Staff ?? root.staff ?? root.data?.Staff, 'Staff');
   const parse = (arr) => asArray(arr, 'Players').map((p) => {
     if (p && typeof p === 'object') {
-      const rid = p.RobloxId ?? p.robloxId ?? p.UserId ?? p.userId ?? p.Id ?? p.id;
+      let rid = p.RobloxId ?? p.robloxId ?? p.UserId ?? p.userId ?? p.Id ?? p.id;
+      let uname = p.Player || p.player || p.Username || p.username || p.Name || p.name || 'Unknown';
+      // ER:LC's Player field is "Username:UserId" — split it so the
+      // username is clean and the id can drive avatars/profile links.
+      if ((rid === undefined || rid === null || rid === '') && typeof uname === 'string') {
+        const ci = uname.lastIndexOf(':');
+        if (ci > 0 && /^\d+$/.test(uname.slice(ci + 1))) { rid = uname.slice(ci + 1); uname = uname.slice(0, ci); }
+      }
       return {
-        username: p.Player || p.player || p.Username || p.username || p.Name || p.name || 'Unknown',
+        username: uname,
         robloxId: rid !== undefined && rid !== null && rid !== '' ? String(rid) : undefined,
         discordId: p.DiscordId || p.discordId || undefined,
         team: p.Team || p.team || undefined,
@@ -1241,7 +1248,8 @@ app.get('/api/admin/session/status', requireRole(STAFF_ROLES), async (req, res) 
 app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const s = await fetchErlcStatus();
-    res.json({ players: s.playerList, queue: s.queueList, staff: s.staffList, staffInGame: s.staffInGame, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
+    const players = await enrichPlayerIds(s.playerList).catch(() => s.playerList);
+    res.json({ players, queue: s.queueList, staff: s.staffList, staffInGame: s.staffInGame, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
   } catch (err) {
     console.error('[ERLC players]', err.message);
     res.json({ players: [], queue: [], staff: [], isOnline: false, error: err.message });
@@ -8320,6 +8328,30 @@ app.get('/api/admin/role-audit', requireRole(['administration', 'ownership']), a
 
 // ─── Verified members (Administration → Verified Members) ─────────────
 const _robloxNameCache = new Map();
+// Batch username → Roblox ID lookup (cached) for filling robloxId on
+// ER:LC player entries that arrive without one — the frontend uses the
+// id to fetch avatar headshots + profile links.
+const _robloxIdByName = new Map();
+async function robloxIdsForUsernames(names) {
+  const want = [...new Set((names || []).map((n) => String(n || '').trim()).filter(Boolean))].filter((n) => !_robloxIdByName.has(n.toLowerCase()));
+  for (let i = 0; i < want.length; i += 100) {
+    const chunk = want.slice(i, i + 100);
+    try {
+      const r = await fetch('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usernames: chunk, excludeBannedUsers: false }) });
+      if (!r.ok) continue;
+      const d = await r.json();
+      for (const u of (d.data || [])) { _robloxIdByName.set(String(u.name).toLowerCase(), String(u.id)); if (u.name && u.id) _robloxNameCache.set(String(u.id), u.name); }
+    } catch {}
+  }
+  return _robloxIdByName;
+}
+async function enrichPlayerIds(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const missing = arr.filter((p) => p && !p.robloxId && p.username).map((p) => p.username);
+  if (!missing.length) return arr;
+  const byName = await robloxIdsForUsernames(missing);
+  return arr.map((p) => (!p?.robloxId && p?.username && byName.has(String(p.username).toLowerCase())) ? { ...p, robloxId: byName.get(String(p.username).toLowerCase()) } : p);
+}
 async function robloxNamesForIds(ids) {
   const want = [...new Set((ids || []).map(String))].filter((id) => /^\d+$/.test(id) && !_robloxNameCache.has(id));
   for (let i = 0; i < want.length; i += 100) {
