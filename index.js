@@ -1723,41 +1723,65 @@ async function performRestLockdown(action) {
   if (action === 'lock') {
     for (const ch of channels) {
       const overwrites = (ch.permission_overwrites || []).map(o => ({ id: o.id, type: o.type, allow: String(o.allow), deny: String(o.deny) }));
-      await LockdownSnapshot.findOneAndUpdate({ channelId: ch.id }, { $set: { channelId: ch.id, overwrites } }, { upsert: true }).catch(() => {});
+      // $setOnInsert: NEVER overwrite an existing snapshot — it holds the
+      // channel's original pre-lock permissions. (The old $set upsert meant
+      // re-locking with a leftover snapshot destroyed that channel's one
+      // true backup, replacing it with the already-locked state.)
+      let snapOk = true;
+      await LockdownSnapshot.findOneAndUpdate({ channelId: ch.id }, { $setOnInsert: { channelId: ch.id, overwrites } }, { upsert: true }).catch(e => { snapOk = false; console.error('[lockdown] snapshot failed', ch.id, e.message); });
+      if (!snapOk) continue; // never lock a channel we couldn't back up
       const cur = (ch.permission_overwrites || []).find(o => o.id === everyoneRoleId);
       const allow = cur ? String(cur.allow) : '0';
       const deny = (BigInt(cur?.deny || '0') | BigInt(SEND_MESSAGES_BIT)).toString();
-      await discordRest('PUT', `/channels/${ch.id}/permissions/${everyoneRoleId}`, { allow, deny, type: 0 }).catch(e => console.error('[lockdown]', e.message));
-      modified++;
+      try { await discordRest('PUT', `/channels/${ch.id}/permissions/${everyoneRoleId}`, { allow, deny, type: 0 }); modified++; }
+      catch (e) { console.error('[lockdown]', e.message); }
     }
     return modified;
   }
-  for (const ch of channels) {
-    const saved = await LockdownSnapshot.findOne({ channelId: ch.id }).lean().catch(() => null);
-    if (saved && Array.isArray(saved.overwrites) && saved.overwrites.length) {
-      for (const o of saved.overwrites) {
-        await discordRest('PUT', `/channels/${ch.id}/permissions/${o.id}`, { allow: String(o.allow), deny: String(o.deny), type: o.type }).catch(() => {});
+  // Unlock: ONLY channels with a snapshot are touched (restored + cleaned
+  // up). Channels without a snapshot were never locked by lockdown — the
+  // old code deleted their @everyone overwrite, destroying legitimate
+  // manual permissions. Snapshots for channels that no longer exist are
+  // simply discarded.
+  const byId = new Map(channels.map(c => [c.id, c]));
+  const snapshots = await LockdownSnapshot.find({}).lean().catch(() => []);
+  for (const snap of snapshots) {
+    const ch = byId.get(snap.channelId);
+    if (!ch) { await LockdownSnapshot.deleteOne({ channelId: snap.channelId }).catch(() => {}); continue; }
+    try {
+      if (Array.isArray(snap.overwrites) && snap.overwrites.length) {
+        for (const o of snap.overwrites) {
+          await discordRest('PUT', `/channels/${ch.id}/permissions/${o.id}`, { allow: String(o.allow), deny: String(o.deny), type: o.type });
+        }
+        // Lock added an @everyone deny; if the original had no @everyone
+        // overwrite, remove the one lock created (old code left it behind,
+        // keeping the channel locked after "unlock").
+        if (!snap.overwrites.some(o => o.id === everyoneRoleId)) {
+          await discordRest('DELETE', `/channels/${ch.id}/permissions/${everyoneRoleId}`).catch(() => {});
+        }
+      } else {
+        await discordRest('DELETE', `/channels/${ch.id}/permissions/${everyoneRoleId}`).catch(() => {});
       }
-      await LockdownSnapshot.deleteOne({ channelId: ch.id }).catch(() => {});
-    } else if (saved) {
-      await discordRest('DELETE', `/channels/${ch.id}/permissions/${everyoneRoleId}`).catch(() => {});
-      await LockdownSnapshot.deleteOne({ channelId: ch.id }).catch(() => {});
-    } else {
-      await discordRest('DELETE', `/channels/${ch.id}/permissions/${everyoneRoleId}`).catch(() => {});
+      await LockdownSnapshot.deleteOne({ channelId: snap.channelId }).catch(() => {});
+      modified++;
+    } catch (e) {
+      // Keep the snapshot so the restore can be retried.
+      console.error('[lockdown] unlock restore failed', ch.id, e.message);
     }
-    modified++;
   }
   return modified;
 }
 app.get('/api/admin/discord/status', requireRole(['ownership']), async (req, res) => {
   try {
-    const [lockedChannels, control, guild] = await Promise.all([
+    const [lockedChannels, control, guild, snapDocs] = await Promise.all([
       LockdownSnapshot.countDocuments({}).catch(() => 0),
       getBotControlDoc(),
       discordRest('GET', `/guilds/${GUILD_ID}`).catch(() => null),
+      LockdownSnapshot.find({}, { channelId: 1 }).lean().catch(() => []),
     ]);
     res.json({
       lockedChannels,
+      snapshotChannelIds: (snapDocs || []).map((d) => d.channelId).filter(Boolean),
       verificationLevel: guild?.verification_level ?? null,
       joinsLocked: (guild?.verification_level ?? 0) >= 3,
       joinLockPrior: control?.joinLock?.priorLevel ?? null,
