@@ -5910,7 +5910,7 @@ app.get('/api/suggestions', requireMember(), async (req, res) => {
     for (const d of docs) {
       const up = d.upvotes || [], down = d.downvotes || [];
       out.push({
-        suggestionId: d.suggestionId, userId: d.userId, username: _discordNameCache.get(String(d.userId)) || null,
+        suggestionId: d.suggestionId || d.sugId || String(d._id), userId: d.userId, username: _discordNameCache.get(String(d.userId)) || null,
         content: d.content, status: d.status, upvotes: up.length, downvotes: down.length,
         myVote: up.includes(req.userId) ? 'up' : down.includes(req.userId) ? 'down' : null,
         actionedBy: d.actionedBy || null, actionReason: d.actionReason || null,
@@ -5943,11 +5943,21 @@ app.post('/api/suggestions', requireMember(), async (req, res) => {
     res.status(201).json({ success: true, suggestionId });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Bot-created suggestions carry `sugId` (sometimes without `suggestionId`);
+// accept either id (or the Mongo _id) so web vote/decide/delete work on them.
+async function findSuggestionByAnyId(id) {
+  const v = String(id || '').trim();
+  if (!v || v === 'undefined' || v === 'null') return null;
+  let sg = await Suggestion.findOne({ suggestionId: v }).catch(() => null);
+  if (!sg) sg = await Suggestion.findOne({ sugId: v }).catch(() => null);
+  if (!sg && /^[0-9a-fA-F]{24}$/.test(v)) sg = await Suggestion.findById(v).catch(() => null);
+  return sg;
+}
 app.post('/api/suggestions/:id/vote', requireMember(), async (req, res) => {
   try {
     const direction = req.body?.vote === 'down' ? 'down' : req.body?.vote === 'up' ? 'up' : null;
     if (!direction) return res.status(400).json({ error: 'vote must be "up" or "down".' });
-    const sg = await Suggestion.findOne({ suggestionId: req.params.id }).catch(() => null);
+    const sg = await findSuggestionByAnyId(req.params.id);
     if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
     if (sg.status !== 'pending') return res.status(400).json({ error: 'Voting is closed on this suggestion.' });
     const uid = req.userId;
@@ -5969,7 +5979,7 @@ app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, 
   try {
     const decision = req.body?.decision === 'approved' ? 'approved' : req.body?.decision === 'denied' ? 'denied' : null;
     if (!decision) return res.status(400).json({ error: 'decision must be "approved" or "denied".' });
-    const sg = await Suggestion.findOne({ suggestionId: req.params.id }).catch(() => null);
+    const sg = await findSuggestionByAnyId(req.params.id);
     if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
     await persistFields(Suggestion, sg, { status: decision, actionedBy: req.userId, actionReason: String(req.body?.reason || '').trim().slice(0, 500) || null });
     if (sg.channelId && sg.messageId) {
@@ -5981,9 +5991,9 @@ app.post('/api/suggestions/:id/decide', requireRole(['ownership']), async (req, 
 });
 app.delete('/api/suggestions/:id', requireRole(['administration', 'ownership']), async (req, res) => {
   try {
-    const sg = await Suggestion.findOne({ suggestionId: req.params.id }).catch(() => null);
+    const sg = await findSuggestionByAnyId(req.params.id);
     if (!sg) return res.status(404).json({ error: 'Suggestion not found.' });
-    const suggestionId = sg.suggestionId;
+    const suggestionId = sg.suggestionId || sg.sugId || String(sg._id);
     await Suggestion.deleteOne({ _id: sg._id });
     let discordDeleted = false;
     if (sg.channelId && sg.messageId) {
