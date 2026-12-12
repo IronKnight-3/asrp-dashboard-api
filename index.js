@@ -2839,8 +2839,12 @@ function dsInfractionContainer(doc, avatarUrl) {
   return C.container(...base.components, C.separator(), C.mediaGallery(evidence.map((u) => ({ url: u, spoiler: true }))));
 }
 async function nextDsInfractionCaseNumber() {
+  // Bot parity: ONE guild-wide counter doc ({ guildId } only, unique index
+  // on guildId) numbers staff AND Discord Staff infractions in the same
+  // sequence. Filtering by division here matches no doc → upsert tries to
+  // insert a second guildId doc → E11000 duplicate key.
   const counter = await InfractionCounter.findOneAndUpdate(
-    { guildId: GUILD_ID, division: 'discordstaff' }, { $inc: { seq: 1 } }, { upsert: true, new: true },
+    { guildId: GUILD_ID }, { $inc: { seq: 1 } }, { upsert: true, new: true },
   );
   return counter.seq;
 }
