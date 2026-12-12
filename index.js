@@ -212,6 +212,7 @@ const ShiftAutoInfractionConfig = mongoose.model('ShiftAutoInfractionConfig', ne
 const TicketBlacklist = mongoose.model('TicketBlacklist', new mongoose.Schema({}, { strict: false }));
 const Appeal = mongoose.model('Appeal', new mongoose.Schema({}, { strict: false }));
 const ModCase = mongoose.model('ModCase', new mongoose.Schema({}, { strict: false }));
+const MessageStats = mongoose.model('MessageStats', new mongoose.Schema({}, { strict: false })); // bot messagestats (per-user message counts)
 const Partnership = mongoose.model('Partnership', new mongoose.Schema({}, { strict: false }));
 
 // The Discord server owner (guild.owner_id) — the only account allowed to
@@ -2108,6 +2109,9 @@ function discordStaffTierFlags(roles, userId) {
   return {
     canViewDiscordStaff: tier === 'administration' || tier === 'ownership' || (roles || []).includes(DISCORD_STAFF_ROLE_ID),
     canReviewAppeals: tier === 'ownership' || (roles || []).some((id) => APPEAL_REVIEWER_ROLE_IDS.includes(id)),
+    // Discord Staff high ranks (the appeal reviewer roles), Administration
+    // and Ownership can issue Discord Staff infractions/promotions.
+    canManageDiscordStaff: tier === 'administration' || tier === 'ownership' || (roles || []).some((id) => APPEAL_REVIEWER_ROLE_IDS.includes(id)),
   };
 }
 async function requireDiscordStaff(req, res, next) {
@@ -2633,13 +2637,14 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
   try {
     const userId = String(req.query.userId || '').trim().replace(/^<@!?/, '').replace(/>$/, '').trim();
     if (!/^\d{17,20}$/.test(userId)) return res.status(400).json({ error: 'Enter a valid Discord user ID (or paste a mention like <@123...>).' });
-    const [me, member, modCases, appealRows, blacklist, verification] = await Promise.all([
+    const [me, member, modCases, appealRows, blacklist, verification, messageStats] = await Promise.all([
       fetchDiscordUserById(userId).catch(() => null),
       discordRest('GET', `/guilds/${GUILD_ID}/members/${userId}`).catch(() => null),
       ModCase.find({ guildId: GUILD_ID, userId }).sort({ timestamp: -1 }).limit(25).select('caseId action reason moderatorId timestamp').lean().catch(() => []),
       Appeal.find({ discordId: userId }).sort({ createdAt: -1 }).limit(10).select('type status caseNumber createdAt reviewedAt').lean().catch(() => []),
       TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId }, { discordId: userId }] }).lean().catch(() => null),
       Verification.findOne({ discordId: userId }).select('robloxId robloxUsername verifiedAt').lean().catch(() => null),
+      MessageStats.findOne({ userId, guildId: GUILD_ID }).select('count').lean().catch(() => null),
     ]);
     let roleNames = [];
     if (member && Array.isArray(member.roles) && member.roles.length) {
@@ -2659,6 +2664,8 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
       accountCreatedAt: snowflakeCreatedAt(userId),
       user: me ? { username: me.username || null, globalName: me.global_name || null, avatar: me.avatar || null, bot: !!me.bot } : null,
       member: member ? { inGuild: true, joinedAt: member.joined_at || null, roleNames } : { inGuild: false },
+      isDiscordStaff: !!(member && Array.isArray(member.roles) && member.roles.includes(DISCORD_STAFF_ROLE_ID)),
+      messageCount: Number(messageStats?.count) || 0,
       modCases: (modCases || []).map((c) => ({ caseId: c.caseId, action: c.action, reason: c.reason || '', moderatorId: c.moderatorId || null, timestamp: c.timestamp || null })),
       appeals: (appealRows || []).map((a) => ({ _id: String(a._id), type: a.type, status: a.status, caseNumber: a.caseNumber || null, createdAt: a.createdAt || null, reviewedAt: a.reviewedAt || null })),
       blacklist: blacklist ? { reason: blacklist.reason || null, blacklistedBy: blacklist.blacklistedBy || null, at: blacklist.createdAt || blacklist.blacklistedAt || null } : null,
@@ -2668,6 +2675,409 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Discord Staff infractions, promotions & ban requests ───
+// Mirrors of the normal staff systems for the Discord Staff division:
+// same infraction types/rules and promotion mechanics (7-day cooldown,
+// role swap), but banner-less embeds posted to the Discord Staff log
+// channel, records kept in their own collections, and the log living
+// on the website. Ban requests mirror the bot's /ban-request pipeline
+// (ModCase action 'ban-request' + the request channel embed): reviewer
+// roles approve (DM with the appeals link first, then the ban) or deny
+// (case removed, bot parity) and the Discord embed is edited to match.
+const DS_LOG_CHANNEL_ID = process.env.DISCORD_STAFF_LOG_CHANNEL_ID || '1488880095358881963';
+const DiscordStaffInfraction = mongoose.model('DiscordStaffInfraction', new mongoose.Schema({}, { strict: false }));
+const DiscordStaffPromotion = mongoose.model('DiscordStaffPromotion', new mongoose.Schema({}, { strict: false }));
+const DS_DIVISION_ROLE_IDS = [DISCORD_STAFF_ROLE_ID, ...APPEAL_REVIEWER_ROLE_IDS];
+
+async function requireDiscordStaffManager(req, res, next) {
+  try {
+    const roles = req.memberRoles || await getMemberRoleIds(req.userId).catch(() => []);
+    req.memberRoles = roles;
+    if (!discordStaffTierFlags(roles, req.userId).canManageDiscordStaff) {
+      return res.status(403).json({ error: 'Discord Staff high ranks (appeal reviewers), Administration or Ownership only.' });
+    }
+    req.userRole = getRoleFromMember({ roles, user: { id: req.userId } }) || req.userRole;
+    return next();
+  } catch (err) { return res.status(500).json({ error: err.message }); }
+}
+async function requireBanRequestReviewer(req, res, next) {
+  const roles = req.memberRoles || await getMemberRoleIds(req.userId).catch(() => []);
+  if (discordStaffTierFlags(roles, req.userId).canReviewAppeals) return next();
+  return res.status(403).json({ error: 'Only Discord Staff high ranks (appeal reviewers) and Ownership can review ban requests.' });
+}
+// Banner-less announcement container for the Discord Staff channel:
+// same text/buttons as the staff announcement, plus spoilered evidence.
+function dsInfractionContainer(doc, avatarUrl) {
+  const base = buildInfractionAnnouncement(doc, avatarUrl, { top: null, bottom: null }, {
+    heading: 'Discord Staff Infraction',
+    teamLabel: 'Discord Staff Team',
+    investigationText: '> Your Discord Staff permissions are suspended while this investigation is active. A Discord Staff high rank will contact you about the case.',
+  });
+  const evidence = [...new Set([infractionEvidenceRef(doc), ...(Array.isArray(doc.evidenceUrls) ? doc.evidenceUrls : [])].filter(Boolean))].slice(0, 5);
+  if (!evidence.length) return base;
+  return C.container(...base.components, C.separator(), C.mediaGallery(evidence.map((u) => ({ url: u, spoiler: true }))));
+}
+async function nextDsInfractionCaseNumber() {
+  const counter = await InfractionCounter.findOneAndUpdate(
+    { guildId: GUILD_ID, division: 'discordstaff' }, { $inc: { seq: 1 } }, { upsert: true, new: true },
+  );
+  return counter.seq;
+}
+async function dsRestoreStrippedRoles(doc) {
+  if (!Array.isArray(doc.savedRoleIds) || !doc.savedRoleIds.length) return false;
+  const remainingDoc = await DiscordStaffInfraction.findOne({
+    guildId: GUILD_ID, userId: doc.userId, _id: { $ne: doc._id },
+    type: { $in: INFRACTION_STRIP_TYPES }, status: 'active',
+  }).sort({ createdAt: 1 }).lean().catch(() => null);
+  if (remainingDoc) {
+    const merged = [...new Set([...(remainingDoc.savedRoleIds || []), ...doc.savedRoleIds])];
+    await DiscordStaffInfraction.findByIdAndUpdate(remainingDoc._id, { $set: { savedRoleIds: merged } }).catch(() => {});
+    return false;
+  }
+  for (const roleId of doc.savedRoleIds) {
+    await addRole(doc.userId, roleId, `Discord Staff ${doc.type} ended — Case #${doc.caseNumber}`).catch(() => {});
+  }
+  return true;
+}
+async function refreshDsInfractionEmbed(plain) {
+  try {
+    if (plain.announcementChannelId && plain.announcementMessageId) {
+      const avatarUrl = await getDiscordAvatarUrl(plain.userId).catch(() => null);
+      await editChannelMessage(plain.announcementChannelId, plain.announcementMessageId, { components: [dsInfractionContainer(plain, avatarUrl)] }).catch(() => {});
+    }
+  } catch {}
+}
+let _dsExpiryRunning = false;
+async function completeExpiredDsSuspensions() {
+  if (_dsExpiryRunning) return;
+  _dsExpiryRunning = true;
+  try {
+    const expired = await DiscordStaffInfraction.find({
+      guildId: GUILD_ID, type: 'suspension', status: 'active', endsAt: { $lt: new Date() },
+    }).lean().catch(() => []);
+    for (const row of expired || []) {
+      const claimed = await DiscordStaffInfraction.findOneAndUpdate(
+        { _id: row._id, status: 'active' },
+        { $set: { status: 'completed', endedAt: new Date(), endedById: 'system' } },
+        { new: true },
+      ).catch(() => null);
+      if (!claimed) continue;
+      await dsRestoreStrippedRoles(claimed).catch(() => {});
+      await refreshDsInfractionEmbed(claimed.toObject ? claimed.toObject() : claimed).catch(() => {});
+      await writeAudit('system', 'discordstaff.infraction.end', 'infraction', String(claimed._id), { status: 'completed', auto: true }).catch(() => {});
+    }
+  } finally { _dsExpiryRunning = false; }
+}
+app.get('/api/discord-staff/infractions', requireDiscordStaff, async (req, res) => {
+  try {
+    await completeExpiredDsSuspensions().catch(() => {});
+    const rows = await DiscordStaffInfraction.find({ guildId: GUILD_ID }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []);
+    const ids = [...new Set((rows || []).flatMap((r) => [r.userId, r.issuedById]).filter(Boolean))];
+    await Promise.all(ids.map((id) => discordUsernameFor(id))).catch(() => {});
+    const byType = {};
+    const stats = { total: (rows || []).length, active: 0, completed: 0, lifted: 0, voided: 0, byType };
+    for (const r of rows || []) { if (stats[r.status] !== undefined) stats[r.status]++; byType[r.type] = (byType[r.type] || 0) + 1; }
+    res.json({
+      infractions: (rows || []).map((r) => ({ ...r, userName: _discordNameCache.get(String(r.userId)) || null, issuerName: _discordNameCache.get(String(r.issuedById)) || null })),
+      stats,
+      canManage: discordStaffTierFlags(req.memberRoles || [], req.userId).canManageDiscordStaff,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordStaffManager, async (req, res) => {
+  try {
+    const { staffId, type, reason, durationDays, evidenceUrls } = req.body || {};
+    if (!/^\d{17,20}$/.test(String(staffId || ''))) return res.status(400).json({ error: 'Select a Discord Staff member first.' });
+    if (!INFRACTION_TYPES[type]) return res.status(400).json({ error: 'Invalid infraction type.' });
+    if (!String(reason || '').trim()) return res.status(400).json({ error: 'A reason is required.' });
+    await completeExpiredDsSuspensions().catch(() => {});
+    let durationMs = null; let endsAt = null;
+    if (type === 'suspension') {
+      const days = Math.min(30, Math.max(1, parseInt(durationDays, 10) || 3));
+      durationMs = days * 24 * 60 * 60 * 1000;
+      endsAt = new Date(Date.now() + durationMs);
+    }
+    // Same rules as normal staff infractions: one active investigation /
+    // suspension per member at a time.
+    if (type === 'investigation') {
+      const existing = await DiscordStaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'investigation', status: 'active' }).lean().catch(() => null);
+      if (existing) return res.status(400).json({ error: `They're already under investigation (Case #${existing.caseNumber}).` });
+    }
+    if (type === 'suspension') {
+      const existing = await DiscordStaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'suspension', status: 'active' }).lean().catch(() => null);
+      if (existing) return res.status(400).json({ error: `They're already suspended (Case #${existing.caseNumber}).` });
+    }
+    const caseNumber = await nextDsInfractionCaseNumber();
+    const typeNumber = (await DiscordStaffInfraction.countDocuments({
+      guildId: GUILD_ID, userId: String(staffId), type, status: { $ne: 'voided' },
+    })) + 1;
+    const now = new Date();
+    let doc = await DiscordStaffInfraction.create({
+      guildId: GUILD_ID, division: 'discordstaff', caseNumber,
+      userId: String(staffId), issuedById: req.userId, type, typeNumber, status: 'active',
+      reason: String(reason).trim().slice(0, 2000), durationMs, endsAt, blacklisted: false,
+      evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls.filter((u) => typeof u === 'string' && u.trim()).slice(0, 5) : [],
+      evidenceRef: (Array.isArray(evidenceUrls) && evidenceUrls.find((u) => typeof u === 'string' && u.trim())) || null,
+      source: 'dashboard', timestamp: now, createdAt: now,
+    });
+    const delivered = { announcement: false, dm: false };
+    const deliveryErrors = [];
+    const updates = {};
+    // Strip-type parity (suspension/investigation/termination): remove
+    // Discord Staff division roles (saved for restore when the case ends).
+    if (INFRACTION_STRIP_TYPES.includes(type)) {
+      try {
+        const stripped = await stripStaffRolesApi(doc.userId, new Set(DS_DIVISION_ROLE_IDS));
+        updates.savedRoleIds = stripped.removed;
+        updates.skippedRoleIds = stripped.skipped;
+        if (stripped.skipped.length) deliveryErrors.push(`roles not removable: ${stripped.skipped.length}`);
+      } catch (e) { console.error('[DS Infractions] role strip failed:', e.message); deliveryErrors.push('role strip'); }
+    }
+    const avatarUrl = await getDiscordAvatarUrl(doc.userId).catch(() => null);
+    const container = dsInfractionContainer(doc.toObject(), avatarUrl);
+    try {
+      let msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [container], mentionUsers: [doc.userId] });
+      if (!msg) msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: stripMediaGalleries([container]), mentionUsers: [doc.userId] });
+      if (!msg) deliveryErrors.push('announcement');
+      if (msg) { delivered.announcement = true; updates.announcementChannelId = DS_LOG_CHANNEL_ID; updates.announcementMessageId = msg.id; }
+    } catch (e) { console.error('[DS Infractions] announcement failed:', e.message); }
+    try {
+      let dm = await sendDM(doc.userId, { components: [container] });
+      if (!dm) dm = await sendDM(doc.userId, { components: stripMediaGalleries([container]) });
+      if (!dm) deliveryErrors.push('dm');
+      if (dm) { delivered.dm = true; updates.dmDelivered = true; }
+    } catch (e) { console.error('[DS Infractions] DM failed:', e.message); }
+    if (Object.keys(updates).length) doc = await DiscordStaffInfraction.findByIdAndUpdate(doc._id, { $set: updates }, { new: true });
+    await writeAudit(req.userId, 'discordstaff.infraction.create', 'infraction', doc._id.toString(), { staffId, type, caseNumber, typeNumber }).catch(() => {});
+    res.status(201).json({ success: true, infraction: doc, delivered, deliveryErrors });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/discord-staff/infractions/:id', requireDiscordStaff, requireDiscordStaffManager, async (req, res) => {
+  try {
+    const status = (req.body || {}).status;
+    if (!INFRACTION_END_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+    const doc = await DiscordStaffInfraction.findOne({ _id: req.params.id, guildId: GUILD_ID }).catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Not found' });
+    if (doc.status === 'voided') return res.status(400).json({ error: 'This infraction is already voided.' });
+    // Same guard as the bot: you can't void an infraction issued to yourself.
+    if (status === 'voided' && doc.userId === req.userId) return res.status(400).json({ error: "You can't void an infraction issued to yourself." });
+    if (status === 'lifted' && doc.status !== 'active') return res.status(400).json({ error: 'This infraction is not active.' });
+    if (status === 'completed' && doc.status !== 'active') return res.status(400).json({ error: 'This infraction is not active.' });
+    const wasActive = doc.status === 'active';
+    const reason = String((req.body || {}).endReason || '').slice(0, 500);
+    await persistFields(DiscordStaffInfraction, doc, { status, endedAt: new Date(), endedById: req.userId, endReason: reason || null });
+    let rolesRestored = false;
+    if (wasActive && INFRACTION_STRIP_TYPES.includes(doc.type)) rolesRestored = await dsRestoreStrippedRoles(doc).catch(() => false);
+    const fresh = await DiscordStaffInfraction.findById(doc._id).lean().catch(() => null);
+    await refreshDsInfractionEmbed(fresh || doc).catch(() => {});
+    await writeAudit(req.userId, 'discordstaff.infraction.end', 'infraction', doc._id.toString(), { status, caseNumber: doc.caseNumber }).catch(() => {});
+    res.json({ success: true, infraction: fresh, rolesRestored });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/discord-staff/rank-roles', requireDiscordStaff, async (req, res) => {
+  try { res.json(await fetchGuildRoles()); }
+  catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/discord-staff/promotions', requireDiscordStaff, async (req, res) => {
+  try {
+    const rows = await DiscordStaffPromotion.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []);
+    const ids = [...new Set((rows || []).flatMap((r) => [r.discordId, r.promotedById]).filter(Boolean))];
+    await Promise.all(ids.map((id) => discordUsernameFor(id))).catch(() => {});
+    res.json((rows || []).map((r) => ({ ...r, staffName: _discordNameCache.get(String(r.discordId)) || null, promoterName: _discordNameCache.get(String(r.promotedById)) || null })));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/discord-staff/promotions', requireDiscordStaff, requireDiscordStaffManager, async (req, res) => {
+  try {
+    const { discordId, newRankId, oldRankId, reason, notes } = req.body || {};
+    if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'Select a Discord Staff member first.' });
+    if (!String(reason || '').trim()) return res.status(400).json({ error: 'A reason is required.' });
+    const roles = await fetchGuildRoles();
+    const newRank = roles.find((r) => r.id === String(newRankId));
+    if (!newRank) return res.status(400).json({ error: 'Pick a valid new rank role.' });
+    let oldRank = null;
+    if (oldRankId) {
+      oldRank = roles.find((r) => r.id === String(oldRankId)) || null;
+      if (!oldRank) return res.status(400).json({ error: 'Pick a valid previous rank role.' });
+    } else {
+      // Auto-detect their current Discord Staff division rank (highest
+      // held division role), like the staff promotion flow detects theirs.
+      const memberRoleIds = await fetchMemberRoleIds(String(discordId));
+      oldRank = roles.find((r) => memberRoleIds.includes(r.id) && DS_DIVISION_ROLE_IDS.includes(r.id)) || null;
+    }
+    if (oldRank && oldRank.id === newRank.id) return res.status(400).json({ error: 'That is already their rank.' });
+    const last = await DiscordStaffPromotion.findOne({ guildId: GUILD_ID, discordId: String(discordId) }).sort({ timestamp: -1 }).lean().catch(() => null);
+    let cooldownOverridden = false;
+    if (last?.timestamp && (Date.now() - new Date(last.timestamp).getTime()) < 7 * 24 * 60 * 60 * 1000) {
+      if (req.userRole === 'ownership') cooldownOverridden = true;
+      else return res.status(400).json({ error: 'This member was promoted less than 7 days ago — the promotion cooldown is still active. Ownership can override it.' });
+    }
+    // Role swap first (abort if Discord rejects it), mirroring staff promotions.
+    try { await addRole(String(discordId), newRank.id, `Promoted to ${newRank.name} via Dashboard`); }
+    catch (e) { return res.status(502).json({ error: `Discord rejected the role change: ${e.message}` }); }
+    if (oldRank) await removeRole(String(discordId), oldRank.id, 'Promoted via Dashboard').catch(() => {});
+    let doc = await DiscordStaffPromotion.create({
+      guildId: GUILD_ID, division: 'discordstaff',
+      discordId: String(discordId),
+      oldRankId: oldRank?.id || null, oldRankName: oldRank?.name || null,
+      newRankId: newRank.id, newRankName: newRank.name,
+      promotedById: req.userId,
+      reason: String(reason).trim().slice(0, 2000),
+      notes: notes ? String(notes).slice(0, 2000) : null,
+      cooldownOverridden, source: 'dashboard', timestamp: new Date(),
+    });
+    const container = promotionContainer(doc.toObject ? doc.toObject() : doc, { top: null, bottom: null }, { heading: 'Discord Staff Promotion' });
+    const delivered = { announcement: false, dm: false };
+    const deliveryErrors = [];
+    const updates = {};
+    try {
+      let msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [container], mentionUsers: [doc.discordId, doc.promotedById] });
+      if (!msg) msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: stripMediaGalleries([container]), mentionUsers: [doc.discordId, doc.promotedById] });
+      if (!msg) deliveryErrors.push('announcement');
+      if (msg) { delivered.announcement = true; updates.announcementChannelId = DS_LOG_CHANNEL_ID; updates.announcementMessageId = msg.id; }
+    } catch (e) { console.error('[DS Promotions] announcement failed:', e.message); deliveryErrors.push('announcement'); }
+    try {
+      let dm = await sendDM(doc.discordId, { components: [container] });
+      if (!dm) dm = await sendDM(doc.discordId, { components: stripMediaGalleries([container]) });
+      if (!dm) deliveryErrors.push('dm');
+      if (dm) delivered.dm = true;
+    } catch (e) { console.error('[DS Promotions] DM failed:', e.message); deliveryErrors.push('dm'); }
+    if (Object.keys(updates).length) doc = await DiscordStaffPromotion.findByIdAndUpdate(doc._id, { $set: updates }, { new: true });
+    await writeAudit(req.userId, 'discordstaff.promotion.create', 'infraction', doc._id.toString(), { discordId: doc.discordId, from: doc.oldRankName, to: doc.newRankName }).catch(() => {});
+    res.status(201).json({ success: true, promotion: doc, announced: delivered.announcement, dmDelivered: delivered.dm, deliveryErrors });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ── Ban requests (mirror of the bot /ban-request pipeline) ──
+async function banRequestConfig() {
+  const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+  return {
+    channelId: cfg?.channels?.banRequestChannel || '1502006601043673259',
+    appealUrl: cfg?.settings?.banAppealUrl || 'https://appeal.gg/BgPTxgPsPd',
+  };
+}
+let _guildNameCache = { at: 0, name: null };
+async function dsGuildName() {
+  if (_guildNameCache.name && Date.now() - _guildNameCache.at < 3600e3) return _guildNameCache.name;
+  try { const g = await discordRest('GET', `/guilds/${GUILD_ID}`); if (g?.name) { _guildNameCache = { at: Date.now(), name: g.name }; return g.name; } } catch {}
+  return 'AKSRP';
+}
+function collectComponentUrls(node, out) {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.url === 'string' && /^https?:\/\//.test(node.url)) out.push(node.url);
+  for (const v of Object.values(node)) collectComponentUrls(v, out);
+}
+let _banReqScan = { at: 0, byCase: new Map() };
+async function scanBanRequestMessages(force = false) {
+  if (!force && _banReqScan.byCase.size && Date.now() - _banReqScan.at < 60 * 1000) return _banReqScan;
+  const byCase = new Map();
+  try {
+    const { channelId } = await banRequestConfig();
+    let before = null;
+    for (let page = 0; page < 3; page++) {
+      const msgs = await discordRest('GET', `/channels/${channelId}/messages?limit=100${before ? `&before=${before}` : ''}`).catch(() => null);
+      if (!Array.isArray(msgs) || !msgs.length) break;
+      for (const m of msgs) {
+        const raw = JSON.stringify(m.components || []);
+        const cm = raw.match(/ban_req_approve_([A-Z0-9]{7})_/) || raw.match(/Case ID:\*\* `([A-Z0-9]{7})`/) || raw.match(/Case ID `([A-Z0-9]{7})`/);
+        if (!cm) continue;
+        const caseId = cm[1];
+        if (byCase.has(caseId)) continue; // newest message wins (pages go backwards)
+        const urls = [];
+        collectComponentUrls(m.components || [], urls);
+        const evidenceUrl = urls.find((u) => !u.includes('/avatars/') && !u.includes('embed/avatars')) || null;
+        const reqBy = raw.match(/Requested By:\*\* <@!?(\d+)>/);
+        byCase.set(caseId, {
+          caseId, messageId: m.id, channelId,
+          status: raw.includes('Pending Ban Request') ? 'pending' : raw.includes('Ban Request Approved') ? 'approved' : raw.includes('Ban Request Denied') ? 'denied' : 'unknown',
+          evidenceUrl, requestedById: reqBy ? reqBy[1] : null,
+        });
+      }
+      before = msgs[msgs.length - 1].id;
+      if (msgs.length < 100) break;
+    }
+  } catch {}
+  _banReqScan = { at: Date.now(), byCase };
+  return _banReqScan;
+}
+app.get('/api/discord-staff/ban-requests', requireDiscordStaff, requireBanRequestReviewer, async (req, res) => {
+  try {
+    const docs = await ModCase.find({ action: 'ban-request' }).sort({ timestamp: -1 }).limit(100).lean().catch(() => []);
+    const scan = await scanBanRequestMessages();
+    const hasScan = scan.byCase.size > 0;
+    const pending = [];
+    for (const d of docs || []) {
+      const entry = scan.byCase.get(d.caseId);
+      if (hasScan) { if (!entry || entry.status !== 'pending') continue; }
+      else if (d.active === false || d.decision) continue;
+      pending.push({ doc: d, entry: entry || null });
+    }
+    const userIds = [...new Set(pending.flatMap((p) => [p.doc.userId, p.entry?.requestedById]).filter(Boolean))];
+    const usersById = new Map();
+    await Promise.all(userIds.map(async (id) => {
+      const [u, name] = await Promise.all([fetchDiscordUserById(id).catch(() => null), discordUsernameFor(id).catch(() => null)]);
+      usersById.set(String(id), { user: u, name });
+    })).catch(() => {});
+    const requests = pending.map(({ doc: d, entry }) => {
+      const t = usersById.get(String(d.userId)) || {};
+      const avatar = t.user?.avatar ? `https://cdn.discordapp.com/avatars/${d.userId}/${t.user.avatar}.png?size=128` : `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(d.userId || '0') % 6n)}.png`;
+      return {
+        caseId: d.caseId, userId: d.userId,
+        targetName: t.name || t.user?.username || null, targetAvatar: avatar,
+        requestedById: entry?.requestedById || d.moderatorId || null,
+        requestedByName: (entry?.requestedById && usersById.get(String(entry.requestedById))?.name) || null,
+        reason: d.reason || '', timestamp: d.timestamp || null,
+        messageId: entry?.messageId || null, channelId: entry?.channelId || null,
+        evidenceUrl: entry?.evidenceUrl || null, messageFound: !!entry,
+      };
+    });
+    res.json({ requests, pendingCount: requests.length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+const _banReqDeciding = new Set();
+app.post('/api/discord-staff/ban-requests/:caseId/decide', requireDiscordStaff, requireBanRequestReviewer, async (req, res) => {
+  const caseId = String(req.params.caseId || '').toUpperCase();
+  try {
+    const decision = (req.body || {}).decision;
+    const reason = String((req.body || {}).reason || '').trim().slice(0, 2000);
+    if (!['approve', 'deny'].includes(decision)) return res.status(400).json({ error: 'Pick approve or deny.' });
+    if (!reason) return res.status(400).json({ error: 'A final reason is required (same as the bot modal).' });
+    if (_banReqDeciding.has(caseId)) return res.status(409).json({ error: 'This ban request is already being decided — please wait.' });
+    _banReqDeciding.add(caseId);
+    try {
+      const doc = await ModCase.findOne({ caseId, action: 'ban-request' }).catch(() => null);
+      if (!doc) return res.status(404).json({ error: 'Ban request not found — it may have already been denied and removed.' });
+      const scan = await scanBanRequestMessages(true);
+      const entry = scan.byCase.get(caseId);
+      if (entry && entry.status !== 'pending') return res.status(409).json({ error: 'This ban request has already been decided.' });
+      if (!entry) return res.status(409).json({ error: 'Could not locate its Discord request message in the ban request channel — decide this one in Discord instead.' });
+      const userId = doc.userId;
+      if (decision === 'approve') {
+        const { appealUrl } = await banRequestConfig();
+        const guildName = await dsGuildName();
+        const dmContainer = C.container(
+          C.text(`# <:hazard:1516053028258451456> Notice of Server Ban\nYou have been banned from **${guildName}** following a formal incident review.\n\n* **<:folder:1509564562322751719> Reference Case ID:** \`${caseId}\`\n* **<:document:1515840428996562946> Reason:** ${reason}` + (appealUrl ? `\n\nIf you believe this administrative sanction was carried out incorrectly, click the button below to file an appeal.` : '')),
+          ...(appealUrl ? [C.actionRow(C.button({ label: 'Submit Appeal', style: C.BTN_STYLE.LINK, url: appealUrl }))] : []),
+        );
+        // DM first with the appeals link, then ban — exactly like the bot.
+        await sendDM(userId, { components: [dmContainer] }).catch(() => null);
+        try {
+          await discordRest('PUT', `/guilds/${GUILD_ID}/bans/${userId}`, { delete_message_days: 0, reason: `Approved Ban Request: Case ID ${caseId} - ${reason}`.slice(0, 512) });
+        } catch (e) {
+          return res.status(502).json({ error: `Discord rejected the ban: ${e.message}` });
+        }
+        await persistFields(ModCase, doc, { reason, active: false, decision: 'approved', decidedById: req.userId, decidedAt: new Date() }).catch(() => {});
+        await editChannelMessage(entry.channelId, entry.messageId, { components: [C.container(C.text(`### <a:checkmark:1482036290022015014> Ban Request Approved\nCase ID \`${caseId}\` has been finalized. Target user <@${userId}> banned by <@${req.userId}>.\n\n> **Reason:** ${reason}`))] }).catch(() => {});
+        await writeAudit(req.userId, 'discordstaff.banrequest.approve', 'banrequest', caseId, { userId, reason }).catch(() => {});
+      } else {
+        // Deny: bot deletes the case, then edits the embed.
+        await ModCase.deleteOne({ _id: doc._id }).catch(() => {});
+        await editChannelMessage(entry.channelId, entry.messageId, { components: [C.container(C.text(`### <a:xmark:1482372774684000306> Ban Request Denied\nCase ID \`${caseId}\` regarding <@${userId}> has been formally dismissed by <@${req.userId}>.\n\n> **Reason:** ${reason}`))] }).catch(() => {});
+        await writeAudit(req.userId, 'discordstaff.banrequest.deny', 'banrequest', caseId, { userId, reason }).catch(() => {});
+      }
+      _banReqScan.at = 0;
+      return res.json({ success: true, decision, caseId });
+    } finally { _banReqDeciding.delete(caseId); }
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 // ─── CAD (Computer Aided Dispatch) ───
 // One system, four boards: Law Enforcement, Fire/EMS, DOT, Civilian.
 // Access = Discord login + that division's CAD whitelist role(s)
@@ -4076,7 +4486,7 @@ async function getDiscordAvatarUrl(userId) {
   avatarUrlCache.set(userId, url);
   return url;
 }
-function buildInfractionAnnouncement(doc, avatarUrl, banners) {
+function buildInfractionAnnouncement(doc, avatarUrl, banners, opts = {}) {
   const _b = banners === undefined ? { top: INFRACTION_TOP_BANNER_URL, bottom: INFRACTION_BOTTOM_BANNER_URL } : banners;
   const voided = doc.status === 'voided';
   const statusLabel = {
@@ -4084,14 +4494,14 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners) {
   }[doc.status] || 'Infraction Status';
   const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
   const lines = [
-    `## Staff Infraction${voided ? ' — VOIDED' : ''}`,
+    `## ${opts.heading || 'Staff Infraction'}${voided ? ' — VOIDED' : ''}`,
     voided
       ? `This staff infraction for <@${doc.userId}> has been voided and no longer counts toward their active record.`
       : doc.status === 'lifted'
         ? `This infraction for <@${doc.userId}> has been lifted. Review the case details below.`
         : doc.status === 'completed'
           ? `This suspension for <@${doc.userId}> has been completed. Review the case details below.`
-          : `This notice records a staff infraction issued to <@${doc.userId}> in the **AKSRP Staff Team**. Review the case details below.`,
+          : `This notice records a staff infraction issued to <@${doc.userId}> in the **${opts.teamLabel || 'AKSRP Staff Team'}**. Review the case details below.`,
     '',
     '### Case Details',
     `> **Issued by:** <@${doc.issuedById}>`,
@@ -4104,7 +4514,7 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners) {
   if (doc.type === 'verbal_warning' && doc.typeNumber > 1) lines.push(`> **Record:** This is ${infractionNumberLabel(doc.type, doc.typeNumber)}. Verbal warnings are repeatable and remain on the staff record.`);
   if (doc.type === 'termination') lines.push(`> **Old rank:** ${doc.oldRankId ? `<@&${doc.oldRankId}>` : 'None'}`, `> **Staff blacklist:** ${doc.blacklisted ? 'Yes' : 'No'}`);
   if (doc.type === 'demotion') lines.push(`> **Old rank:** ${doc.oldRankId ? `<@&${doc.oldRankId}>` : doc.oldRankName || 'None'}`, `> **New rank:** ${doc.newRankId ? `<@&${doc.newRankId}>` : doc.newRankName || 'None'}`);
-  if (doc.type === 'investigation') lines.push('', `> **Investigator:** <@${doc.issuedById}>`, '> Your staff permissions are suspended while this investigation is active. Please use the automatically opened ticket to discuss the case.');
+  if (doc.type === 'investigation') lines.push('', `> **Investigator:** <@${doc.issuedById}>`, opts.investigationText || '> Your staff permissions are suspended while this investigation is active. Please use the automatically opened ticket to discuss the case.');
   if (voided) lines.push('', `> **Voided by:** <@${doc.endedById}>${doc.endReason ? `\n> **Void reason:** ${doc.endReason}` : ''}`);
   const caseButton = C.button({ customId: `infraction_case_${doc.caseNumber}`, label: `Case ID: #${doc.caseNumber}`, style: C.BTN_STYLE.SECONDARY, disabled: true });
   const statusButton = C.button({ customId: `infraction_status_${doc.caseNumber}`, label: statusLabel, style: voided ? C.BTN_STYLE.DANGER : doc.status === 'completed' ? C.BTN_STYLE.SUCCESS : C.BTN_STYLE.SECONDARY, disabled: true });
@@ -4268,11 +4678,11 @@ async function memberHighestPositionApi(userId, rolesMap) {
   for (const id of ids) { const r = rolesMap.get(id); if (r) top = Math.max(top, r.position || 0); }
   return top;
 }
-async function stripStaffRolesApi(userId) {
+async function stripStaffRolesApi(userId, roleIdSet = INFRACTION_STAFF_ROLE_IDS) {
   const rolesMap = await guildRolesMap();
   const botId = await botDiscordId();
   const botTop = await memberHighestPositionApi(botId, rolesMap);
-  const current = (await memberRoleIdsApi(userId)).filter((id) => INFRACTION_STAFF_ROLE_IDS.has(id));
+  const current = (await memberRoleIdsApi(userId)).filter((id) => roleIdSet.has(id));
   const removable = [];
   const skipped = [];
   for (const id of current) {
@@ -4648,12 +5058,12 @@ async function promotionBannerUrl() {
   return _promotionBannerCache.url;
 }
 
-function promotionContainer(doc, banners) {
+function promotionContainer(doc, banners, opts = {}) {
   const b = banners === undefined ? { top: PROMOTION_BANNER_URL, bottom: INFRACTION_BOTTOM_BANNER_URL } : banners;
   const DOT = '<:dot_Blue:1516055559219187732>';
   const ts = doc.timestamp ? Math.floor(new Date(doc.timestamp).getTime() / 1000) : Math.floor(Date.now() / 1000);
   const text =
-    `## <:cheers:1515840421727834214>  Staff Promotion\n` +
+    `## <:cheers:1515840421727834214>  ${opts.heading || 'Staff Promotion'}\n` +
     `-# CC: <@${doc.promotedById}> | <@${doc.discordId}>\n` +
     `-# <t:${ts}:F>\n` +
     `> We'd like to congratulate <@${doc.discordId}> on being promoted to <@&${doc.newRankId}>\n` +
@@ -5773,7 +6183,9 @@ app.get('/api/management/pending-counts', requireRole(MGMT_ROLES), async (req, r
       LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
       ExpungementRequest.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
     ]);
-    res.json({ jobs, licenses, appeals, businesses, loa, expungements, total: jobs + licenses + appeals + businesses + loa + expungements });
+    let banRequests = 0;
+    try { const scan = await scanBanRequestMessages(); banRequests = [...scan.byCase.values()].filter((e) => e.status === 'pending').length; } catch {}
+    res.json({ jobs, licenses, appeals, businesses, loa, expungements, banRequests, total: jobs + licenses + appeals + businesses + loa + expungements + banRequests });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // CAD audit trail (warrants, jail, fines, panics, expungements…).
