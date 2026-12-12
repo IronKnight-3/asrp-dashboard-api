@@ -6511,7 +6511,7 @@ app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
 
 // ─── WATCHDOG ───
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
-  const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(10);
+  const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(25);
   res.json(alerts);
 });
 
@@ -6519,10 +6519,27 @@ app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
 app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const action = req.body?.action;
-    if (!['kick', 'ban', 'dismiss'].includes(action)) return res.status(400).json({ error: 'Invalid action' });
+    if (!['warn', 'kick', 'ban', 'dismiss'].includes(action)) return res.status(400).json({ error: 'Invalid action' });
+    if (action === 'ban' && !BAN_ROLES.includes(req.userRole)) return res.status(403).json({ error: 'Only Administration+ can ban from a watchdog alert' });
     const alert = await WatchdogAlert.findById(req.params.id).catch(() => null);
     if (!alert) return res.status(404).json({ error: 'Alert not found' });
     if (alert.status && !['pending', 'open'].includes(alert.status)) return res.status(400).json({ error: `Alert already ${alert.status}` });
+    if (action === 'warn') {
+      // Mirror the bot watchdog Warn flow: log a warning punishment,
+      // post it to the mod log, and PM the player in-game.
+      const resolvedWarn = await resolveRobloxUsername(alert.targetUsername).catch(() => null);
+      const warnUsername = resolvedWarn?.name || alert.targetUsername;
+      const warnId = resolvedWarn?.id || alert.targetRobloxId || null;
+      const warnReason = String(req.body?.reason || alert.aiReason || 'Flagged by Watchdog').slice(0, 300);
+      const warnDoc = await ErlcPunishment.create({
+        punishmentId: genPunishmentId('warning'), guildId: GUILD_ID, type: 'warning',
+        robloxUsername: warnUsername, robloxId: warnId,
+        reason: `Watchdog (${alert.alertType || 'alert'}): ${warnReason}`,
+        loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'active', timestamp: new Date(),
+      });
+      await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(warnDoc)] }).catch(() => null);
+      await sendInGamePm(warnUsername, `You have been warned. Reason: Watchdog — ${alert.alertType || 'alert'}. Case ID: ${warnDoc.punishmentId}.`).catch(() => null);
+    }
     if (action === 'kick' || action === 'ban') {
       const ok = await sendErlcCommand(`:${action} ${alert.targetUsername}`);
       if (!ok) return res.status(502).json({ error: `ER:LC rejected the ${action}; alert left pending` });
