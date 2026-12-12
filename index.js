@@ -4397,6 +4397,49 @@ app.post('/api/cad/radio/availability', requireMember(), async (req, res) => {
     res.json({ success: true, character: cadPublicChar(await CadCharacter.findById(ch._id).lean()), autoAssigned });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+function cadBodycamGroups(rows) {
+  const groups = new Map();
+  for (const r of rows) {
+    const key = r.groupId ? String(r.groupId) : String(r._id);
+    if (!groups.has(key)) groups.set(key, { _id: String(r._id), groupId: key, title: r.title, callsign: r.callsign, characterName: r.characterName, division: r.division, createdAt: r.createdAt, urls: [], sizeBytes: 0, partCount: 0, reviewStatus: r.reviewStatus || 'unreviewed', reviewedByName: r.reviewedByName || null, reviewedAt: r.reviewedAt || null, reviewNote: r.reviewNote || null, channelId: r.channelId || null, messageId: r.messageId || null });
+    const g = groups.get(key);
+    const u = r.url || r.proxyUrl; if (u) g.urls.push(u);
+    g.sizeBytes += Number(r.size || 0); g.partCount += 1;
+    if (new Date(r.createdAt) < new Date(g.createdAt)) g.createdAt = r.createdAt;
+  }
+  return [...groups.values()];
+}
+app.get('/api/cad/bodycam/queue', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || '');
+    if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
+    const canView = await cadCanViewBodycam(req, division);
+    if (!canView) return res.json({ canView: false, counts: { unreviewed: 0, reviewed: 0, flagged: 0, total: 0 }, recordings: [] });
+    const statusQ = String(req.query.status || 'unreviewed');
+    const rows = await CadBodycam.find({ guildId: GUILD_ID, division }).sort({ createdAt: 1 }).limit(600).lean();
+    const groups = cadBodycamGroups(rows);
+    const counts = { unreviewed: 0, reviewed: 0, flagged: 0, total: groups.length };
+    for (const g of groups) counts[g.reviewStatus] = (counts[g.reviewStatus] || 0) + 1;
+    let out = statusQ === 'all' ? groups : groups.filter((g) => g.reviewStatus === statusQ);
+    out = out.sort((a, b) => (statusQ === 'unreviewed' ? new Date(a.createdAt) - new Date(b.createdAt) : new Date(b.createdAt) - new Date(a.createdAt))).slice(0, 100);
+    res.json({ canView: true, counts, recordings: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/bodycam/:id/review', requireMember(), async (req, res) => {
+  try {
+    const row = await CadBodycam.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!row) return res.status(404).json({ error: 'Recording not found.' });
+    if (!(await cadCanViewBodycam(req, row.division))) return res.status(403).json({ error: 'Only staff who can watch bodycam for this division can review footage.' });
+    const status = ['reviewed', 'flagged', 'unreviewed'].includes(req.body?.status) ? req.body.status : 'reviewed';
+    const note = String(req.body?.note || '').trim().slice(0, 500);
+    const reviewer = (Array.isArray(staffCache.data) ? staffCache.data : []).find((s) => String(s.discordId) === String(req.userId));
+    const set = { reviewStatus: status, reviewedById: req.userId, reviewedByName: reviewer?.username || String(req.userId), reviewedAt: status === 'unreviewed' ? null : new Date(), reviewNote: note || (row.reviewNote || null) };
+    const filter = row.groupId ? { guildId: GUILD_ID, groupId: row.groupId } : { _id: row._id };
+    await CadBodycam.updateMany(filter, { $set: set });
+    await writeAudit(req.userId, 'cad.bodycam_review', 'cad_bodycam', String(row._id), { division: row.division, status });
+    res.json({ success: true, reviewStatus: status, reviewedByName: set.reviewedByName, reviewedAt: set.reviewedAt });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/cad/bodycam', requireMember(), async (req, res) => {
   const division = String(req.query.division || '');
   if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
@@ -4404,7 +4447,8 @@ app.get('/api/cad/bodycam', requireMember(), async (req, res) => {
   const canView = await cadCanViewBodycam(req, division);
   const configured = !!(await cadBodycamChannelId());
   if (!canView) return res.json({ canView: false, minLevel, configured, recordings: [] });
-  const recordings = await CadBodycam.find({ guildId: GUILD_ID, division }).sort({ createdAt: -1 }).limit(50).lean();
+  const rows = await CadBodycam.find({ guildId: GUILD_ID, division }).sort({ createdAt: -1 }).limit(300).lean();
+  const recordings = cadBodycamGroups(rows).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 50);
   res.json({ canView: true, minLevel, configured, recordings });
 });
 app.post('/api/cad/bodycam/chunk', requireMember(), cadAuth, async (req, res) => {
@@ -7932,6 +7976,27 @@ async function cadIsJudge(req, division) {
   const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).catch(() => 0);
   return n > 0;
 }
+app.get('/api/cad/court/backlog', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Pick a division court (LE, FD or DOT).' });
+    if (!(await cadIsJudge(req, division))) return res.status(403).json({ error: 'Only judges (and LE heads/management) can see the court backlog.' });
+    const now = new Date();
+    const soon = new Date(now.getTime() + 72 * 3600 * 1000);
+    const base = { guildId: GUILD_ID, division };
+    const [pending, activeAll, decided] = await Promise.all([
+      CadWarrant.find({ ...base, status: 'requested' }).sort({ createdAt: 1 }).limit(60).lean(),
+      CadWarrant.find({ ...base, status: 'active' }).sort({ hearingAt: 1, createdAt: 1 }).limit(200).lean(),
+      CadWarrant.find({ ...base, status: { $in: ['denied', 'cleared', 'expired'] } }).sort({ signedAt: -1, updatedAt: -1 }).limit(20).lean().catch(() => []),
+    ]);
+    const pick = (w) => ({ _id: String(w._id), subjectName: w.subjectName, reason: w.reason || '', status: w.status, issuedByName: w.issuedByName || null, signedByName: w.signedByName || null, createdAt: w.createdAt || null, hearingAt: w.hearingAt || null, expiresAt: w.expiresAt || null, signedAt: w.signedAt || null, denyReason: w.denyReason || null });
+    const upcoming = activeAll.filter((w) => w.hearingAt && new Date(w.hearingAt) >= now).slice(0, 50).map(pick);
+    const overdue = activeAll.filter((w) => w.hearingAt && new Date(w.hearingAt) < now).slice(0, 50).map(pick);
+    const noHearing = activeAll.filter((w) => !w.hearingAt).slice(0, 50).map(pick);
+    const expiring = activeAll.filter((w) => w.expiresAt && new Date(w.expiresAt) > now && new Date(w.expiresAt) <= soon).slice(0, 50).map(pick);
+    res.json({ division, counts: { pending: pending.length, upcoming: upcoming.length, overdue: overdue.length, noHearing: noHearing.length, expiring: expiring.length, active: activeAll.length }, pending: pending.map(pick), upcomingHearings: upcoming, overdueHearings: overdue, activeNoHearing: noHearing, expiringSoon: expiring, decided: decided.map(pick) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/cad/warrants/pending', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
