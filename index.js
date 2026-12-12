@@ -5948,9 +5948,14 @@ app.get('/api/highranks/tickets/overview', requireRole(STAFF_ROLES), requireHigh
     const type = String(req.query.type || '');
     const q = String(req.query.q || '').trim();
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    const filter = { guildId: GUILD_ID };
+    // Directive tickets are leadership-only — High Ranks (non-management)
+    // must never see them in this overview, including in the stat counts.
+    const canSeeDirective = MGMT_ROLES.includes(req.role);
+    const hiddenDirective = canSeeDirective ? {} : { typeKey: { $ne: 'directive' } };
+    const filter = { guildId: GUILD_ID, ...hiddenDirective };
     if (['open', 'claimed', 'pending', 'closed'].includes(status)) filter.status = status;
-    if (type) filter.typeKey = type;
+    if (type && !(type === 'directive' && !canSeeDirective)) filter.typeKey = type;
+    else if (type === 'directive' && !canSeeDirective) filter.typeKey = '__hidden__';
     if (q) {
       const or = [{ openerUsername: new RegExp(escapeRegExp(q), 'i') }, { openerId: q }];
       if (/^\d+$/.test(q)) or.push({ ticketNumber: parseInt(q, 10) });
@@ -5960,10 +5965,10 @@ app.get('/api/highranks/tickets/overview', requireRole(STAFF_ROLES), requireHigh
     const [tickets, total, openCount, pendingCount, closedToday, openedToday] = await Promise.all([
       Ticket.find(filter).sort({ createdAt: -1 }).limit(limit).lean(),
       Ticket.countDocuments(filter),
-      Ticket.countDocuments({ guildId: GUILD_ID, status: { $in: ['open', 'claimed', 'pending'] } }),
-      Ticket.countDocuments({ guildId: GUILD_ID, status: 'pending' }),
-      Ticket.countDocuments({ guildId: GUILD_ID, status: 'closed', closedAt: { $gte: startOfToday } }),
-      Ticket.countDocuments({ guildId: GUILD_ID, createdAt: { $gte: startOfToday } }),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, status: { $in: ['open', 'claimed', 'pending'] } }),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, status: 'pending' }),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, status: 'closed', closedAt: { $gte: startOfToday } }),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, createdAt: { $gte: startOfToday } }),
     ]);
     res.json({ tickets, total, stats: { openNow: openCount, pending: pendingCount, closedToday, openedToday } });
   } catch (err) { res.status(500).json({ error: err.message }); }
