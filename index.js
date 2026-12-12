@@ -432,9 +432,10 @@ app.get('/api/me/role', async (req, res) => {
   // cookies) — resolved via Discord /users/@me as before.
   let discordId = null;
   let username = null;
+  let payloadRole = null;
   try {
     const p = require('jsonwebtoken').verify(bearer, process.env.JWT_SECRET);
-    if (p?.sub && p.type !== 'cad') { discordId = p.sub; username = p.username || null; }
+    if (p?.sub && p.type !== 'cad') { discordId = p.sub; username = p.username || null; payloadRole = p.role || null; }
   } catch {}
   if (!discordId) {
     const meRes = await fetch(`${DISCORD_API}/users/@me`, { headers: { Authorization: `Bearer ${bearer}` } });
@@ -443,7 +444,11 @@ app.get('/api/me/role', async (req, res) => {
     discordId = me.id;
     username = me.username;
   }
-  const role = await getUserRole(discordId);
+  let role = await getUserRole(discordId);
+  // Transient Discord failure (429/blip): getUserRole returns undefined —
+  // fall back to the JWT role claim (like requireRole) instead of demoting
+  // staff to plain members, which bounced everyone off / onto /play.
+  if (role === undefined) role = payloadRole || null;
   const isServerOwner = (await getGuildOwnerId().catch(() => null)) === discordId;
   const memberRoles = await getMemberRoleIds(discordId).catch(() => []);
   const staffFlags = discordStaffTierFlags(memberRoles, discordId);
@@ -2416,13 +2421,17 @@ const memberRolesCache = new Map();
 async function getMemberRoleIds(discordId) {
   const hit = memberRolesCache.get(discordId);
   if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.roles;
-  let roles = [];
   try {
     const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/members/${discordId}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
-    if (r.ok) roles = (await r.json()).roles || [];
+    if (r.ok) {
+      const roles = (await r.json()).roles || [];
+      memberRolesCache.set(discordId, { roles, at: Date.now() });
+      return roles;
+    }
+    if (r.status === 404) { memberRolesCache.set(discordId, { roles: [], at: Date.now() }); return []; }
   } catch {}
-  memberRolesCache.set(discordId, { roles, at: Date.now() });
-  return roles;
+  // Transient failure (429/blip): never cache the empty result — serve stale.
+  return hit ? hit.roles : [];
 }
 function discordStaffTierFlags(roles, userId) {
   const tier = getRoleFromMember({ roles: roles || [], user: { id: userId } });
