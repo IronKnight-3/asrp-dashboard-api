@@ -83,7 +83,7 @@ async function resolveErlcApiKey() {
     return key;
   } catch { return null; }
 }
-async function fetchErlcStatus() {
+async function _fetchErlcStatusLive() {
   const apiKey = await resolveErlcApiKey();
   if (!apiKey) throw new Error('ER:LC API key not configured — set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.');
   const r = await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true&Staff=true', {
@@ -154,6 +154,18 @@ async function fetchErlcStatus() {
     queueList: parse(queueArr),
     staffList: parse(staffArr),
   };
+}
+// 5s TTL cache + in-flight dedupe: many endpoints (overview, session,
+// player list, CAD matcher, live map) call fetchErlcStatus back-to-back;
+// without this each one burns an ER:LC API request + a DB read.
+let _erlcStatusCache = { at: 0, data: null, inflight: null };
+async function fetchErlcStatus() {
+  if (_erlcStatusCache.data && Date.now() - _erlcStatusCache.at < 5000) return _erlcStatusCache.data;
+  if (_erlcStatusCache.inflight) return _erlcStatusCache.inflight;
+  _erlcStatusCache.inflight = _fetchErlcStatusLive()
+    .then((d) => { _erlcStatusCache = { at: Date.now(), data: d, inflight: null }; return d; })
+    .catch((e) => { _erlcStatusCache.inflight = null; throw e; });
+  return _erlcStatusCache.inflight;
 }
 
 // ─── MODELS ───
@@ -2597,9 +2609,13 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
       return name;
     };
     const rows = out.slice(0, 50);
+    const needIds = [...new Set(rows.flatMap((r) => [r.targetId, r.executorId]).filter((id) => id && id !== GUILD_ID && !nameCache.has(id)))];
+    for (let i = 0; i < needIds.length; i += 25) {
+      await Promise.all(needIds.slice(i, i + 25).map((id) => nameFor(id))).catch(() => null);
+    }
     for (const row of rows) {
-      row.targetName = await nameFor(row.targetId);
-      row.executorName = await nameFor(row.executorId);
+      row.targetName = !row.targetId ? null : row.targetId === GUILD_ID ? 'Discord' : (nameCache.get(row.targetId) || row.targetId);
+      row.executorName = !row.executorId ? null : row.executorId === GUILD_ID ? 'Discord' : (nameCache.get(row.executorId) || row.executorId);
       delete row._ts;
     }
     res.json(rows);
@@ -4160,15 +4176,16 @@ async function nextInfractionCaseNumber() {
   return counter.seq;
 }
 
-function enrichStaffNames(rows) {
-  // Best effort: only when the staff-list cache is already warm.
-  const list = staffCache.data;
-  if (!Array.isArray(list)) return rows;
-  const byId = new Map(list.map(s => [s.discordId, s.username]));
+async function enrichStaffNames(rows) {
+  const byId = new Map((Array.isArray(staffCache.data) ? staffCache.data : []).map(s => [s.discordId, s.username]));
+  const missing = [...new Set(rows.flatMap((r) => [r.userId, r.issuedById]).map((v) => String(v || '')).filter((id) => /\d{17,20}/.test(id) && !byId.has(id) && !_discordNameCache.has(id)))];
+  for (let i = 0; i < missing.length; i += 25) {
+    await Promise.all(missing.slice(i, i + 25).map((id) => discordUsernameFor(id))).catch(() => null);
+  }
   return rows.map(r => ({
     ...r,
-    staffName: byId.get(r.userId) || null,
-    issuerName: byId.get(r.issuedById) || null,
+    staffName: byId.get(r.userId) || _discordNameCache.get(String(r.userId)) || null,
+    issuerName: byId.get(r.issuedById) || _discordNameCache.get(String(r.issuedById)) || null,
   }));
 }
 
@@ -4194,7 +4211,7 @@ app.get('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrHi
       filter.$or = or;
     }
     const rows = await StaffInfraction.find(filter).sort({ caseNumber: -1, timestamp: -1 }).limit(200).lean();
-    res.json(enrichStaffNames(rows));
+    res.json(await enrichStaffNames(rows));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4841,7 +4858,7 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.get('/', (req, res) => res.json({ message: 'ASRP API Live' }));
+app.get('/', (req, res) => res.json({ message: 'AKSRP API Live' }));
 
 const PORT = process.env.PORT || 3000;
 // ─── TRACKERS / MY STAFF / IN-GAME REPORTS / HIGH RANKS / SUGGESTIONS ───
@@ -5154,7 +5171,7 @@ const FOOTER_BANNER_URL = process.env.FOOTER_BANNER_URL || 'https://i.ibb.co/m5z
 
 async function buildApplicationResultContainerApi({ approved, applicantId, reviewerId, typeLabel }) {
   const body = approved
-    ? `# Application Results\n \nHello <@${applicantId}>, we would like to announce that you have **passed** your application for ${typeLabel}, you can see information below!\n\n> ### Information:\n- Applicant: <@${applicantId}>\n- Reviewed by: <@${reviewerId}>\n- Application type: ${typeLabel}\n\n-# Information: If you did not recieve your roles within **24 hours** open a Directive ticket in  <#1459609015809085492>.\n `
+    ? `# Application Results\n \nHello <@${applicantId}>, we would like to announce that you have **passed** your application for ${typeLabel}, you can see information below!\n\n> ### Information:\n- Applicant: <@${applicantId}>\n- Reviewed by: <@${reviewerId}>\n- Application type: ${typeLabel}\n\n-# Information: If you did not receive your roles within **24 hours** open a Directive ticket in  <#1459609015809085492>.\n `
     : `# Application Results\n \nHello <@${applicantId}>, we regret to announce that you have **failed** your application for ${typeLabel}, you can see information below!\n\n> ### Information:\n- Applicant: <@${applicantId}>\n- Reviewed by: <@${reviewerId}>\n- Application type: ${typeLabel}\n\n-# Information: If you think that this choice was false or a mistake was made please open a ticket in  <#1459609015809085492>.\n `;
   const top = await usableBannerUrl(APPLICATION_RESULT_TOP, 'Arkansas-results.png');
   const bottom = await usableBannerUrl(FOOTER_BANNER_URL, 'Arkansas-footer.png');
@@ -5342,12 +5359,15 @@ async function suggestionContainerApi(sg) {
 app.get('/api/suggestions', requireMember(), async (req, res) => {
   try {
     const docs = await Suggestion.find({ guildId: { $in: [GUILD_ID, null] } }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []);
-    const cache = new Map();
+    const uniqIds = [...new Set(docs.map((d) => String(d.userId || '')).filter((id) => /^\d{17,20}$/.test(id)))];
+    for (let i = 0; i < uniqIds.length; i += 25) {
+      await Promise.all(uniqIds.slice(i, i + 25).map((id) => discordUsernameFor(id))).catch(() => null);
+    }
     const out = [];
     for (const d of docs) {
       const up = d.upvotes || [], down = d.downvotes || [];
       out.push({
-        suggestionId: d.suggestionId, userId: d.userId, username: await discordUsername(d.userId, cache),
+        suggestionId: d.suggestionId, userId: d.userId, username: _discordNameCache.get(String(d.userId)) || null,
         content: d.content, status: d.status, upvotes: up.length, downvotes: down.length,
         myVote: up.includes(req.userId) ? 'up' : down.includes(req.userId) ? 'down' : null,
         actionedBy: d.actionedBy || null, actionReason: d.actionReason || null,
