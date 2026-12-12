@@ -231,6 +231,38 @@ async function fetchErlcStatus() {
     .catch((e) => { _erlcStatusCache.inflight = null; throw e; });
   return _erlcStatusCache.inflight;
 }
+// ER:LC server-down CAD reset: when the in-game server goes offline,
+// nobody is in-game — close every open call, expire panics and stand
+// down active deployments so stale incidents never linger on boards.
+// The CAD frontend also blocks dispatch while serverUp === false.
+let _cadServerWasUp = null;
+async function resetCadForServerDown() {
+  const now = new Date();
+  const [callsRes, panicsRes] = await Promise.all([
+    CadCall.updateMany({ guildId: GUILD_ID, status: { $ne: 'closed' } }, { $set: { status: 'closed', closedAt: now, closedReason: 'server-offline' }, $push: { timeline: { at: now, by: 'System', text: 'ER:LC server went offline — call reset.' } } }).catch(() => ({ modifiedCount: 0 })),
+    CadPanic.updateMany({ guildId: GUILD_ID, status: 'active' }, { $set: { status: 'expired', expiredAt: now, expiredReason: 'server-offline' } }).catch(() => ({ modifiedCount: 0 })),
+  ]);
+  let depCount = 0;
+  try {
+    const deps = await CadDeployment.find({ guildId: GUILD_ID, status: 'active' }).lean().catch(() => []);
+    for (const dep of deps || []) {
+      depCount++;
+      await CadDeployment.updateOne({ _id: dep._id }, { $set: { status: 'stood-down', stoodDownAt: now, updatedAt: now } }).catch(() => null);
+      if (dep.discordMessageId && dep.discordChannelId) {
+        await discordRest('PATCH', `/channels/${dep.discordChannelId}/messages/${dep.discordMessageId}`, { components: [cadDeploymentContainer({ ...dep, status: 'stood-down' }, dep.emojiToken || '')], flags: C.FLAGS_COMPONENTS_V2 }).catch(() => null);
+      }
+    }
+  } catch {}
+  console.log(`[cad] ER:LC server went offline — reset ${callsRes.modifiedCount} calls, expired ${panicsRes.modifiedCount} panics, stood down ${depCount} deployments`);
+}
+setInterval(async () => {
+  try {
+    const s = await fetchErlcStatus();
+    const up = s.isOnline !== false;
+    if (_cadServerWasUp === true && !up) await resetCadForServerDown().catch((e) => console.error('[cad] server-down reset failed:', e.message));
+    _cadServerWasUp = up;
+  } catch {}
+}, 30000);
 // Spawned vehicles with license plates (ER:LC v2: GET /v2/server?Vehicles=true
 // → [{ Name, Owner, Plate, Texture, ColorHex }]). Only vehicles currently
 // spawned in-game appear. 30s cache — plate lookups are occasional, and this
@@ -2670,12 +2702,15 @@ function appealContainer(appeal) {
   const isReport = appeal.type === 'other';
   const created = appeal.discordAccountCreatedAt ? Math.floor(new Date(appeal.discordAccountCreatedAt).getTime() / 1000) : null;
   const mc = appeal.latestModCase;
+  const reportedRaw = String(appeal.reportedUser || '').trim();
+  const reportedIsId = /^\d{17,20}$/.test(reportedRaw);
+  const reportedCreatedTs = reportedIsId ? Math.floor((Number(BigInt(reportedRaw) >> 22n) + 1420070400000) / 1000) : null;
   const lines = [
-    `## ${appeal.status === 'pending' ? (isReport ? 'New User Report' : 'New Appeal') : isReport ? `Report ${appeal.status === 'approved' ? 'Actioned' : 'Dismissed'}` : `Appeal ${appeal.status === 'approved' ? 'Approved' : 'Denied'}`}`,
+    `## ${appeal.status === 'pending' ? (isReport ? '<:hazard:1516053028258451456> New User Report' : 'New Appeal') : isReport ? `Report ${appeal.status === 'approved' ? 'Actioned' : 'Dismissed'}` : `Appeal ${appeal.status === 'approved' ? 'Approved' : 'Denied'}`}`,
     `**Type:** ${label}`,
     `**${isReport ? 'Reported by' : 'Appellant'}:** <@${appeal.discordId}> (${appeal.discordUsername})`,
     `**Discord ID:** ${appeal.discordId}${created ? ` · **Account created:** <t:${created}:D>` : ''}`,
-    ...(appeal.reportedUser ? [`**Reported user:** ${appeal.reportedUser}`] : []),
+    ...(reportedRaw ? [`**Reported user:** ${reportedIsId ? `<@${reportedRaw}>` : reportedRaw}${reportedCreatedTs ? ` · account created <t:${reportedCreatedTs}:D>` : ''}`] : []),
     ...(appeal.robloxUsername ? [`**Roblox username:** ${appeal.robloxUsername}`] : []),
     ...(appeal.caseNumber ? [`**Related case:** #${appeal.caseNumber}`] : []),
     `**Submitted:** <t:${Math.floor(new Date(appeal.createdAt).getTime() / 1000)}:R>`,
@@ -2702,7 +2737,7 @@ function appealContainer(appeal) {
     lines.push('', `**Reviewed by:** <@${appeal.reviewedBy}>`);
     if (appeal.reviewNote) lines.push(`**Review note:** ${appeal.reviewNote}`);
   } else {
-    lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may ${isReport ? 'action or dismiss this report' : 'approve or deny this appeal'} — or review it on the Discord Staff page.`);
+    lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may ${isReport ? 'action this report — you pick Warn, Timeout, Kick or Ban — or dismiss it' : 'approve or deny this appeal'} — or review it on the Discord Staff page.`);
   }
   const parts = [C.text(lines.join('\n').slice(0, 3900))];
   const appealEvidence = [...new Set((Array.isArray(appeal.evidenceUrls) ? appeal.evidenceUrls : []).filter((u) => /^https:\/\//i.test(String(u || ''))))].slice(0, 5);
@@ -4045,25 +4080,35 @@ async function cadDeploymentPingRoles(division) {
 }
 const CAD_DEPLOYMENT_COLORS = { le: 0x2563eb, fd: 0xdc2626, dot: 0xd97706 };
 const CAD_DEPLOYMENT_STATUS_LABELS = { active: 'Active', 'stood-down': 'Stood down', completed: 'Completed' };
-function cadDeploymentEmbed(dep, emojiToken) {
+function cadDeploymentContainer(dep, emojiToken) {
   const created = dep.createdAt ? new Date(dep.createdAt) : new Date();
   const unix = Math.floor(created.getTime() / 1000);
-  const fields = [
-    { name: 'Team', value: CAD_DIVISION_LABELS[dep.division] || dep.division, inline: true },
-    { name: 'Issued by', value: `<@${dep.issuedById}>${dep.issuedByCallsign ? ` (${dep.issuedByCallsign})` : ''}`, inline: true },
-    { name: 'When', value: `<t:${unix}:F>\n<t:${unix}:R>`, inline: true },
-  ];
-  if (dep.location) fields.push({ name: 'Location', value: String(dep.location).slice(0, 1024), inline: false });
-  if (dep.details) fields.push({ name: 'Details', value: String(dep.details).slice(0, 1024), inline: false });
-  if (Number(dep.requestedCount) > 0) fields.push({ name: 'Units requested', value: String(dep.requestedCount), inline: true });
-  fields.push({ name: 'Status', value: CAD_DEPLOYMENT_STATUS_LABELS[dep.status] || dep.status, inline: true });
-  return {
-    title: `${emojiToken ? `${emojiToken} ` : ''}DEPLOYMENT — ${String(dep.title || 'Deployment').slice(0, 200)}`,
-    color: CAD_DEPLOYMENT_COLORS[dep.division] || 0x2563eb,
-    fields,
-    footer: { text: 'AKSRP CAD Deployment' },
-    timestamp: created.toISOString(),
-  };
+  const divLabel = CAD_DIVISION_LABELS[dep.division] || dep.division;
+  const statusLabel = CAD_DEPLOYMENT_STATUS_LABELS[dep.status] || dep.status;
+  const fallbackEmoji = { le: '🚔', fd: '🚒', dot: '🚧' }[dep.division] || '🚨';
+  const emoji = emojiToken || fallbackEmoji;
+  const active = dep.status === 'active';
+  const acked = Array.isArray(dep.acknowledgedBy) ? dep.acknowledgedBy : [];
+  const ackLine = acked.length
+    ? acked.slice(0, 12).map((a) => a.callsign ? `${a.callsign} · ${a.name || ''}`.trim() : `<@${a.discordId}>`).join('\n') + (acked.length > 12 ? `\n…and ${acked.length - 12} more` : '')
+    : '*Nobody has responded yet.*';
+  const body = [
+    `**Issued by**\n<@${dep.issuedById}>${dep.issuedByCallsign ? ` (${dep.issuedByCallsign})` : ''}`,
+    dep.location ? `**Location**\n${String(dep.location).slice(0, 1024)}` : null,
+    dep.details ? `**Details**\n> ${String(dep.details).slice(0, 1024).split('\n').join('\n> ')}` : null,
+    Number(dep.requestedCount) > 0 ? `**Units requested:** ${dep.requestedCount}` : null,
+    `**Responding (${acked.length})**\n${ackLine}`,
+  ].filter(Boolean).join('\n\n');
+  const cont = C.container(
+    C.text(`## ${emoji} ${active ? 'DEPLOYMENT' : 'DEPLOYMENT — STOOD DOWN'} — ${String(dep.title || 'Deployment').slice(0, 200)}`),
+    C.text(`-# ${divLabel} · ${statusLabel} · issued <t:${unix}:R>`),
+    C.separator(),
+    C.text(body.slice(0, 3000)),
+    C.separator(false),
+    C.text(`-# AKSRP CAD Deployment · <t:${unix}:F>`),
+  );
+  cont.accent_color = active ? (CAD_DEPLOYMENT_COLORS[dep.division] || 0x2563eb) : 0x6b7280;
+  return cont;
 }
 // Bodycam storage channel: DB override (set in CAD Admin, stored on the
 // 'global' CadConfig doc) wins over env. Env accepts the canonical name
@@ -4240,6 +4285,7 @@ app.post('/api/cad/character/login', requireMember(), async (req, res) => {
 app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
+    try { const _es = await fetchErlcStatus(); if (_es.isOnline === false) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' }); } catch {}
     const { callType, type, location, description, priority, division } = req.body || {};
     const typeName = String(callType || type || 'Other').trim().slice(0, 80) || 'Other';
     const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
@@ -4326,7 +4372,9 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
     }
     const callsRaw = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
     const calls = callsRaw.map((c) => ({ ...c, location: cadCleanLocation(c.location) }));
-    res.json({ calls, isMgmt: mgmt, myDivisions: [...myDivs] });
+    let serverUp = null;
+    try { serverUp = (await fetchErlcStatus()).isOnline !== false; } catch {}
+    res.json({ calls, isMgmt: mgmt, myDivisions: [...myDivs], serverUp });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
@@ -4528,12 +4576,13 @@ app.post('/api/cad/deployments', requireMember(), async (req, res) => {
     };
     let emoji = '';
     try { emoji = cadPickServerEmoji(await cadGuildEmojis(), target); } catch {}
-    const embed = cadDeploymentEmbed(draft, emoji);
+    const container = cadDeploymentContainer(draft, emoji);
     let msg = null;
     try {
       msg = await discordRest('POST', `/channels/${channelId}/messages`, {
         content: pingRoles.length ? pingRoles.map((r) => `<@&${r}>`).join(' ') : undefined,
-        embeds: [embed],
+        components: [container],
+        flags: C.FLAGS_COMPONENTS_V2,
         allowed_mentions: { roles: pingRoles, parse: [] },
       });
     } catch (e) {
@@ -4599,7 +4648,7 @@ app.patch('/api/cad/deployments/:id', requireMember(), async (req, res) => {
     const updated = await CadDeployment.findById(dep._id).lean();
     // Best-effort: reflect the new status on the Discord embed.
     if (updated.discordMessageId && updated.discordChannelId) {
-      try { await discordRest('PATCH', `/channels/${updated.discordChannelId}/messages/${updated.discordMessageId}`, { embeds: [cadDeploymentEmbed(updated, updated.emojiToken || '')] }); } catch {}
+      try { await discordRest('PATCH', `/channels/${updated.discordChannelId}/messages/${updated.discordMessageId}`, { components: [cadDeploymentContainer(updated, updated.emojiToken || '')], flags: C.FLAGS_COMPONENTS_V2 }); } catch {}
     }
     await writeAudit(req.userId, 'cad.deployment_status', 'cad_deployment', String(dep._id), { status });
     res.json({ success: true, deployment: updated });
@@ -4924,6 +4973,7 @@ app.post('/api/cad/radio/call', requireMember(), async (req, res) => {
     const { division, type, location, description, priority, code10 } = req.body || {};
     if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Invalid division.' });
     if (!(await cadRadioAuthority(req, res, division))) return;
+    try { const _es = await fetchErlcStatus(); if (_es.isOnline === false) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' }); } catch {}
     const typeName = String(type || 'Other').trim().slice(0, 80) || 'Other';
     const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
     const div = known?.division && known.division !== 'civ' ? division : division;
@@ -9432,6 +9482,7 @@ async function cadPanicScope(req) {
 app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
+    try { const _es = await fetchErlcStatus(); if (_es.isOnline === false) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' }); } catch {}
     if (ch.division === 'civ') return res.status(403).json({ error: 'The panic button is for on-duty division units only.' });
     const location = String(req.body?.location || '').trim().slice(0, 180) || 'Not provided';
     const panic = await CadPanic.create({
