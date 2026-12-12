@@ -34,6 +34,7 @@ app.use((req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
+app.use('/api', webControlGate); // Web Control site/module locks (defined below — hoisted)
 // In-memory rate limiting (single-instance API): buckets keyed by limiter
 // name + IP (or a custom key), swept periodically. Stops credential
 // stuffing, upload flooding and request floods cheaply.
@@ -480,15 +481,17 @@ app.get('/api/me/role', async (req, res) => {
   const staffFlags = discordStaffTierFlags(memberRoles, discordId);
   const highRankAccess = await userHighRankAccess(discordId, memberRoles).catch(() => false);
   const canAccessTrainings = ['management', 'ownership'].includes(role) || memberRoles.includes(TRAINER_ROLE_ID) || memberRoles.includes(TRAINEE_ROLE_ID);
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings });
+  const _wcState = await getWebControlState().catch(() => null);
+  const webControl = isServerOwner || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(discordId);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings });
+  return res.json({ role: null, isMember: false, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -8550,6 +8553,135 @@ app.post('/api/giveaways/:id/end', requireRole(MGMT_ROLES), async (req, res) => 
     await Giveaway.updateOne({ _id: g._id }, { $set: { endTime: new Date() } });
     await writeAudit(req.userId, 'giveaway.end', 'giveaway', String(g._id), { prize: g.prize }).catch(() => {});
     res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── WEB CONTROL (server-owner site/module locks + detailed audit) ───
+// The guild owner can lock the whole website (nobody but them gets in)
+// or lock individual modules for everyone else. Enforced by
+// webControlGate (registered early above; hoisted) on every /api route
+// except /api/me/role + the public status probe. The frontend mirrors
+// this with lock screens via the webControl field on /api/me/role.
+const WebControl = mongoose.model('WebControl', new mongoose.Schema({}, { strict: false }));
+const WEB_MODULES = [
+  { key: 'dashboard', label: 'Dashboard', desc: 'Home page stats & leaderboards', prefixes: ['/api/stats', '/api/leaderboards'] },
+  { key: 'staff', label: 'Staff Tools', desc: 'Staff tools, ER:LC players & punishments', prefixes: ['/api/staff', '/api/erlc'] },
+  { key: 'trainings', label: 'Trainings', desc: 'Training logs & sessions', prefixes: ['/api/trainings', '/api/management/trainings'] },
+  { key: 'discord-staff', label: 'Discord Staff', desc: 'DS infractions, promotions & watchdog', prefixes: ['/api/discord-staff', '/api/watchdog'] },
+  { key: 'highranks', label: 'High Ranks', desc: 'High-rank reviews, tickets & feedback', prefixes: ['/api/highranks', '/api/management/infraction-analytics', '/api/management/infractions', '/api/management/tickets', '/api/management/feedback'] },
+  { key: 'management', label: 'Management', desc: 'Management reviews, LOA, quotas & analytics', prefixes: ['/api/management'] },
+  { key: 'administration', label: 'Administration', desc: 'Administration page & admin actions', prefixes: ['/api/admin'] },
+  { key: 'cad', label: 'CAD', desc: 'LEO/FD/DOT/Civilian CAD boards, MDT & civilian economy', prefixes: ['/api/cad', '/api/licenses', '/api/jobs', '/api/businesses', '/api/civ-ledger'] },
+  { key: 'court', label: 'Court', desc: 'Court backlog & hearings', prefixes: ['/api/cad/court'] },
+  { key: 'dossier', label: 'User Dossier', desc: 'Member 360 / dossier lookups', prefixes: ['/api/management/dossier'] },
+  { key: 'play', label: 'Play', desc: 'Member-facing Play pages & status data', prefixes: ['/api/member', '/api/status'] },
+  { key: 'giveaways', label: 'Giveaways', desc: 'Giveaway listing & management', prefixes: ['/api/giveaways'] },
+  { key: 'appeals', label: 'Appeals (public)', desc: 'Public appeals & tracking', prefixes: ['/api/appeals', '/api/track'] },
+];
+function webModuleForApiPath(path) {
+  let best = null;
+  for (const m of WEB_MODULES) for (const p of m.prefixes) {
+    if (path === p || path.startsWith(p + '/')) { if (!best || p.length > best.len) best = { key: m.key, len: p.length }; }
+  }
+  return best?.key || null;
+}
+let _webControlCache = null, _webControlAt = 0;
+async function getWebControlState() {
+  if (_webControlCache && Date.now() - _webControlAt < 15000) return _webControlCache;
+  const doc = await WebControl.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+  _webControlCache = {
+    siteLocked: !!doc?.siteLocked,
+    lockedModules: Array.isArray(doc?.lockedModules) ? doc.lockedModules.filter((k) => WEB_MODULES.some((m) => m.key === k)) : [],
+    history: Array.isArray(doc?.history) ? doc.history : [],
+    updatedBy: doc?.updatedBy || null,
+    updatedAt: doc?.updatedAt || null,
+  };
+  _webControlAt = Date.now();
+  return _webControlCache;
+}
+async function webControlGate(req, res, next) {
+  try {
+    const path = (req.originalUrl || '').split('?')[0];
+    if (path === '/api/me/role' || path === '/api/webcontrol/status') return next();
+    const state = await getWebControlState().catch(() => null);
+    if (!state || (!state.siteLocked && !state.lockedModules.length)) return next();
+    let sub = null;
+    const h = req.headers.authorization;
+    if (h?.startsWith('Bearer ')) {
+      try { const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET); if (d?.sub && d.type !== 'cad') sub = d.sub; } catch {}
+    }
+    if (sub && sub === (await getGuildOwnerId().catch(() => null))) return next();
+    if (state.siteLocked) return res.status(403).json({ error: 'The website is locked by the server owner — only they can access it right now.', webLocked: true });
+    const mod = webModuleForApiPath(path);
+    if (mod && state.lockedModules.includes(mod)) return res.status(403).json({ error: 'This module is locked by the server owner.', webLocked: true, module: mod });
+    return next();
+  } catch (err) {
+    console.error('[WebControl] gate error (failing open):', err.message);
+    return next();
+  }
+}
+async function requireServerOwner(req, res, next) {
+  const h = req.headers.authorization;
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
+  try {
+    const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET);
+    if (!d?.sub || d.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
+    const ownerId = await getGuildOwnerId().catch(() => null);
+    if (!ownerId || d.sub !== ownerId) return res.status(403).json({ error: 'Server owner only.' });
+    req.userId = d.sub;
+    req.username = d.username || null;
+    next();
+  } catch { return res.status(401).json({ error: 'Invalid token' }); }
+}
+app.get('/api/webcontrol/status', async (req, res) => {
+  try {
+    const state = await getWebControlState();
+    res.json({ siteLocked: state.siteLocked, lockedModules: state.siteLocked ? [] : state.lockedModules });
+  } catch { res.json({ siteLocked: false, lockedModules: [] }); }
+});
+app.get('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
+  try {
+    const state = await getWebControlState();
+    res.json({ ...state, modules: WEB_MODULES.map((m) => ({ key: m.key, label: m.label, desc: m.desc })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
+  try {
+    const known = new Set(WEB_MODULES.map((m) => m.key));
+    const hasLock = typeof req.body?.siteLocked === 'boolean';
+    const hasMods = Array.isArray(req.body?.lockedModules);
+    if (!hasLock && !hasMods) return res.status(400).json({ error: 'Nothing to change.' });
+    if (hasMods && req.body.lockedModules.some((k) => !known.has(k))) return res.status(400).json({ error: 'Unknown module in lockedModules.' });
+    let doc = await WebControl.findOne({ guildId: GUILD_ID });
+    if (!doc) doc = new WebControl({ guildId: GUILD_ID, siteLocked: false, lockedModules: [], history: [] });
+    const now = new Date();
+    const entries = [];
+    const byName = req.username || 'Server Owner';
+    if (hasLock && req.body.siteLocked !== !!doc.siteLocked) {
+      doc.siteLocked = req.body.siteLocked;
+      entries.push({ at: now, by: req.userId, byName, action: req.body.siteLocked ? 'site_locked' : 'site_unlocked', detail: req.body.siteLocked ? 'Website locked — only the server owner can access it' : 'Website unlocked — back to normal access' });
+    }
+    if (hasMods) {
+      const nextMods = [...new Set(req.body.lockedModules)];
+      const prev = new Set(doc.lockedModules || []);
+      const added = nextMods.filter((k) => !prev.has(k));
+      const removed = [...prev].filter((k) => !nextMods.includes(k));
+      if (added.length || removed.length) {
+        doc.lockedModules = nextMods;
+        const parts = [];
+        if (added.length) parts.push(`Locked: ${added.join(', ')}`);
+        if (removed.length) parts.push(`Unlocked: ${removed.join(', ')}`);
+        entries.push({ at: now, by: req.userId, byName, action: 'modules_changed', detail: parts.join(' · ') });
+      }
+    }
+    if (!entries.length) return res.status(400).json({ error: 'No change.' });
+    doc.history = [...(doc.history || []), ...entries].slice(-200);
+    doc.updatedBy = req.userId;
+    doc.updatedAt = now;
+    await doc.save();
+    _webControlCache = null; _webControlAt = 0;
+    const state = await getWebControlState();
+    await writeAudit(req.userId, 'webcontrol.update', 'webcontrol', GUILD_ID, { siteLocked: state.siteLocked, lockedModules: state.lockedModules, changes: entries.map((e) => e.detail) }).catch(() => {});
+    res.json({ success: true, ...state, modules: WEB_MODULES.map((m) => ({ key: m.key, label: m.label, desc: m.desc })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // ─── Judges sign warrants (civilian job) ───
