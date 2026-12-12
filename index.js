@@ -4139,7 +4139,7 @@ function cadDeploymentContainer(dep, emojiToken, pingRoles = []) {
   ].filter(Boolean).join('\n\n');
   const ccLine = (pingRoles || []).filter((r) => /^\d{17,20}$/.test(String(r))).map((r) => `<@&${r}>`).join(' ');
   const cont = C.container(
-    C.text(`## ${emoji ? `${emoji} ` : ''}${active ? 'DEPLOYMENT' : 'DEPLOYMENT — STOOD DOWN'} — ${String(dep.title || 'Deployment').slice(0, 200)}`),
+    C.text(`## ${emoji ? `${emoji} ` : ''}${active ? 'DEPLOYMENT' : dep.status === 'completed' ? 'DEPLOYMENT — COMPLETED' : 'DEPLOYMENT — STOOD DOWN'} — ${String(dep.title || 'Deployment').slice(0, 200)}`),
     ...(ccLine ? [C.text(`-# CC: ${ccLine}`)] : []),
     C.text(`-# ${divLabel} · ${statusLabel} · issued <t:${unix}:R>`),
     C.separator(),
