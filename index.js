@@ -1706,6 +1706,66 @@ app.post('/api/admin/discord/announce', requireRole(['ownership']), async (req, 
 // Embed Editor (Administration): build a Discord embed in the dashboard
 // (Discohook-style) and post it through the bot to any text/announcement
 // channel. Mirrors the announcement sender's Ownership gate.
+// Build a Components V2 message payload from the dashboard component
+// tree (Discohook-style): text / container / section / gallery / file /
+// separator / row(+buttons). Validates Discord's V2 limits.
+function buildV2Message(nodes, content) {
+  let total = 0;
+  const urlOk = (v) => /^https?:\/\//i.test(String(v || ''));
+  const text = (c) => { const s = String(c ?? '').slice(0, 4000); total += s.length; return s; };
+  const btnStyle = (s) => [1, 2, 3, 4].includes(parseInt(s, 10)) ? parseInt(s, 10) : 2;
+  function button(b) {
+    const out = { type: 2, style: urlOk(b?.url) ? 5 : btnStyle(b?.style), label: String(b?.label || 'Button').slice(0, 80) };
+    if (urlOk(b?.url)) out.url = String(b.url).slice(0, 512);
+    else out.custom_id = String(b?.customId || `v2btn_${Math.random().toString(36).slice(2, 10)}`).slice(0, 100);
+    return out;
+  }
+  function node(n, inContainer) {
+    if (!n || typeof n !== 'object') return null;
+    switch (n.type) {
+      case 'text': { const c = text(n.content); return c.trim() ? { type: 10, content: c } : null; }
+      case 'separator': return { type: 14, divider: n.divider !== false, spacing: n.spacing === 'large' ? 2 : 1 };
+      case 'gallery': {
+        const items = (Array.isArray(n.items) ? n.items : []).filter((it) => urlOk(it?.url)).slice(0, 10).map((it) => ({ media: { url: String(it.url).slice(0, 512) }, ...(it.spoiler ? { spoiler: true } : {}) }));
+        return items.length ? { type: 12, items } : null;
+      }
+      case 'file': return urlOk(n.url) ? { type: 15, file: { url: String(n.url).slice(0, 512) }, ...(n.spoiler ? { spoiler: true } : {}) } : null;
+      case 'row': {
+        const comps = (Array.isArray(n.buttons) ? n.buttons : []).slice(0, 5).map(button);
+        return comps.length ? { type: 1, components: comps } : null;
+      }
+      case 'section': {
+        const texts = (Array.isArray(n.texts) ? n.texts : []).slice(0, 3).map((t) => text(t?.content)).filter((c) => c.trim());
+        if (!texts.length) return null;
+        const sec = { type: 9, components: texts.map((c) => ({ type: 10, content: c })) };
+        const acc = n.accessory || {};
+        if (acc.kind === 'thumbnail' && urlOk(acc.url)) sec.accessory = { type: 13, media: { url: String(acc.url).slice(0, 512) } };
+        else if (acc.kind === 'gallery') { const items = (Array.isArray(acc.items) ? acc.items : []).filter((it) => urlOk(it?.url)).slice(0, 10).map((it) => ({ media: { url: String(it.url).slice(0, 512) } })); if (items.length) sec.accessory = { type: 12, items }; }
+        else if (acc.kind === 'button') sec.accessory = button(acc.button || {});
+        return sec;
+      }
+      case 'container': {
+        if (inContainer) return null;
+        const kids = (Array.isArray(n.children) ? n.children : []).map((c) => node(c, true)).filter(Boolean);
+        if (!kids.length) return null;
+        const hex = String(n.accent || '').trim().replace(/^#/, '');
+        const cont = { type: 17, components: kids };
+        if (/^[0-9a-fA-F]{6}$/.test(hex)) cont.accent_color = parseInt(hex, 16);
+        if (n.spoiler) cont.spoiler = true;
+        return cont;
+      }
+      default: return null;
+    }
+  }
+  const components = [];
+  if (String(content || '').trim()) components.push({ type: 10, content: text(content) });
+  for (const n of (Array.isArray(nodes) ? nodes : []).slice(0, 40)) { const built = node(n, false); if (built) components.push(built); }
+  const countAll = (o) => { let c = 0; if (Array.isArray(o)) o.forEach((x) => { c += countAll(x); }); else if (o && typeof o === 'object') { if ([1, 2, 9, 10, 12, 13, 14, 15, 17].includes(o.type)) c++; Object.values(o).forEach((v) => { c += countAll(v); }); } return c; };
+  if (countAll(components) > 40) throw new Error('Too many components — Discord allows 40 per message, counting nested ones. Remove some inside containers/sections.');
+  if (total > 4000) throw new Error('Text is too long — Discord allows 4000 characters across all text displays in a V2 message.');
+  if (!components.length) throw new Error('Add at least one component with content first.');
+  return { flags: 32768, components, allowed_mentions: { parse: [] } };
+}
 app.get('/api/admin/discord/bot-identity', requireRole(['ownership']), async (req, res) => {
   try {
     const me = await discordRest('GET', '/users/@me');
@@ -1757,8 +1817,12 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
     const isV2 = String(req.body?.format || 'v2') !== 'embed';
     let sent;
     try {
-      if (isV2) {
-        // Components V2 (bot style): container with accent-colour sidebar bar.
+      if (isV2 && Array.isArray(req.body?.components)) {
+        let v2payload;
+        try { v2payload = buildV2Message(req.body.components, content); } catch (ve) { return res.status(400).json({ error: ve.message }); }
+        sent = await discordRest('POST', `/channels/${channelId}/messages`, v2payload);
+      } else if (isV2) {
+        // Components V2 (legacy embed-form conversion): container with accent-colour sidebar bar.
         const td = (c) => ({ type: 10, content: c });
         const kids = [];
         const topLines = [];
