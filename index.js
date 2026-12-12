@@ -3704,7 +3704,29 @@ async function cadCanViewBodycam(req, division) {
   const lvl = await cadViewerRankLevel(req, division);
   return lvl != null && lvl >= min;
 }
-function cadBodycamChannelId() { return String(process.env.CAD_BODYCAM_CHANNEL_ID || '').trim(); }
+// Bodycam storage channel: DB override (set in CAD Admin, stored on the
+// 'global' CadConfig doc) wins over env. Env accepts the canonical name
+// plus common variants, and values are sanitized to the first snowflake
+// so pasted-with-quotes/whitespace values still work.
+function cadSanitizeChannelId(raw) {
+  const m = String(raw || '').match(/\d{17,20}/);
+  return m ? m[0] : '';
+}
+function cadBodycamChannelIdFromEnv() {
+  return cadSanitizeChannelId(process.env.CAD_BODYCAM_CHANNEL_ID)
+    || cadSanitizeChannelId(process.env.CAD_BODY_CAM_CHANNEL_ID)
+    || cadSanitizeChannelId(process.env.BODYCAM_CHANNEL_ID)
+    || cadSanitizeChannelId(process.env.CAD_BODY_CAM_CHANNEL)
+    || '';
+}
+async function cadBodycamChannelId() {
+  try {
+    const c = await CadConfig.findOne({ guildId: GUILD_ID, division: 'global' }).lean().catch(() => null);
+    const fromDb = cadSanitizeChannelId(c?.bodycamChannelId);
+    if (fromDb) return fromDb;
+  } catch {}
+  return cadBodycamChannelIdFromEnv();
+}
 const _bodycamUploads = new Map();
 async function cadResolveName(id) {
   try {
@@ -4059,7 +4081,8 @@ app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
   }
   const bodycamMinLevels = {};
   for (const div of CAD_DIVISIONS) bodycamMinLevels[div] = await cadBodycamMinLevel(div);
-  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamConfigured: !!cadBodycamChannelId() });
+  const bodycamChannelId = await cadBodycamChannelId();
+  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId });
 });
 app.post('/api/cad/admin/heads', requireMember(), async (req, res) => {
   if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can assign department heads.' });
@@ -4244,6 +4267,19 @@ app.patch('/api/cad/admin/bodycam-access', requireMember(), async (req, res) => 
   await writeAudit(req.userId, 'cad.bodycam_access', 'cad_config', division, { bodycamMinLevel: lvl });
   res.json({ success: true, division, bodycamMinLevel: lvl });
 });
+app.post('/api/cad/admin/bodycam-channel', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can set the bodycam storage channel.' });
+    const channelId = cadSanitizeChannelId(req.body?.channelId);
+    if (!channelId) return res.status(400).json({ error: 'Enter a valid Discord channel ID (right-click the channel in Discord → Copy ID; enable Developer Mode in Discord settings first).' });
+    const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
+    if (!ch) return res.status(400).json({ error: 'That channel does not exist or the bot cannot see it. Make sure the ID is right and the bot is in this server.' });
+    if (![0, 5].includes(ch.type)) return res.status(400).json({ error: 'Pick a text or announcement channel for footage storage.' });
+    await CadConfig.updateOne({ guildId: GUILD_ID, division: 'global' }, { $set: { guildId: GUILD_ID, division: 'global', bodycamChannelId: channelId, updatedBy: req.userId, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+    await writeAudit(req.userId, 'cad.bodycam_channel_set', 'cad_config', channelId, { channel: ch.name || null });
+    res.json({ success: true, channelId, channelName: ch.name || null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 async function cadRadioAuthority(req, res, division) {
   if (await cadIsMgmt(req)) return true;
   if (await cadCanManageDivision(req, division)) return true;
@@ -4314,9 +4350,10 @@ app.get('/api/cad/bodycam', requireMember(), async (req, res) => {
   if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
   const minLevel = await cadBodycamMinLevel(division);
   const canView = await cadCanViewBodycam(req, division);
-  if (!canView) return res.json({ canView: false, minLevel, configured: !!cadBodycamChannelId(), recordings: [] });
+  const configured = !!(await cadBodycamChannelId());
+  if (!canView) return res.json({ canView: false, minLevel, configured, recordings: [] });
   const recordings = await CadBodycam.find({ guildId: GUILD_ID, division }).sort({ createdAt: -1 }).limit(50).lean();
-  res.json({ canView: true, minLevel, configured: !!cadBodycamChannelId(), recordings });
+  res.json({ canView: true, minLevel, configured, recordings });
 });
 app.post('/api/cad/bodycam/chunk', requireMember(), cadAuth, async (req, res) => {
   try {
@@ -4338,7 +4375,7 @@ app.post('/api/cad/bodycam/finish', requireMember(), cadAuth, async (req, res) =
     const { recordId, title } = req.body || {};
     const up = _bodycamUploads.get(recordId);
     if (!up) return res.status(404).json({ error: 'Upload not found (it may have expired — record again).' });
-    const channelId = cadBodycamChannelId();
+    const channelId = await cadBodycamChannelId();
     if (!channelId) { _bodycamUploads.delete(recordId); return res.status(503).json({ error: 'Bodycam storage channel is not set yet. Staff: create a private footage channel and set CAD_BODYCAM_CHANNEL_ID on the API.' }); }
     const all = Buffer.concat(up.chunks);
     _bodycamUploads.delete(recordId);
