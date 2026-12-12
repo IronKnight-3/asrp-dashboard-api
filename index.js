@@ -863,6 +863,30 @@ app.get('/api/staff/loa/me', requireRole(STAFF_ROLES), async (req, res) => {
   res.json(loas);
 });
 
+// LOA coverage check for the request form: how many staff would be out
+// per day over the requested window (approved + pending spans).
+app.get('/api/staff/loa/coverage', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const days = Math.max(1, Math.min(60, parseInt(req.query.days, 10) || 14));
+    const start = new Date(); start.setHours(0, 0, 0, 0);
+    const end = new Date(start.getTime() + days * 86400000);
+    const spans = await LeaveOfAbsence.find({
+      guildId: GUILD_ID, status: { $in: ['approved', 'pending'] },
+      startsAt: { $lt: end }, endsAt: { $gte: start },
+    }).select('discordId startsAt endsAt status').lean();
+    let maxOut = 0; let maxDate = null; const perDay = [];
+    for (let i = 0; i < days; i++) {
+      const dayStart = new Date(start.getTime() + i * 86400000);
+      const dayEnd = new Date(dayStart.getTime() + 86400000);
+      const ids = new Set(spans.filter((s) => new Date(s.startsAt) < dayEnd && new Date(s.endsAt) >= dayStart).map((s) => String(s.discordId)));
+      perDay.push({ date: dayStart.toISOString(), out: ids.size });
+      if (ids.size > maxOut) { maxOut = ids.size; maxDate = dayStart.toISOString(); }
+    }
+    const totalStaff = Array.isArray(staffCache.data) ? staffCache.data.length : 0;
+    res.json({ days, maxOut, maxDate, totalStaff, outNow: perDay[0]?.out || 0, perDay });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post('/api/staff/loa', requireRole(STAFF_ROLES), async (req, res) => {
   const { days, reason } = req.body;
   if (!Number.isInteger(days) || days < 7) return res.status(400).json({ error: 'LOA must be at least 7 days.' });
@@ -897,8 +921,35 @@ app.get('/api/management/loa/pending', requireRole(MGMT_ROLES), async (req, res)
 app.get('/api/management/loa', requireRole(MGMT_ROLES), async (req, res) => {
   const filter = { guildId: GUILD_ID };
   if (req.query.status) filter.status = req.query.status;
-  const loas = await LeaveOfAbsence.find(filter).sort({ requestedAt: -1 }).limit(100);
-  res.json(loas);
+  const loas = await LeaveOfAbsence.find(filter).sort({ requestedAt: -1 }).limit(100).lean();
+  // Abuse-pattern stats per staff member: approved LOAs in the last 90d.
+  const since90 = new Date(Date.now() - 90 * 86400000);
+  const ids = [...new Set(loas.map((l) => String(l.discordId)))];
+  const statsById = {};
+  if (ids.length) {
+    const all = await LeaveOfAbsence.find({ guildId: GUILD_ID, discordId: { $in: ids }, status: 'approved', requestedAt: { $gte: since90 } }).select('discordId days startsAt endsAt').lean().catch(() => []);
+    for (const l of all) {
+      const s = (statsById[String(l.discordId)] = statsById[String(l.discordId)] || { count90d: 0, days90d: 0 });
+      s.count90d += 1;
+      s.days90d += Math.max(0, Math.round((new Date(l.endsAt) - new Date(l.startsAt)) / 86400000) || l.days || 0);
+    }
+  }
+  res.json(loas.map((l) => ({ ...l, loaStats: statsById[String(l.discordId)] || { count90d: 0, days90d: 0 } })));
+});
+
+// Calendar spans for a date range (Management LOA calendar stays accurate
+// beyond the list's latest-100 window).
+app.get('/api/management/loa/calendar', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const from = new Date(req.query.from || new Date().toISOString());
+    const to = new Date(req.query.to || new Date(Date.now() + 31 * 86400000).toISOString());
+    if (isNaN(from.getTime()) || isNaN(to.getTime())) return res.status(400).json({ error: 'Invalid from/to dates.' });
+    const spans = await LeaveOfAbsence.find({
+      guildId: GUILD_ID, status: { $in: ['approved', 'pending'] },
+      startsAt: { $lt: to }, endsAt: { $gte: from },
+    }).sort({ startsAt: 1 }).limit(500).lean();
+    res.json(spans);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Rebuilds the Discord request message exactly like the bot does
@@ -1028,6 +1079,26 @@ app.post('/api/management/loa/:id/force-end', requireRole(MGMT_ROLES), async (re
     try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA force-end message update failed:', e.message); }
     await sendDM(loa.discordId, { components: [C.container(C.text(`# <:clock_var_2:1515840425628270653> LOA Force Ended\nYour Leave of Absence has been ended early by <@${req.userId}>.\n\n> **Reason:** ${reason}\n> **Was due to end:** ${fmtDiscordTs(originalEndsAt)}\n\nQuota tracking resumes as normal.`))] }).catch(() => null);
     await writeAudit(req.userId, 'loa.force_end', 'loa', loa._id.toString(), { staffId: loa.discordId, reason });
+    res.json({ success: true, loa, requestMessageUpdated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Self-service early return: staff on an approved LOA end it themselves
+// (removes the LOA role + updates the Discord request message, like a
+// force-end but initiated by the LOA holder).
+app.post('/api/staff/loa/:id/end', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const loa = await LeaveOfAbsence.findById(req.params.id).catch(() => null);
+    if (!loa || String(loa.discordId) !== String(req.userId)) return res.status(404).json({ error: 'Active LOA not found.' });
+    if (loa.status !== 'approved') return res.status(400).json({ error: 'Only an approved, active LOA can be ended early.' });
+    if (new Date(loa.endsAt) < new Date()) return res.status(400).json({ error: 'This LOA has already ended.' });
+    const originalEndsAt = loa.endsAt;
+    await persistFields(LeaveOfAbsence, loa, { endsAt: new Date(), earlyReturnedAt: new Date(), earlyReturnedBy: req.userId });
+    await removeRole(loa.discordId, ROLES.LOA, 'LOA ended early by staff via Dashboard').catch(() => null);
+    let requestMessageUpdated = false;
+    try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA early-return message update failed:', e.message); }
+    await sendDM(loa.discordId, { components: [C.container(C.text(`# <:clock_var_2:1515840425628270653> LOA Ended Early\nYou've ended your Leave of Absence early — welcome back.\n\n> **Was due to end:** ${fmtDiscordTs(originalEndsAt)}\n\nQuota tracking resumes as normal.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'loa.early_return', 'loa', loa._id.toString(), {});
     res.json({ success: true, loa, requestMessageUpdated });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -9480,6 +9551,51 @@ async function sampleStatus() {
 }
 setTimeout(sampleStatus, 5000);
 setInterval(sampleStatus, 60000);
+
+// ─── LOA reminders (hourly): DM staff the day before their LOA ends, and
+// ping LOA reviewers once when an approved LOA is 24h+ past its end date
+// with no recorded return (overstay check). Dedupe fields persist on the
+// (schemaless) LOA doc, so restarts never re-send.
+let _loaReminderRunning = false;
+async function loaReminderTick() {
+  if (_loaReminderRunning) return;
+  _loaReminderRunning = true;
+  try {
+    const now = new Date();
+    const in24h = new Date(now.getTime() + 24 * 3600000);
+    const dueSoon = await LeaveOfAbsence.find({
+      guildId: GUILD_ID, status: 'approved',
+      endsAt: { $gt: now, $lte: in24h },
+      reminderBeforeSent: { $ne: true },
+      earlyReturnedAt: { $exists: false }, forceEndedAt: { $exists: false },
+    }).lean().catch(() => []);
+    for (const loa of dueSoon) {
+      await sendDM(loa.discordId, { components: [C.container(C.text('# <:clock_var_2:1515840425628270653> LOA Ending Tomorrow\nYour Leave of Absence is about to end.\n\n> **Ends:** ' + fmtDiscordTs(loa.endsAt) + '\n\nYour LOA role will be removed automatically at the end time — or end it early now from your Dashboard LOA page. If you need more time, submit a new LOA request before it expires.'))] }).catch(() => null);
+      await persistFields(LeaveOfAbsence, loa, { reminderBeforeSent: true, reminderBeforeAt: new Date() }).catch(() => null);
+    }
+    const overdueSince = new Date(now.getTime() - 24 * 3600000);
+    const overdue = await LeaveOfAbsence.find({
+      guildId: GUILD_ID, status: 'approved',
+      endsAt: { $lt: overdueSince },
+      overstayNotifiedAt: { $exists: false },
+      earlyReturnedAt: { $exists: false }, forceEndedAt: { $exists: false },
+    }).sort({ endsAt: 1 }).limit(10).lean().catch(() => []);
+    for (const loa of overdue) {
+      const daysOver = Math.max(1, Math.floor((now - new Date(loa.endsAt)) / 86400000));
+      await sendChannelMessage(CH.LOA_REQUEST, {
+        components: [C.container(C.text('# <:hazard:1516053028258451456> LOA Overstay Check\n<@' + loa.discordId + '>\'s Leave of Absence ended ' + daysOver + ' day' + (daysOver === 1 ? '' : 's') + ' ago (' + fmtDiscordTs(loa.endsAt) + ') but is still marked approved.\n\nPlease confirm they have returned — if not, follow up or force-end it from Management → LOA.'))],
+        mentionRoles: [ROLES.LOA_REVIEWER],
+      }).catch(() => null);
+      await persistFields(LeaveOfAbsence, loa, { overstayNotifiedAt: new Date() }).catch(() => null);
+    }
+  } catch (err) {
+    console.error('[LOA reminders]', err.message);
+  } finally {
+    _loaReminderRunning = false;
+  }
+}
+setTimeout(() => loaReminderTick().catch(() => null), 30000);
+setInterval(() => loaReminderTick().catch(() => null), 3600000);
 app.get('/api/leaderboards', async (req, res) => {
   try {
     const since7 = new Date(Date.now() - 7 * 86400000), since30 = new Date(Date.now() - 30 * 86400000);
