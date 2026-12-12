@@ -1562,7 +1562,7 @@ const LOCKDOWN_EXCLUDED_CATEGORY_ID = '1459609025783136392';
 const SEND_MESSAGES_BIT = (1 << 11).toString();
 async function fetchGuildChannels() {
   const channels = await discordRest('GET', `/guilds/${GUILD_ID}/channels`);
-  return (Array.isArray(channels) ? channels : []).filter(c => c.type === 0 && c.parent_id !== LOCKDOWN_EXCLUDED_CATEGORY_ID);
+  return (Array.isArray(channels) ? channels : []).filter(c => [0, 5].includes(c.type) && c.parent_id !== LOCKDOWN_EXCLUDED_CATEGORY_ID);
 }
 async function performRestLockdown(action) {
   const everyoneRoleId = GUILD_ID; // @everyone role id equals the guild id
@@ -1703,10 +1703,64 @@ app.post('/api/admin/discord/announce', requireRole(['ownership']), async (req, 
     res.json({ success: true, messageId: sent?.id || null, v2Preview: !!urlMatch });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Embed Editor (Administration): build a Discord embed in the dashboard
+// (Discohook-style) and post it through the bot to any text/announcement
+// channel. Mirrors the announcement sender's Ownership gate.
+app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res) => {
+  try {
+    const channelId = String(req.body?.channelId || '');
+    if (!/^\d{17,20}$/.test(channelId)) return res.status(400).json({ error: 'Pick a channel first.' });
+    const content = String(req.body?.content || '').slice(0, 2000);
+    const raw = req.body?.embed || {};
+    const str = (v, n) => String(v ?? '').slice(0, n);
+    const urlOk = (v) => /^https?:\/\//i.test(String(v || ''));
+    const embed = {};
+    const title = str(raw.title, 256); if (title) embed.title = title;
+    const description = str(raw.description, 4096); if (description) embed.description = description;
+    if (raw.url && urlOk(raw.url)) embed.url = str(raw.url, 512);
+    const colorHex = String(raw.color || '').trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(colorHex)) embed.color = parseInt(colorHex, 16);
+    if (String(raw.authorName || '').trim()) {
+      embed.author = { name: str(raw.authorName, 256) };
+      if (raw.authorUrl && urlOk(raw.authorUrl)) embed.author.url = str(raw.authorUrl, 512);
+      if (raw.authorIconUrl && urlOk(raw.authorIconUrl)) embed.author.icon_url = str(raw.authorIconUrl, 512);
+    }
+    if (raw.thumbnailUrl && urlOk(raw.thumbnailUrl)) embed.thumbnail = { url: str(raw.thumbnailUrl, 512) };
+    if (raw.imageUrl && urlOk(raw.imageUrl)) embed.image = { url: str(raw.imageUrl, 512) };
+    if (String(raw.footerText || '').trim()) {
+      embed.footer = { text: str(raw.footerText, 2048) };
+      if (raw.footerIconUrl && urlOk(raw.footerIconUrl)) embed.footer.icon_url = str(raw.footerIconUrl, 512);
+    }
+    if (raw.timestamp === true) embed.timestamp = new Date().toISOString();
+    if (Array.isArray(raw.fields)) {
+      embed.fields = raw.fields.slice(0, 25)
+        .map((f) => ({ name: str(f?.name, 256), value: str(f?.value, 1024), inline: f?.inline === true }))
+        .filter((f) => f.name.trim() && f.value.trim());
+      if (!embed.fields.length) delete embed.fields;
+    }
+    const totalChars = content.length
+      + (embed.title?.length || 0) + (embed.description?.length || 0)
+      + (embed.author?.name?.length || 0) + (embed.footer?.text?.length || 0)
+      + (embed.fields || []).reduce((a, f) => a + f.name.length + f.value.length, 0);
+    if (totalChars > 6000) return res.status(400).json({ error: 'Embed is too large — Discord allows 6000 characters total (including message content).' });
+    if (!Object.keys(embed).length && !content) return res.status(400).json({ error: 'Add some embed content first.' });
+    const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
+    if (!ch) return res.status(404).json({ error: 'Channel not found — the bot may not have access to it. Check the bot role can view + send messages there.' });
+    if (![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel type cannot receive embeds — pick a text or announcement channel.' });
+    let sent;
+    try {
+      sent = await discordRest('POST', `/channels/${channelId}/messages`, { content: content || undefined, embeds: [embed], allowed_mentions: { parse: [] } });
+    } catch (e) { return res.status(502).json({ error: `Discord rejected the post: ${e.message}` }); }
+    await writeAudit(req.userId, 'discord.embed.send', 'channel', channelId, { title: embed.title || null, fields: embed.fields?.length || 0 }).catch(() => {});
+    res.json({ success: true, messageId: sent?.id || null, url: sent?.id ? `https://discord.com/channels/${GUILD_ID}/${channelId}/${sent.id}` : null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/admin/discord/channels', requireRole(['ownership']), async (req, res) => {
   try {
     const channels = await discordRest('GET', `/guilds/${GUILD_ID}/channels`);
-    const list = (Array.isArray(channels) ? channels : []).filter(c => c.type === 0).map(c => ({ id: c.id, name: c.name, parentId: c.parent_id })).sort((a, b) => a.name.localeCompare(b.name));
+    // Text (0) + Announcement (5) channels — announcement channels must
+    // show in pickers too, they accept bot posts like text channels.
+    const list = (Array.isArray(channels) ? channels : []).filter(c => [0, 5].includes(c.type)).map(c => ({ id: c.id, name: c.name, parentId: c.parent_id, type: c.type })).sort((a, b) => a.name.localeCompare(b.name));
     res.json({ channels: list });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
