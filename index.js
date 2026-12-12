@@ -1706,6 +1706,13 @@ app.post('/api/admin/discord/announce', requireRole(['ownership']), async (req, 
 // Embed Editor (Administration): build a Discord embed in the dashboard
 // (Discohook-style) and post it through the bot to any text/announcement
 // channel. Mirrors the announcement sender's Ownership gate.
+app.get('/api/admin/discord/bot-identity', requireRole(['ownership']), async (req, res) => {
+  try {
+    const me = await discordRest('GET', '/users/@me');
+    const avatarUrl = me.avatar ? `https://cdn.discordapp.com/avatars/${me.id}/${me.avatar}.png?size=128` : `https://cdn.discordapp.com/embed/avatars/${Number((BigInt(me.id) >> BigInt(22)) % BigInt(6))}.png`;
+    res.json({ id: me.id, username: me.global_name || me.username, avatarUrl });
+  } catch (err) { res.status(502).json({ error: err.message }); }
+});
 app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res) => {
   try {
     const channelId = String(req.body?.channelId || '');
@@ -1747,11 +1754,39 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
     const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
     if (!ch) return res.status(404).json({ error: 'Channel not found — the bot may not have access to it. Check the bot role can view + send messages there.' });
     if (![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel type cannot receive embeds — pick a text or announcement channel.' });
+    const isV2 = String(req.body?.format || 'v2') !== 'embed';
     let sent;
     try {
-      sent = await discordRest('POST', `/channels/${channelId}/messages`, { content: content || undefined, embeds: [embed], allowed_mentions: { parse: [] } });
+      if (isV2) {
+        // Components V2 (bot style): container with accent-colour sidebar bar.
+        const td = (c) => ({ type: 10, content: c });
+        const kids = [];
+        const topLines = [];
+        if (embed.author) topLines.push(embed.author.url ? `**[${embed.author.name}](${embed.author.url})**` : `**${embed.author.name}**`);
+        if (embed.title) topLines.push(embed.url ? `## [${embed.title}](${embed.url})` : `## ${embed.title}`);
+        if (embed.description) topLines.push(embed.description);
+        const accUrl = embed.thumbnail?.url || embed.author?.icon_url;
+        if (accUrl && topLines.length) {
+          kids.push({ type: 9, components: [td(topLines.join('\n\n'))], accessory: { type: 13, media: { url: accUrl }, description: embed.title || 'image' } });
+        } else if (topLines.length) kids.push(td(topLines.join('\n\n')));
+        for (const f of (embed.fields || [])) kids.push(td(`**${f.name}**\n${f.value}`));
+        if (embed.image) kids.push({ type: 12, items: [{ media: { url: embed.image.url } }] });
+        const footBits = [];
+        if (embed.footer?.text) footBits.push(embed.footer.text);
+        if (embed.timestamp) footBits.push(new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }));
+        if (footBits.length) { kids.push({ type: 14, divider: true }); kids.push(td(`-# ${footBits.join(' • ')}`)); }
+        if (!kids.length && !content) return res.status(400).json({ error: 'Add some embed content first.' });
+        const components = [];
+        if (content) components.push(td(content));
+        const container = { type: 17, components: kids };
+        if (embed.color != null) container.accent_color = embed.color;
+        components.push(container);
+        sent = await discordRest('POST', `/channels/${channelId}/messages`, { flags: 32768, components, allowed_mentions: { parse: [] } });
+      } else {
+        sent = await discordRest('POST', `/channels/${channelId}/messages`, { content: content || undefined, embeds: [embed], allowed_mentions: { parse: [] } });
+      }
     } catch (e) { return res.status(502).json({ error: `Discord rejected the post: ${e.message}` }); }
-    await writeAudit(req.userId, 'discord.embed.send', 'channel', channelId, { title: embed.title || null, fields: embed.fields?.length || 0 }).catch(() => {});
+    await writeAudit(req.userId, 'discord.embed.send', 'channel', channelId, { title: embed.title || null, fields: embed.fields?.length || 0, format: isV2 ? 'v2' : 'embed' }).catch(() => {});
     res.json({ success: true, messageId: sent?.id || null, url: sent?.id ? `https://discord.com/channels/${GUILD_ID}/${channelId}/${sent.id}` : null });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
