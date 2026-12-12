@@ -9461,7 +9461,6 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
         if (sorted[0]) assigned = sorted[0];
       }
     } catch {}
-    const nearText = nearestUnits.length ? `\n**Nearest units:** ${nearestUnits.map((n) => `${n.callsign} ${n.name} (${n.dist.toLocaleString()}m)`).join(' · ')}` : '';
     let call = null;
     try {
       call = await CadCall.create({
@@ -9474,7 +9473,9 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
       });
     } catch {}
     await CadPanic.updateOne({ _id: panic._id }, { $set: { nearestUnits, callId: call ? String(call._id) : null } }).catch(() => null);
-    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## Panic Button\n<@${req.userId}> (**${ch.callsign}** · ${ch.name}) pressed their panic button.\n**Division:** ${CAD_DIVISION_LABELS[ch.division] || ch.division}\n**Last location:** ${location}${nearText}${call ? `\n**P1 call created** and assigned to **${assigned.callsign}** ${assigned.name}.` : ''}\n\nRespond in their division's CAD and acknowledge the panic when handled.`))] }).catch(() => null);
+    // Panic alerts stay in-CAD only (dispatchers see them via the CAD
+    // panic feed + sound/browser notifications) — nothing is posted to
+    // Discord. The panic record, P1 call and audit entry above remain.
     await writeAudit(req.userId, 'cad.panic', 'cad_panic', String(panic._id), { callsign: ch.callsign, division: ch.division, location, nearest: nearestUnits.map((n) => n.callsign), callId: call ? String(call._id) : null }).catch(() => null);
     res.status(201).json({ success: true, panic: { ...panic.toObject(), nearestUnits, callId: call ? String(call._id) : null }, call: call ? call.toObject() : null, nearestUnits });
   } catch (err) { res.status(500).json({ error: err.message }); }
