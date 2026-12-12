@@ -7015,6 +7015,70 @@ app.delete('/api/suggestions/:id', requireRole(['administration', 'ownership']),
 
 // ─── CAD warrants + record checks + flags ───
 const CadWarrant = mongoose.model('CadWarrant', new mongoose.Schema({}, { strict: false }));
+// Real LEO BOLOs issued in-character through CAD. Deliberately separate
+// from ErlcPunishment 'bolo' records — those are STAFF punishments
+// (Staff Tools BOLO requests) and must never surface in CAD/MDT record
+// checks. CAD only ever reads CadBolo here.
+const CadBolo = mongoose.model('CadBolo', new mongoose.Schema({}, { strict: false }));
+async function cadResolveBoloIssuer(req) {
+  const tok = req.headers['x-cad-token'];
+  if (tok) {
+    try {
+      const p = jwt.verify(tok, process.env.JWT_SECRET);
+      if (p.type === 'cad') {
+        const ch = await CadCharacter.findOne({ _id: p.cid, guildId: GUILD_ID }).lean().catch(() => null);
+        if (ch) return ch;
+      }
+    } catch {}
+  }
+  return CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'le' }).lean().catch(() => null);
+}
+app.post('/api/cad/bolos', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'Only Law Enforcement CAD users can issue BOLOs.' });
+    const issuerChar = await cadResolveBoloIssuer(req);
+    if (req.headers['x-cad-token'] && issuerChar && issuerChar.division !== 'le') return res.status(403).json({ error: 'Only LEO units can issue BOLOs.' });
+    const subjectName = cadStripMentions(req.body?.subjectName).slice(0, 80);
+    if (!subjectName) return res.status(400).json({ error: 'Subject name (Roblox username) is required.' });
+    const reason = cadStripMentions(req.body?.reason).slice(0, 500);
+    const b = await CadBolo.create({
+      guildId: GUILD_ID, division: 'le', subjectName, reason: reason || null, status: 'active',
+      issuedById: req.userId, issuedByCharacterId: issuerChar ? String(issuerChar._id) : null,
+      issuedByCallsign: issuerChar?.callsign || null,
+      issuedByName: issuerChar ? `${issuerChar.callsign} · ${issuerChar.name}` : await cadResolveName(req.userId),
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    await writeAudit(req.userId, 'cad.bolo_issue', 'cad_bolo', String(b._id), { subjectName });
+    res.status(201).json({ success: true, bolo: b.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/bolos', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'No access to the LEO board.' });
+    const statusQ = String(req.query.status || 'active');
+    const filter = statusQ === 'history' ? { status: { $in: ['active', 'cleared'] } } : { status: 'active' };
+    const rows = await CadBolo.find({ guildId: GUILD_ID, division: 'le', ...filter }).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ bolos: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/bolos/:id', requireMember(), async (req, res) => {
+  try {
+    const b = await CadBolo.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!b) return res.status(404).json({ error: 'BOLO not found.' });
+    const status = String(req.body?.status || '');
+    if (!['active', 'cleared'].includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+    const heads = await cadHeadsMap();
+    const isIssuer = b.issuedById === req.userId || (!!b.issuedByCharacterId && (await CadCharacter.countDocuments({ _id: b.issuedByCharacterId, guildId: GUILD_ID, discordId: req.userId }).catch(() => 0)) > 0);
+    const allowed = isIssuer || heads['le'] === req.userId || await cadIsMgmt(req) || await cadIsDispatcherOf(req, 'le');
+    if (!allowed) return res.status(403).json({ error: 'Only the issuing unit, LEO command, dispatch or management can change this BOLO.' });
+    const fields = { status, updatedAt: new Date() };
+    if (status === 'cleared') { fields.clearedById = req.userId; fields.clearedAt = new Date(); }
+    else { fields.clearedById = null; fields.clearedAt = null; }
+    await CadBolo.updateOne({ _id: b._id }, { $set: fields });
+    await writeAudit(req.userId, 'cad.bolo_status', 'cad_bolo', String(b._id), { status });
+    res.json({ success: true, bolo: await CadBolo.findById(b._id).lean() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 const WARRANT_EXPIRY_DAYS = Math.max(1, Number(process.env.WARRANT_EXPIRY_DAYS || 14));
 const warrantExpiryDate = () => new Date(Date.now() + WARRANT_EXPIRY_DAYS * 86400000);
 async function cadBoardAuthority(req, division) {
@@ -7063,9 +7127,9 @@ app.get('/api/cad/flags', requireMember(), async (req, res) => {
     if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
     const [warrants, bolos] = await Promise.all([
       CadWarrant.find({ guildId: GUILD_ID, division, status: 'active' }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []),
-      ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []),
+      CadBolo.find({ guildId: GUILD_ID, division: 'le', status: 'active' }).sort({ createdAt: -1 }).limit(200).lean().catch(() => []),
     ]);
-    res.json({ warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, _id: String(w._id), createdAt: w.createdAt || null, expiresAt: w.expiresAt || null, hearingAt: w.hearingAt || null })), bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId })) });
+    res.json({ warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, _id: String(w._id), createdAt: w.createdAt || null, expiresAt: w.expiresAt || null, hearingAt: w.hearingAt || null })), bolos: bolos.map((b) => ({ _id: String(b._id), name: b.subjectName, reason: b.reason, createdAt: b.createdAt || null, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/check', requireMember(), async (req, res) => {
@@ -7087,22 +7151,22 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
         const ownerRx = new RegExp(owners.map((o) => `^${escapeRegExp(o)}$`).join('|'), 'i');
         const rows = await CadCharacter.find({ guildId: GUILD_ID, $or: [{ robloxUsername: ownerRx }, { name: ownerRx }] }).limit(10).lean().catch(() => []);
         // If the ER:LC vehicle owner has a CAD character (civilian or duty),
-        // attach that character's records: active warrants, BOLOs/bans,
-        // court sentences and recent calls involving them.
+        // attach that character's records: active warrants, LEO BOLOs,
+        // court sentences and recent calls involving them. Staff
+        // punishments (incl. staff BOLOs/bans) are never shown in CAD.
         ownerCharacters = await Promise.all(rows.map(async (c) => {
           const names = [...new Set([c.name, c.robloxUsername].filter(Boolean))];
           const nameRx = names.length ? new RegExp(names.map((n) => escapeRegExp(n)).join('|'), 'i') : null;
           const empty = { warrants: [], bolos: [], bans: [], sentences: [], calls: [] };
           const rec = nameRx ? await Promise.all([
             CadWarrant.find({ guildId: GUILD_ID, status: 'active', subjectName: nameRx }).limit(10).lean().catch(() => []),
-            ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', robloxUsername: nameRx, status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).limit(10).lean().catch(() => []),
-            ErlcPunishment.find({ guildId: GUILD_ID, type: 'ban', status: 'active', robloxUsername: nameRx }).limit(5).lean().catch(() => []),
+            CadBolo.find({ guildId: GUILD_ID, status: 'active', subjectName: nameRx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
             CadSentence.find({ guildId: GUILD_ID, subjectName: nameRx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
             CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: nameRx }, { description: nameRx }] }).sort({ createdAt: -1 }).limit(8).lean().catch(() => []),
-          ]).then(([warrants, bolos, bans, sentences, calls]) => ({
+          ]).then(([warrants, bolos, sentences, calls]) => ({
             warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, division: w.division, issuedByName: w.issuedByName, createdAt: w.createdAt, expiresAt: w.expiresAt || null, hearingAt: w.hearingAt || null })),
-            bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
-            bans: bans.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
+            bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
+            bans: [],
             sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt })),
             calls: calls.map((call) => ({ _id: String(call._id), type: call.type, status: call.status, division: call.division, location: call.location, subjectName: call.subjectName || '', createdAt: call.createdAt })),
           })).catch(() => empty) : empty;
@@ -7119,14 +7183,14 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
     const rx = new RegExp(escapeRegExp(q), 'i');
     const [characters, bolos, warrants, calls, sentences] = await Promise.all([
       CadCharacter.find({ guildId: GUILD_ID, $or: [{ name: rx }, { callsign: rx }, { robloxUsername: rx }, { discordName: rx }] }).limit(10).lean().catch(() => []),
-      ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', robloxUsername: rx, status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).limit(10).lean().catch(() => []),
+      CadBolo.find({ guildId: GUILD_ID, status: 'active', subjectName: rx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
       CadWarrant.find({ guildId: GUILD_ID, division, status: 'active', subjectName: rx }).limit(10).lean().catch(() => []),
       CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: rx }, { description: rx }] }).sort({ createdAt: -1 }).limit(25).lean().catch(() => []),
       CadSentence.find({ guildId: GUILD_ID, subjectName: rx }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []),
     ]);
     res.json({
       characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } })),
-      bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
+      bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
       sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt, releasedAt: s.releasedAt || null })),
