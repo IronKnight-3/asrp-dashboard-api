@@ -262,7 +262,7 @@ async function resetCadForServerDown() {
       depCount++;
       await CadDeployment.updateOne({ _id: dep._id }, { $set: { status: 'stood-down', stoodDownAt: now, updatedAt: now } }).catch(() => null);
       if (dep.discordMessageId && dep.discordChannelId) {
-        await discordRest('PATCH', `/channels/${dep.discordChannelId}/messages/${dep.discordMessageId}`, { components: [cadDeploymentContainer({ ...dep, status: 'stood-down' }, dep.emojiToken || '')], flags: C.FLAGS_COMPONENTS_V2 }).catch(() => null);
+        await discordRest('PATCH', `/channels/${dep.discordChannelId}/messages/${dep.discordMessageId}`, { components: [cadDeploymentContainer({ ...dep, status: 'stood-down' }, dep.emojiToken || '', dep.pingedRoleIds || [])], flags: C.FLAGS_COMPONENTS_V2 }).catch(() => null);
       }
     }
   } catch {}
@@ -4123,7 +4123,7 @@ async function cadDeploymentPingRoles(division) {
 }
 const CAD_DEPLOYMENT_COLORS = { le: 0x2563eb, fd: 0xdc2626, dot: 0xd97706 };
 const CAD_DEPLOYMENT_STATUS_LABELS = { active: 'Active', 'stood-down': 'Stood down', completed: 'Completed' };
-function cadDeploymentContainer(dep, emojiToken) {
+function cadDeploymentContainer(dep, emojiToken, pingRoles = []) {
   const created = dep.createdAt ? new Date(dep.createdAt) : new Date();
   const unix = Math.floor(created.getTime() / 1000);
   const divLabel = CAD_DIVISION_LABELS[dep.division] || dep.division;
@@ -4142,8 +4142,10 @@ function cadDeploymentContainer(dep, emojiToken) {
     Number(dep.requestedCount) > 0 ? `**Units requested:** ${dep.requestedCount}` : null,
     `**Responding (${acked.length})**\n${ackLine}`,
   ].filter(Boolean).join('\n\n');
+  const ccLine = (pingRoles || []).filter((r) => /^\d{17,20}$/.test(String(r))).map((r) => `<@&${r}>`).join(' ');
   const cont = C.container(
     C.text(`## ${emoji} ${active ? 'DEPLOYMENT' : 'DEPLOYMENT — STOOD DOWN'} — ${String(dep.title || 'Deployment').slice(0, 200)}`),
+    ...(ccLine ? [C.text(`-# CC: ${ccLine}`)] : []),
     C.text(`-# ${divLabel} · ${statusLabel} · issued <t:${unix}:R>`),
     C.separator(),
     C.text(body.slice(0, 3000)),
@@ -4624,14 +4626,13 @@ app.post('/api/cad/deployments', requireMember(), async (req, res) => {
     };
     let emoji = '';
     try { emoji = cadPickServerEmoji(await cadGuildEmojis(), target); } catch {}
-    const container = cadDeploymentContainer(draft, emoji);
+    const container = cadDeploymentContainer(draft, emoji, pingRoles);
     let msg = null;
     try {
       // Components V2 forbids the legacy `content` field (Discord 50035) —
-      // role pings go in a top-level TextDisplay above the container.
-      const pingLine = pingRoles.length ? C.text(pingRoles.map((r) => `<@&${r}>`).join(' ')) : null;
+      // the role ping lives inside the container ("-# CC: ..." line).
       msg = await discordRest('POST', `/channels/${channelId}/messages`, {
-        components: pingLine ? [pingLine, container] : [container],
+        components: [container],
         flags: C.FLAGS_COMPONENTS_V2,
         allowed_mentions: { roles: pingRoles, parse: [] },
       });
@@ -4698,7 +4699,7 @@ app.patch('/api/cad/deployments/:id', requireMember(), async (req, res) => {
     const updated = await CadDeployment.findById(dep._id).lean();
     // Best-effort: reflect the new status on the Discord embed.
     if (updated.discordMessageId && updated.discordChannelId) {
-      try { await discordRest('PATCH', `/channels/${updated.discordChannelId}/messages/${updated.discordMessageId}`, { components: [cadDeploymentContainer(updated, updated.emojiToken || '')], flags: C.FLAGS_COMPONENTS_V2 }); } catch {}
+      try { await discordRest('PATCH', `/channels/${updated.discordChannelId}/messages/${updated.discordMessageId}`, { components: [cadDeploymentContainer(updated, updated.emojiToken || '', updated.pingedRoleIds || [])], flags: C.FLAGS_COMPONENTS_V2 }); } catch {}
     }
     await writeAudit(req.userId, 'cad.deployment_status', 'cad_deployment', String(dep._id), { status });
     res.json({ success: true, deployment: updated });
