@@ -223,6 +223,32 @@ async function fetchErlcStatus() {
     .catch((e) => { _erlcStatusCache.inflight = null; throw e; });
   return _erlcStatusCache.inflight;
 }
+// Spawned vehicles with license plates (ER:LC v2: GET /v2/server?Vehicles=true
+// → [{ Name, Owner, Plate, Texture, ColorHex }]). Only vehicles currently
+// spawned in-game appear. 30s cache — plate lookups are occasional, and this
+// must not ride along on every status poll.
+let _erlcVehiclesCache = { at: 0, data: null };
+async function fetchErlcVehicles() {
+  if (_erlcVehiclesCache.data && Date.now() - _erlcVehiclesCache.at < 30000) return _erlcVehiclesCache.data;
+  const apiKey = await resolveErlcApiKey();
+  if (!apiKey) throw new Error('ER:LC API key not configured.');
+  const r = await fetch('https://api.erlc.gg/v2/server?Vehicles=true', { headers: { 'server-key': apiKey } });
+  const rawText = await r.text();
+  if (!r.ok) throw new Error(`ERLC ${r.status}: ${rawText.slice(0, 200)}`);
+  const d = JSON.parse(rawText);
+  const root = Array.isArray(d) ? { Vehicles: d } : (d || {});
+  const arr = Array.isArray(root.Vehicles) ? root.Vehicles : (Array.isArray(root.vehicles) ? root.vehicles : []);
+  const vehicles = arr.map((v) => (v && typeof v === 'object') ? {
+    name: v.Name || v.name || 'Unknown vehicle',
+    owner: v.Owner || v.owner || null,
+    plate: v.Plate || v.plate || null,
+    texture: v.Texture || v.texture || null,
+    colorHex: v.ColorHex || v.colorHex || v.Color || null,
+  } : null).filter(Boolean);
+  _erlcVehiclesCache = { at: Date.now(), data: vehicles };
+  return vehicles;
+}
+const cadPlateKey = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 // ─── MODELS ───
 const ErlcPunishment = mongoose.model('ErlcPunishment', new mongoose.Schema({}, { strict: false }));
@@ -6683,8 +6709,50 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
     const q = String(req.query.q || '').trim().slice(0, 80);
-    if (!q) return res.status(400).json({ error: 'Enter a name, callsign or Roblox username to check.' });
+    const plateQ = String(req.query.plate || '').trim().slice(0, 20);
+    if (!q && !plateQ) return res.status(400).json({ error: 'Enter a name, callsign, Roblox username or license plate to check.' });
     if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+    if (plateQ) {
+      const key = cadPlateKey(plateQ);
+      if (!key) return res.status(400).json({ error: 'Enter a license plate (e.g. ABC-123).' });
+      const vehicles = await fetchErlcVehicles().catch(() => null);
+      if (!vehicles) return res.status(502).json({ error: 'Could not reach the ER:LC API to look up plates right now.' });
+      const matches = vehicles.filter((v) => { const n = cadPlateKey(v.plate); return n && (n === key || (key.length >= 4 && n.startsWith(key))); }).slice(0, 10);
+      const owners = [...new Set(matches.map((v) => v.owner).filter(Boolean))];
+      let ownerCharacters = [];
+      if (owners.length) {
+        const ownerRx = new RegExp(owners.map((o) => `^${escapeRegExp(o)}$`).join('|'), 'i');
+        const rows = await CadCharacter.find({ guildId: GUILD_ID, $or: [{ robloxUsername: ownerRx }, { name: ownerRx }] }).limit(10).lean().catch(() => []);
+        // If the ER:LC vehicle owner has a CAD character (civilian or duty),
+        // attach that character's records: active warrants, BOLOs/bans,
+        // court sentences and recent calls involving them.
+        ownerCharacters = await Promise.all(rows.map(async (c) => {
+          const names = [...new Set([c.name, c.robloxUsername].filter(Boolean))];
+          const nameRx = names.length ? new RegExp(names.map((n) => escapeRegExp(n)).join('|'), 'i') : null;
+          const empty = { warrants: [], bolos: [], bans: [], sentences: [], calls: [] };
+          const rec = nameRx ? await Promise.all([
+            CadWarrant.find({ guildId: GUILD_ID, status: 'active', subjectName: nameRx }).limit(10).lean().catch(() => []),
+            ErlcPunishment.find({ guildId: GUILD_ID, type: 'bolo', robloxUsername: nameRx, status: { $nin: ['expired', 'cleared', 'rejected', 'denied'] } }).limit(10).lean().catch(() => []),
+            ErlcPunishment.find({ guildId: GUILD_ID, type: 'ban', status: 'active', robloxUsername: nameRx }).limit(5).lean().catch(() => []),
+            CadSentence.find({ guildId: GUILD_ID, subjectName: nameRx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
+            CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: nameRx }, { description: nameRx }] }).sort({ createdAt: -1 }).limit(8).lean().catch(() => []),
+          ]).then(([warrants, bolos, bans, sentences, calls]) => ({
+            warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, division: w.division, issuedByName: w.issuedByName, createdAt: w.createdAt, expiresAt: w.expiresAt || null, hearingAt: w.hearingAt || null })),
+            bolos: bolos.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
+            bans: bans.map((b) => ({ name: b.robloxUsername, reason: b.reason, punishmentId: b.punishmentId, status: b.status })),
+            sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt })),
+            calls: calls.map((call) => ({ _id: String(call._id), type: call.type, status: call.status, division: call.division, location: call.location, subjectName: call.subjectName || '', createdAt: call.createdAt })),
+          })).catch(() => empty) : empty;
+          return {
+            callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null,
+            discordId: c.discordId || null, job: c.job || null,
+            licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') },
+            records: rec,
+          };
+        }));
+      }
+      return res.json({ plateQuery: plateQ, vehicles: matches, ownerCharacters, owners, ownerMatched: ownerCharacters.length > 0, vehiclesTotal: vehicles.length });
+    }
     const rx = new RegExp(escapeRegExp(q), 'i');
     const [characters, bolos, warrants, calls, sentences] = await Promise.all([
       CadCharacter.find({ guildId: GUILD_ID, $or: [{ name: rx }, { callsign: rx }, { robloxUsername: rx }, { discordName: rx }] }).limit(10).lean().catch(() => []),
