@@ -6748,8 +6748,11 @@ async function sendNextHint() {
   if (!hints.length) return { sent: false };
   // Server down/unreachable: skip this cycle WITHOUT advancing the rotation or
   // queueing a :hint the bot can't deliver — avoids relay backlog + ER:LC rate limits.
+  // Reachable = players actually in-game OR a session marked online. (The raw
+  // isOnline flag follows the sticky session override, so after a shutdown it
+  // stays false while people are connected — that silently stopped all hints.)
   const st = await fetchErlcStatus().catch(() => null);
-  if (!st || !st.isOnline) return { sent: false, skipped: 'server-offline' };
+  if (!st || (st.players === 0 && !st.isOnline)) return { sent: false, skipped: 'server-offline' };
   const h = hints[hintCursor % hints.length];
   hintCursor += 1;
   const r = await runErlcCommand(`:hint ${h.text}`).catch((e) => ({ ok: false, message: e.message }));
@@ -6788,7 +6791,7 @@ app.delete('/api/admin/erlc-hints/:id', requireRole(['ownership']), async (req, 
 });
 app.post('/api/admin/erlc-hints/send-now', requireRole(['ownership']), async (req, res) => {
   const out = await sendNextHint().catch((e) => ({ sent: false, result: { message: e.message } }));
-  if (!out.sent) return res.status(400).json({ error: out.result?.message || 'No enabled hints to send (or the bot could not deliver it).' });
+  if (!out.sent) return res.status(400).json({ error: out.skipped === 'server-offline' ? 'The server looks offline (nobody in-game and no session running), so the hint was not sent.' : (out.result?.message || 'No enabled hints to send (or the bot could not deliver it).') });
   res.json({ success: true, text: out.hint.text });
 });
 setInterval(() => { sendNextHint().catch(() => null); }, Math.max(1, Number(process.env.HINT_INTERVAL_MIN || 3)) * 60 * 1000);
