@@ -2410,7 +2410,7 @@ app.get('/api/appeals/mine', async (req, res) => {
 // can't help, it redirects the user to a human support ticket.
 const SUPPORT_KB = [
   { keys: ['sign in', 'login', 'log in', 'discord login', 'cant login', "can't login", 'sign-in'], answer: "To sign in, use the \"Sign in with Discord\" button. Make sure:\n1) You're signing in with the Discord account you use for the server.\n2) Popup/redirect blockers are off for this site.\n3) You accept the Discord authorization screen.\nAfter login, staff roles are detected automatically — if you still land on the wrong page, tell support which page you see." },
-  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — while signed in it's in the left sidebar under Community → Appeals (path: /appeals on this dashboard). You don't need to be in the Discord anymore, just sign in with Discord. The form types are exactly: Ban appeal, ER:LC ban appeal, Ticket blacklist appeal, and Report a Discord user (use that to report a Discord user — it goes to the Discord Staff team for review). Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time (reports have their own slot), and 7 days between a denied appeal and the next one." },
+  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — while signed in it's in the left sidebar under Community → Appeals & User Reports (path: /appeals on this dashboard). You don't need to be in the Discord anymore, just sign in with Discord. The form types are exactly: Ban appeal, ER:LC ban appeal, Ticket blacklist appeal, and Report a Discord user (use that to report a Discord user — it goes to the Discord Staff team for review). Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time (reports have their own slot), and 7 days between a denied appeal and the next one." },
   { keys: ['banned', 'ban appeal status', 'my appeal', 'pending appeal'], answer: "Your appeal status is shown under \"Your appeals\" on the Appeals page, and you'll get a DM when Discord Staff reviews it. Reviews can take a few days — please don't file duplicates, it slows things down." },
   { keys: ['play', 'join', 'server status', 'session', 'timezone'], answer: "The Play page (in the sidebar, for server members) shows live ER:LC server status and a Quick Join link. Session times are calculated from member timezones — set yours in Personal Settings (gear icon) so we schedule sessions at good times." },
   { keys: ['afk'], answer: "Your default AFK reason is set in Personal Settings (gear icon next to your profile) under \"Default AFK reason\". /afk in Discord uses it when you don't type a reason." },
@@ -2462,7 +2462,7 @@ async function aiChatAnswer(message, history, appealsUrl) {
       'GROUNDING RULES (strict): Do not invent/guess URLs, domains, page names, sidebar/menu locations, button labels, form fields, appeal types, counts, times, or features. Only state facts listed below. Never output a full URL/domain unless it is the official appeals link listed below. If a detail is not listed, say you cannot verify that and direct the user to a human support ticket — or, if banned and unable to access Discord, to a "Report a Discord user" submission describing the problem.',
       'FACTS YOU MAY USE:',
       `- Appeals are filed on this dashboard at the /appeals path. ${appealsFact}`,
-      '- While signed in, Appeals is in the LEFT SIDEBAR under the Community section, labelled "Appeals" (not a top navigation bar).',
+      '- While signed in, Appeals is in the LEFT SIDEBAR under the Community section, labelled "Appeals & User Reports" (not a top navigation bar).',
       '- The appeal/report form types are exactly: Ban appeal; ER:LC ban appeal; Ticket blacklist appeal; Report a Discord user (for reporting a Discord user to the Discord Staff team). There is NO Kick appeal type, NO Mute appeal type, and NO "Something else" type. For rule-breaking users, tell the user to choose "Report a Discord user" and describe what happened.',
       '- Banned users do not need to be in the Discord to appeal; signing in with Discord is enough. Ban appeal approved = unbanned automatically and DM\'d. One pending appeal at a time; 7 days after a denial before filing again.',
       '- Play is in the left sidebar labelled "Play" for server members and shows ER:LC status/quick join. Personal Settings is the gear icon by the profile in the sidebar bottom.',
@@ -2524,6 +2524,22 @@ app.get('/api/discord-staff/appeals', requireDiscordStaff, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Resolve a free-text "reported user" (@name, name, ID or <@id> mention)
+// to a Discord user ID via guild member search. Exact match only.
+async function resolveReportedUserId(raw) {
+  const v = String(raw || '').trim();
+  const direct = v.match(/^<@!?(\d{17,20})>$/) || v.match(/^(\d{17,20})$/);
+  if (direct) return direct[1];
+  const uname = v.replace(/^@+/, '').trim().toLowerCase().slice(0, 32);
+  if (!uname) return null;
+  try {
+    const res = await discordRest('GET', `/guilds/${GUILD_ID}/members/search?query=${encodeURIComponent(uname)}&limit=10`);
+    const list = Array.isArray(res) ? res : (res?.members || []);
+    const hit = list.find((m) => { const u = m?.user || {}; return String(u.username || '').toLowerCase() === uname || String(u.global_name || '').toLowerCase() === uname; });
+    if (hit?.user?.id) return String(hit.user.id);
+  } catch {}
+  return null;
+}
 app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res) => {
   try {
     const _isOwner = req.userId === (await getGuildOwnerId().catch(() => null));
@@ -2537,6 +2553,11 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
     }
     const status = String(req.body?.status || '');
     if (!['approved', 'denied'].includes(status)) return res.status(400).json({ error: 'Status must be approved or denied.' });
+    // Approving a user report applies the chosen punishment (bot token +
+    // a real ModCase punishment log) — see effects below.
+    const reportPunishment = _peek?.type === 'other' && status === 'approved' ? String(req.body?.punishment || 'warn') : null;
+    if (reportPunishment && !['warn', 'timeout', 'kick', 'ban'].includes(reportPunishment)) return res.status(400).json({ error: 'Punishment must be warn, timeout, kick or ban.' });
+    const punishmentDurationMs = Math.min(Math.max(parseInt(req.body?.durationMs, 10) || 86400000, 60000), 28 * 24 * 60 * 60 * 1000);
     // Atomic pending→decided claim (same pattern as the bot handler), so
     // a web deny + Discord deny at the same time can't double-decide or
     // silently overwrite each other.
@@ -2588,6 +2609,50 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
     }
     if (status === 'approved' && appeal.type === 'ticket_blacklist') {
       await TicketBlacklist.deleteOne({ guildId: GUILD_ID, $or: [{ userId: appeal.discordId }, { discordId: appeal.discordId }] }).then(() => effects.push('blacklist removed')).catch(() => {});
+    }
+    if (status === 'approved' && appeal.type === 'other' && reportPunishment) {
+      const targetId = await resolveReportedUserId(appeal.reportedUser).catch(() => null);
+      if (!targetId) {
+        effects.push('reported user not found on Discord — punishment not applied');
+      } else {
+        const pun = reportPunishment;
+        const reason = `User report approved: ${String(appeal.whyBanned || '').trim().slice(0, 300) || 'No details provided'}`;
+        const durLabel = punishmentDurationMs % 86400000 === 0 ? `${punishmentDurationMs / 86400000}d` : `${Math.round(punishmentDurationMs / 3600000)}h`;
+        // DM first (bot parity: notice before the action lands where possible)
+        const dmText = pun === 'warn'
+          ? `### You have been warned\n**Reason:** ${reason}`
+          : pun === 'timeout'
+            ? `### You have been timed out\n**Duration:** ${durLabel}\n**Reason:** ${reason}`
+            : pun === 'kick'
+              ? `### You have been kicked\n**Reason:** ${reason}`
+              : `### You have been banned\n**Reason:** ${reason}`;
+        await sendDM(targetId, { components: [C.container(C.text(dmText.slice(0, 3900)))] }).catch(() => null);
+        let applied = pun === 'warn';
+        try {
+          if (pun === 'timeout') { await discordRest('PATCH', `/guilds/${GUILD_ID}/members/${targetId}`, { communication_disabled_until: new Date(Date.now() + punishmentDurationMs).toISOString() }); applied = true; }
+          else if (pun === 'kick') { await discordRest('DELETE', `/guilds/${GUILD_ID}/members/${targetId}`); applied = true; }
+          else if (pun === 'ban') { await discordRest('PUT', `/guilds/${GUILD_ID}/bans/${targetId}`, { delete_message_seconds: 0, reason: reason.slice(0, 500) }); applied = true; }
+        } catch (e) { console.error('[Appeals] report punishment failed:', e.message); }
+        // Real punishment log — same ModCase shape the bot writes, so it
+        // shows in mod history / Recent Discord Moderations everywhere.
+        const caseId = `${{ warn: 'WARN', timeout: 'TIMEOUT', kick: 'KICK', ban: 'BAN' }[pun]}-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+        const caseDoc = await ModCase.create({ guildId: GUILD_ID, userId: targetId, caseId, moderatorId: req.userId, action: pun, reason, timestamp: new Date() }).catch((e) => { console.error('[Appeals] ModCase create failed:', e.message); return null; });
+        try {
+          const logLines = [
+            `## User Report ${pun === 'warn' ? 'Warning' : pun[0].toUpperCase() + pun.slice(1)}`,
+            `**Reported user:** <@${targetId}>`,
+            `**Reported as:** ${appeal.reportedUser || 'unknown'}`,
+            `**Reported by:** <@${appeal.discordId}> (${appeal.discordUsername})`,
+            `**Actioned by:** <@${req.userId}>`,
+            `**Case:** \`${caseId}\`${caseDoc ? '' : ' (not saved)'}`,
+            '',
+            `> ${reason}`,
+          ];
+          await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [C.container(C.text(logLines.join('\n').slice(0, 3900)))] }).catch(() => null);
+        } catch {}
+        effects.push(applied ? `${pun} applied to <@${targetId}>${caseDoc ? ` (case ${caseId})` : ''}` : `could not apply ${pun} to <@${targetId}>`);
+        if (caseDoc && !applied) effects.push('logged in mod history');
+      }
     }
 
     if (appeal.logChannelId && appeal.logMessageId) {
@@ -6351,19 +6416,27 @@ app.get('/api/management/call-heatmap', requireRole(MGMT_ROLES), async (req, res
 });
 
 // Pending-review counts for the Management notifications banner.
-app.get('/api/management/pending-counts', requireRole(MGMT_ROLES), async (req, res) => {
+app.get('/api/management/pending-counts', async (req, res) => {
   try {
+    // Management gets the full review queue; Discord-Staff-only viewers get
+    // just the pending USER REPORT count. User reports are DS-owned, so
+    // they never count toward Management's badge/total/notification.
+    const mgmt = MGMT_ROLES.includes(req.role);
+    const dsView = discordStaffTierFlags(req.memberRoles, req.userId).canViewDiscordStaff;
+    if (!mgmt && !dsView) return res.status(403).json({ error: 'Forbidden' });
+    const userReports = await Appeal.countDocuments({ guildId: GUILD_ID, status: 'pending', type: 'other' }).catch(() => 0);
+    if (!mgmt) return res.json({ userReports, total: userReports });
     const [jobs, licenses, appeals, businesses, loa, expungements] = await Promise.all([
       JobApplication.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
       LicenseApplication.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
-      Appeal.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      Appeal.countDocuments({ guildId: GUILD_ID, status: 'pending', type: { $ne: 'other' } }).catch(() => 0),
       CadBusiness.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
       LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
       ExpungementRequest.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
     ]);
     let banRequests = 0;
     try { const scan = await scanBanRequestMessages(); banRequests = [...scan.byCase.values()].filter((e) => e.status === 'pending').length; } catch {}
-    res.json({ jobs, licenses, appeals, businesses, loa, expungements, banRequests, total: jobs + licenses + appeals + businesses + loa + expungements + banRequests });
+    res.json({ jobs, licenses, appeals, businesses, loa, expungements, banRequests, userReports, total: jobs + licenses + appeals + businesses + loa + expungements + banRequests });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // CAD audit trail (warrants, jail, fines, panics, expungements…).
