@@ -306,9 +306,17 @@ const MessageStats = mongoose.model('MessageStats', new mongoose.Schema({}, { st
 const Partnership = mongoose.model('Partnership', new mongoose.Schema({}, { strict: false }));
 
 // The Discord server owner (guild.owner_id) — the only account allowed to
-// manage the bot itself from the dashboard. Cached for 10 minutes.
-let guildOwnerCache = { ownerId: null, fetchedAt: 0 };
+// manage the bot itself from the dashboard. Cached for 10 minutes, but a
+// known owner id is NEVER dropped: if Discord is unreachable (429/outage)
+// fall back to the stale cache, then the GUILD_OWNER_ID env var, then the
+// WebControl doc's updatedBy (only the verified owner can PATCH Web
+// Control, so that value is trustworthy). Without this, a cold cache
+// after a restart + a failed Discord fetch resolved the owner to null —
+// locking the actual owner out of their own site (the Web Control gate
+// and requireServerOwner both compare against this).
+let guildOwnerCache = { ownerId: process.env.GUILD_OWNER_ID || null, fetchedAt: 0 };
 async function getGuildOwnerId() {
+  if (process.env.GUILD_OWNER_ID) return process.env.GUILD_OWNER_ID;
   if (guildOwnerCache.ownerId && Date.now() - guildOwnerCache.fetchedAt < 10 * 60 * 1000) return guildOwnerCache.ownerId;
   try {
     const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}`, {
@@ -316,11 +324,24 @@ async function getGuildOwnerId() {
     });
     if (r.ok) {
       const g = await r.json();
-      guildOwnerCache = { ownerId: g.owner_id || null, fetchedAt: Date.now() };
-      return guildOwnerCache.ownerId;
+      if (g.owner_id) {
+        guildOwnerCache = { ownerId: g.owner_id, fetchedAt: Date.now() };
+        return guildOwnerCache.ownerId;
+      }
+      console.error('[owner] guild fetch ok but no owner_id in response');
+    } else {
+      console.error('[owner] guild fetch HTTP', r.status);
     }
   } catch (e) { console.error('[owner] fetch failed:', e.message); }
-  return guildOwnerCache.ownerId;
+  if (guildOwnerCache.ownerId) return guildOwnerCache.ownerId;
+  try {
+    const wc = await WebControl.findOne({ guildId: GUILD_ID }).sort({ updatedAt: -1 }).lean().catch(() => null);
+    const fb = wc?.updatedBy && wc.updatedBy !== 'emergency-unlock'
+      ? wc.updatedBy
+      : (Array.isArray(wc?.history) ? [...wc.history].reverse().find((h) => h && h.by && h.by !== 'emergency-unlock')?.by : null);
+    if (fb) { guildOwnerCache = { ownerId: fb, fetchedAt: 0 }; return fb; }
+  } catch {}
+  return null;
 }
 async function requireServerOwner(req, res, next) {
   const ownerId = await getGuildOwnerId().catch(() => null);
@@ -8690,7 +8711,7 @@ async function getWebControlState() {
 async function webControlGate(req, res, next) {
   try {
     const path = (req.originalUrl || '').split('?')[0];
-    if (path === '/api/me/role' || path === '/api/webcontrol/status') return next();
+    if (path === '/api/me/role' || path === '/api/webcontrol/status' || path === '/api/webcontrol/emergency-unlock') return next();
     const state = await getWebControlState().catch(() => null);
     if (!state || (!state.siteLocked && !state.lockedModules.length)) return next();
     let sub = null;
@@ -8727,6 +8748,39 @@ app.get('/api/webcontrol/status', async (req, res) => {
     res.json({ siteLocked: state.siteLocked, lockedModules: state.siteLocked ? [] : state.lockedModules });
   } catch { res.json({ siteLocked: false, lockedModules: [] }); }
 });
+// Emergency owner unlock: if the owner ever gets locked out by their own
+// Web Control lock, this password-only endpoint lifts the SITE lock from
+// the lock screen. Password: the WEBCONTROL_EMERGENCY_PASSWORD env var
+// wins when set; otherwise the SHA-256 hash below (chosen by the server
+// owner — plaintext is never stored). Rate-limited, constant-time
+// compare, and every use lands in the Web Control history + audit log.
+const _wcEmergencyHash = (s) => require('crypto').createHash('sha256').update(String(s)).digest('hex');
+const WC_EMERGENCY_PASSWORD_SHA256 = '857f6e61ac3a1ce309b74b5272bec553c478932bc029648fa095c7955485ae5f';
+app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5), async (req, res) => {
+  try {
+    const pw = req.body?.password;
+    if (typeof pw !== 'string' || !pw) return res.status(400).json({ error: 'Owner password required.' });
+    const expected = process.env.WEBCONTROL_EMERGENCY_PASSWORD ? _wcEmergencyHash(process.env.WEBCONTROL_EMERGENCY_PASSWORD) : WC_EMERGENCY_PASSWORD_SHA256;
+    const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
+    const want = Buffer.from(expected, 'hex');
+    if (got.length !== want.length || !require('crypto').timingSafeEqual(got, want)) {
+      return res.status(401).json({ error: 'Invalid owner password.' });
+    }
+    const prev = await WebControl.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+    if (prev?.siteLocked) {
+      const now = new Date();
+      const entry = { at: now, by: 'emergency-unlock', byName: 'Emergency password', action: 'site_unlocked', detail: 'Website unlocked via emergency owner password' };
+      await WebControl.findOneAndUpdate(
+        { guildId: GUILD_ID },
+        { $set: { siteLocked: false, updatedBy: 'emergency-unlock', updatedAt: now }, $push: { history: { $each: [entry], $slice: -200 } } },
+        { upsert: true }
+      );
+      _webControlCache = null; _webControlAt = 0;
+      await writeAudit('emergency-unlock', 'webcontrol.update', 'webcontrol', GUILD_ID, { siteLocked: false, emergency: true }).catch(() => {});
+    }
+    res.json({ success: true, siteLocked: false });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
   try {
     const state = await getWebControlState();
@@ -8740,22 +8794,23 @@ app.patch('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
     const hasMods = Array.isArray(req.body?.lockedModules);
     if (!hasLock && !hasMods) return res.status(400).json({ error: 'Nothing to change.' });
     if (hasMods && req.body.lockedModules.some((k) => !known.has(k))) return res.status(400).json({ error: 'Unknown module in lockedModules.' });
-    let doc = await WebControl.findOne({ guildId: GUILD_ID });
-    if (!doc) doc = new WebControl({ guildId: GUILD_ID, siteLocked: false, lockedModules: [], history: [] });
+    const prevDoc = await WebControl.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+    const prevLocked = !!prevDoc?.siteLocked;
+    const prevMods = Array.isArray(prevDoc?.lockedModules) ? prevDoc.lockedModules : [];
     const now = new Date();
     const entries = [];
     const byName = req.username || 'Server Owner';
-    if (hasLock && req.body.siteLocked !== !!doc.siteLocked) {
-      doc.siteLocked = req.body.siteLocked;
+    let nextMods = null;
+    if (hasLock && req.body.siteLocked !== prevLocked) {
       entries.push({ at: now, by: req.userId, byName, action: req.body.siteLocked ? 'site_locked' : 'site_unlocked', detail: req.body.siteLocked ? 'Website locked — only the server owner can access it' : 'Website unlocked — back to normal access' });
     }
     if (hasMods) {
-      const nextMods = [...new Set(req.body.lockedModules)];
-      const prev = new Set(doc.lockedModules || []);
-      const added = nextMods.filter((k) => !prev.has(k));
-      const removed = [...prev].filter((k) => !nextMods.includes(k));
+      const wanted = [...new Set(req.body.lockedModules)];
+      const prevSet = new Set(prevMods);
+      const added = wanted.filter((k) => !prevSet.has(k));
+      const removed = prevMods.filter((k) => !wanted.includes(k));
       if (added.length || removed.length) {
-        doc.lockedModules = nextMods;
+        nextMods = wanted;
         const parts = [];
         if (added.length) parts.push(`Locked: ${added.join(', ')}`);
         if (removed.length) parts.push(`Unlocked: ${removed.join(', ')}`);
@@ -8763,10 +8818,14 @@ app.patch('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
       }
     }
     if (!entries.length) return res.status(400).json({ error: 'No change.' });
-    doc.history = [...(doc.history || []), ...entries].slice(-200);
-    doc.updatedBy = req.userId;
-    doc.updatedAt = now;
-    await doc.save();
+    // Atomic $set/$push upsert keyed on guildId — no load-modify-save on
+    // the schema-less doc, so a change can never silently fail to persist;
+    // any duplicate singleton docs are collapsed afterwards.
+    const update = { $set: { updatedBy: req.userId, updatedAt: now }, $push: { history: { $each: entries, $slice: -200 } } };
+    if (hasLock && req.body.siteLocked !== prevLocked) update.$set.siteLocked = req.body.siteLocked;
+    if (nextMods) update.$set.lockedModules = nextMods;
+    const doc = await WebControl.findOneAndUpdate({ guildId: GUILD_ID }, update, { upsert: true, new: true }).lean();
+    if (doc?._id) await WebControl.deleteMany({ guildId: GUILD_ID, _id: { $ne: doc._id } }).catch(() => {});
     _webControlCache = null; _webControlAt = 0;
     const state = await getWebControlState();
     await writeAudit(req.userId, 'webcontrol.update', 'webcontrol', GUILD_ID, { siteLocked: state.siteLocked, lockedModules: state.lockedModules, changes: entries.map((e) => e.detail) }).catch(() => {});
