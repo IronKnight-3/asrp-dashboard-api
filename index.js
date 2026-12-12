@@ -4,7 +4,7 @@ const cors = require('cors');
 const crypto = require('crypto');
 const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember } = require('./middleware/auth');
 const jwt = require('jsonwebtoken');
-const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages } = require('./utils/discord');
+const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages, getLastDiscordError } = require('./utils/discord');
 const C = require('./utils/components');
 require('dotenv').config();
 
@@ -2965,13 +2965,14 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
     try {
       let msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [container], mentionUsers: [doc.userId] });
       if (!msg) msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: stripMediaGalleries([container]), mentionUsers: [doc.userId] });
-      if (!msg) deliveryErrors.push('announcement');
+      if (!msg) msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [container] });
+      if (!msg) deliveryErrors.push(`announcement (${getLastDiscordError() || 'unknown'})`);
       if (msg) { delivered.announcement = true; updates.announcementChannelId = DS_LOG_CHANNEL_ID; updates.announcementMessageId = msg.id; }
     } catch (e) { console.error('[DS Infractions] announcement failed:', e.message); }
     try {
       let dm = await sendDM(doc.userId, { components: [container] });
       if (!dm) dm = await sendDM(doc.userId, { components: stripMediaGalleries([container]) });
-      if (!dm) deliveryErrors.push('dm');
+      if (!dm) deliveryErrors.push(`dm (${getLastDiscordError() || 'unknown'})`);
       if (dm) { delivered.dm = true; updates.dmDelivered = true; }
     } catch (e) { console.error('[DS Infractions] DM failed:', e.message); }
     if (Object.keys(updates).length) doc = await DiscordStaffInfraction.findByIdAndUpdate(doc._id, { $set: updates }, { new: true });
@@ -3134,15 +3135,16 @@ app.post('/api/discord-staff/promotions', requireDiscordStaff, requireDiscordSta
     try {
       let msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [container], mentionUsers: [doc.discordId, doc.promotedById] });
       if (!msg) msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: stripMediaGalleries([container]), mentionUsers: [doc.discordId, doc.promotedById] });
-      if (!msg) deliveryErrors.push('announcement');
+      if (!msg) msg = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [container] });
+      if (!msg) deliveryErrors.push(`announcement (${getLastDiscordError() || 'unknown'})`);
       if (msg) { delivered.announcement = true; updates.announcementChannelId = DS_LOG_CHANNEL_ID; updates.announcementMessageId = msg.id; }
-    } catch (e) { console.error('[DS Promotions] announcement failed:', e.message); deliveryErrors.push('announcement'); }
+    } catch (e) { console.error('[DS Promotions] announcement failed:', e.message); deliveryErrors.push(`announcement (${e.message})`); }
     try {
       let dm = await sendDM(doc.discordId, { components: [container] });
       if (!dm) dm = await sendDM(doc.discordId, { components: stripMediaGalleries([container]) });
-      if (!dm) deliveryErrors.push('dm');
+      if (!dm) deliveryErrors.push(`dm (${getLastDiscordError() || 'unknown'})`);
       if (dm) delivered.dm = true;
-    } catch (e) { console.error('[DS Promotions] DM failed:', e.message); deliveryErrors.push('dm'); }
+    } catch (e) { console.error('[DS Promotions] DM failed:', e.message); deliveryErrors.push(`dm (${e.message})`); }
     if (Object.keys(updates).length) doc = await DiscordStaffPromotion.findByIdAndUpdate(doc._id, { $set: updates }, { new: true });
     await writeAudit(req.userId, 'discordstaff.promotion.create', 'infraction', doc._id.toString(), { discordId: doc.discordId, from: doc.oldRankName, to: doc.newRankName }).catch(() => {});
     res.status(201).json({ success: true, promotion: doc, announced: delivered.announcement, dmDelivered: delivered.dm, deliveryErrors });

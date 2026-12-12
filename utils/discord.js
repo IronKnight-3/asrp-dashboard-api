@@ -9,6 +9,12 @@ function headers() {
   };
 }
 
+// Last Discord error (status + body) from sendChannelMessage — surfaced in
+// API deliveryErrors so the dashboard toast can say WHY posting failed
+// (403 Missing Access, 404 Unknown Channel, 400 invalid payload…).
+let _lastDiscordError = null;
+function getLastDiscordError() { return _lastDiscordError; }
+
 async function sendChannelMessage(channelId, { components, content = '', mentionRoles = [], mentionUsers = [], files = [] }) {
   const body = {
     content,
@@ -35,6 +41,7 @@ async function sendChannelMessage(channelId, { components, content = '', mention
   }
   if (!res.ok) {
     const err = await res.text().catch(() => '');
+    _lastDiscordError = `${res.status}: ${String(err).slice(0, 220)}`;
     console.error(`[Discord] sendChannelMessage ${channelId} failed (${res.status}):`, err);
     return null;
   }
@@ -102,4 +109,4 @@ async function fetchChannelMessages(channelId, limit = 100) {
   return res.json();
 }
 
-module.exports = { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages };
+module.exports = { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages, getLastDiscordError };
