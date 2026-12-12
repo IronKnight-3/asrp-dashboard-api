@@ -1,8 +1,27 @@
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 
 const GUILD_ID = process.env.DISCORD_GUILD_ID;
 const BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
 const OWNER_ID = '1173697225914859642';
+
+// Web Developers: people the Discord server owner granted full website
+// access (Web Control locks, Bot Control, every page) via Administration
+// → Web Control → "Add another developer". Only the physical guild owner
+// can add/remove them (password-gated in index.js). Developers resolve
+// to the 'ownership' role everywhere.
+const WebDeveloper = mongoose.models.WebDeveloper || mongoose.model('WebDeveloper', new mongoose.Schema({}, { strict: false }));
+let _devCache = { at: 0, ids: null };
+async function isWebDeveloper(discordId) {
+  const id = String(discordId || '');
+  if (!/^\d{17,20}$/.test(id)) return false;
+  if (!_devCache.ids || Date.now() - _devCache.at > 60000) {
+    const rows = await WebDeveloper.find({ guildId: GUILD_ID }).select('discordId').lean().catch(() => []);
+    _devCache = { at: Date.now(), ids: new Set((rows || []).map((r) => String(r.discordId))) };
+  }
+  return _devCache.ids.has(id);
+}
+function invalidateWebDeveloperCache() { _devCache = { at: 0, ids: null }; }
 
 const TEAM_ROLES = {
   ownership: ['1482145804440305785', '1482023429719724225', '1459609014886338682', '1459609014873620799', '1459609014873620800'],
@@ -35,6 +54,7 @@ function cacheSet(id, role) {
 
 async function getUserRole(discordId) {
   if (discordId === OWNER_ID) return 'ownership';
+  if (await isWebDeveloper(discordId).catch(() => false)) return 'ownership';
   const cached = cacheGet(discordId);
   if (cached !== undefined) return cached;
   try {
@@ -166,4 +186,4 @@ function requireMember() {
   };
 }
 
-module.exports = { requireRole, requireMember, getIsMember, MEMBER_ROLE_ID, TEAM_ROLES, ROLE_TO_TEAM, getUserRole, getRoleFromMember };
+module.exports = { requireRole, requireMember, getIsMember, MEMBER_ROLE_ID, TEAM_ROLES, ROLE_TO_TEAM, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache };

@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const crypto = require('crypto');
-const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember } = require('./middleware/auth');
+const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache } = require('./middleware/auth');
 const jwt = require('jsonwebtoken');
 const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages, getLastDiscordError } = require('./utils/discord');
 const C = require('./utils/components');
@@ -403,7 +403,7 @@ async function getGuildOwnerId() {
 }
 async function requireServerOwner(req, res, next) {
   const ownerId = await getGuildOwnerId().catch(() => null);
-  if (!ownerId || req.userId !== ownerId) return res.status(403).json({ error: 'Only the Discord server owner can do this.' });
+  if (!ownerId || (req.userId !== ownerId && !(await isWebDeveloper(req.userId).catch(() => false)))) return res.status(403).json({ error: 'Only the Discord server owner (or a granted Web Developer) can do this.' });
   next();
 }
 
@@ -563,21 +563,23 @@ app.get('/api/me/role', async (req, res) => {
   // staff to plain members, which bounced everyone off / onto /play.
   if (role === undefined) role = payloadRole || null;
   const isServerOwner = (await getGuildOwnerId().catch(() => null)) === discordId;
+  const isDeveloper = !isServerOwner && await isWebDeveloper(discordId).catch(() => false);
+  if (isDeveloper) role = 'ownership';
   const memberRoles = await getMemberRoleIds(discordId).catch(() => []);
   const staffFlags = discordStaffTierFlags(memberRoles, discordId);
   const highRankAccess = await userHighRankAccess(discordId, memberRoles).catch(() => false);
   const canAccessTrainings = ['management', 'ownership'].includes(role) || memberRoles.includes(TRAINER_ROLE_ID) || memberRoles.includes(TRAINEE_ROLE_ID);
   const _wcState = await getWebControlState().catch(() => null);
-  const webControl = isServerOwner || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
+  const webControl = isServerOwner || isDeveloper || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(discordId);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
+  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -9178,7 +9180,7 @@ async function webControlGate(req, res, next) {
     if (h?.startsWith('Bearer ')) {
       try { const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET); if (d?.sub && d.type !== 'cad') sub = d.sub; } catch {}
     }
-    if (sub && sub === (await getGuildOwnerId().catch(() => null))) return next();
+    if (sub && (sub === (await getGuildOwnerId().catch(() => null)) || await isWebDeveloper(sub).catch(() => false))) return next();
     if (state.siteLocked) return res.status(403).json({ error: 'The website is locked by the server owner — only they can access it right now.', webLocked: true });
     const mod = webModuleForApiPath(path);
     if (mod && state.lockedModules.includes(mod)) return res.status(403).json({ error: 'This module is locked by the server owner.', webLocked: true, module: mod });
@@ -9195,7 +9197,7 @@ async function requireServerOwner(req, res, next) {
     const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET);
     if (!d?.sub || d.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
     const ownerId = await getGuildOwnerId().catch(() => null);
-    if (!ownerId || d.sub !== ownerId) return res.status(403).json({ error: 'Server owner only.' });
+    if (!ownerId || (d.sub !== ownerId && !(await isWebDeveloper(d.sub).catch(() => false)))) return res.status(403).json({ error: 'Server owner or Web Developer only.' });
     req.userId = d.sub;
     req.username = d.username || null;
     next();
@@ -9238,6 +9240,63 @@ app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5)
       await writeAudit('emergency-unlock', 'webcontrol.update', 'webcontrol', GUILD_ID, { siteLocked: false, emergency: true }).catch(() => {});
     }
     res.json({ success: true, siteLocked: false });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ── Web Developers ────────────────────────────────────────────────────────
+// People the PHYSICAL Discord server owner grants full website access
+// (Web Control locks, Bot Control, every page — they resolve to the
+// 'ownership' role). Only the guild owner may add/remove them, and every
+// change requires the owner password (same one as emergency unlock).
+async function requirePhysicalOwner(req, res, next) {
+  const h = req.headers.authorization;
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
+  try {
+    const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET);
+    if (!d?.sub || d.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
+    const ownerId = await getGuildOwnerId().catch(() => null);
+    if (!ownerId || d.sub !== ownerId) return res.status(403).json({ error: 'Only the Discord server owner can manage developers.' });
+    req.userId = d.sub;
+    req.username = d.username || null;
+    next();
+  } catch { return res.status(401).json({ error: 'Invalid token' }); }
+}
+function developerPasswordOk(pw) {
+  if (typeof pw !== 'string' || !pw) return false;
+  const expected = process.env.WEBCONTROL_EMERGENCY_PASSWORD ? _wcEmergencyHash(process.env.WEBCONTROL_EMERGENCY_PASSWORD) : WC_EMERGENCY_PASSWORD_SHA256;
+  const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
+  const want = Buffer.from(expected, 'hex');
+  return got.length === want.length && require('crypto').timingSafeEqual(got, want);
+}
+app.get('/api/webcontrol/developers', requirePhysicalOwner, async (req, res) => {
+  const list = await WebDeveloper.find({ guildId: GUILD_ID }).sort({ createdAt: 1 }).lean().catch(() => []);
+  res.json({ developers: (list || []).map((d) => ({ discordId: d.discordId, addedBy: d.addedBy || null, createdAt: d.createdAt || null })) });
+});
+app.post('/api/webcontrol/developers', rateLimit('wc-developers', 60000, 5), requirePhysicalOwner, async (req, res) => {
+  try {
+    if (!developerPasswordOk(req.body?.password)) return res.status(401).json({ error: 'Invalid owner password.' });
+    const discordId = String(req.body?.discordId || '').trim();
+    if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Enter a valid Discord user ID.' });
+    const ownerId = await getGuildOwnerId().catch(() => null);
+    if (ownerId && discordId === ownerId) return res.status(400).json({ error: 'You are already the server owner.' });
+    await WebDeveloper.updateOne(
+      { guildId: GUILD_ID, discordId },
+      { $set: { guildId: GUILD_ID, discordId, addedBy: req.userId, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+      { upsert: true }
+    );
+    invalidateWebDeveloperCache();
+    await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, {}).catch(() => {});
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/webcontrol/developers/:discordId', rateLimit('wc-developers', 60000, 5), requirePhysicalOwner, async (req, res) => {
+  try {
+    if (!developerPasswordOk(req.body?.password)) return res.status(401).json({ error: 'Invalid owner password.' });
+    const discordId = String(req.params.discordId || '').trim();
+    if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Invalid Discord user ID.' });
+    await WebDeveloper.deleteOne({ guildId: GUILD_ID, discordId });
+    invalidateWebDeveloperCache();
+    await writeAudit(req.userId, 'webcontrol.developer.remove', 'web_developer', discordId, {}).catch(() => {});
+    res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
