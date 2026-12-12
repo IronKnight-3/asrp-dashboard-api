@@ -2932,7 +2932,12 @@ function dsInfractionContainer(doc, avatarUrl) {
   });
   const evidence = [...new Set([infractionEvidenceRef(doc), ...(Array.isArray(doc.evidenceUrls) ? doc.evidenceUrls : [])].filter(Boolean))].slice(0, 5);
   if (!evidence.length) return base;
-  return C.container(...base.components, C.separator(), C.mediaGallery(evidence.map((u) => ({ url: u, spoiler: true }))));
+  // Discord Staff evidence files are stored on the dashboard only (data
+  // URLs) and must never be posted to Discord — only external http(s)
+  // proof links go into the log/DM media gallery.
+  const webEvidence = evidence.filter((u) => /^https?:\/\//i.test(u));
+  if (!webEvidence.length) return C.container(...base.components, C.separator(), C.text('-# Evidence is attached to this case on the dashboard (not posted to Discord).'));
+  return C.container(...base.components, C.separator(), C.mediaGallery(webEvidence.map((u) => ({ url: u, spoiler: true }))));
 }
 async function nextDsInfractionCaseNumber() {
   // Bot parity: ONE guild-wide counter doc ({ guildId } only, unique index
@@ -3030,6 +3035,8 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
       const existing = await DiscordStaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'suspension', status: 'active' }).lean().catch(() => null);
       if (existing) return res.status(400).json({ error: `They're already suspended (Case #${existing.caseNumber}).` });
     }
+    const evUrls = Array.isArray(evidenceUrls) ? evidenceUrls.filter((u) => typeof u === 'string' && u.trim()).slice(0, 5) : [];
+    if (evUrls.reduce((a, u) => a + u.length, 0) > 12 * 1024 * 1024) return res.status(400).json({ error: 'Those evidence files are too large to store on the dashboard (Discord Staff evidence is never uploaded to Discord). Use smaller screenshots (2MB each) or paste external links.' });
     const caseNumber = await nextDsInfractionCaseNumber();
     const typeNumber = (await DiscordStaffInfraction.countDocuments({
       guildId: GUILD_ID, userId: String(staffId), type, status: { $ne: 'voided' },
@@ -3039,8 +3046,8 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
       guildId: GUILD_ID, division: 'discordstaff', caseNumber,
       userId: String(staffId), issuedById: req.userId, type, typeNumber, status: 'active',
       reason: String(reason).trim().slice(0, 2000), durationMs, endsAt, blacklisted: false,
-      evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls.filter((u) => typeof u === 'string' && u.trim()).slice(0, 5) : [],
-      evidenceRef: (Array.isArray(evidenceUrls) && evidenceUrls.find((u) => typeof u === 'string' && u.trim())) || null,
+      evidenceUrls: evUrls,
+      evidenceRef: evUrls[0] || null,
       source: 'dashboard', timestamp: now, createdAt: now,
     });
     const delivered = { announcement: false, dm: false };
