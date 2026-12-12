@@ -4128,23 +4128,18 @@ function cadDeploymentContainer(dep, emojiToken, pingRoles = []) {
   const unix = Math.floor(created.getTime() / 1000);
   const divLabel = CAD_DIVISION_LABELS[dep.division] || dep.division;
   const statusLabel = CAD_DEPLOYMENT_STATUS_LABELS[dep.status] || dep.status;
-  const fallbackEmoji = { le: '🚔', fd: '🚒', dot: '🚧' }[dep.division] || '🚨';
-  const emoji = emojiToken || fallbackEmoji;
+  // Server emoji only — never a unicode fallback in the heading.
+  const emoji = emojiToken || '';
   const active = dep.status === 'active';
-  const acked = Array.isArray(dep.acknowledgedBy) ? dep.acknowledgedBy : [];
-  const ackLine = acked.length
-    ? acked.slice(0, 12).map((a) => a.callsign ? `${a.callsign} · ${a.name || ''}`.trim() : `<@${a.discordId}>`).join('\n') + (acked.length > 12 ? `\n…and ${acked.length - 12} more` : '')
-    : '*Nobody has responded yet.*';
   const body = [
     `**Issued by**\n<@${dep.issuedById}>${dep.issuedByCallsign ? ` (${dep.issuedByCallsign})` : ''}`,
     dep.location ? `**Location**\n${String(dep.location).slice(0, 1024)}` : null,
     dep.details ? `**Details**\n> ${String(dep.details).slice(0, 1024).split('\n').join('\n> ')}` : null,
     Number(dep.requestedCount) > 0 ? `**Units requested:** ${dep.requestedCount}` : null,
-    `**Responding (${acked.length})**\n${ackLine}`,
   ].filter(Boolean).join('\n\n');
   const ccLine = (pingRoles || []).filter((r) => /^\d{17,20}$/.test(String(r))).map((r) => `<@&${r}>`).join(' ');
   const cont = C.container(
-    C.text(`## ${emoji} ${active ? 'DEPLOYMENT' : 'DEPLOYMENT — STOOD DOWN'} — ${String(dep.title || 'Deployment').slice(0, 200)}`),
+    C.text(`## ${emoji ? `${emoji} ` : ''}${active ? 'DEPLOYMENT' : 'DEPLOYMENT — STOOD DOWN'} — ${String(dep.title || 'Deployment').slice(0, 200)}`),
     ...(ccLine ? [C.text(`-# CC: ${ccLine}`)] : []),
     C.text(`-# ${divLabel} · ${statusLabel} · issued <t:${unix}:R>`),
     C.separator(),
@@ -4152,7 +4147,6 @@ function cadDeploymentContainer(dep, emojiToken, pingRoles = []) {
     C.separator(false),
     C.text(`-# AKSRP CAD Deployment · <t:${unix}:F>`),
   );
-  cont.accent_color = active ? (CAD_DEPLOYMENT_COLORS[dep.division] || 0x2563eb) : 0x6b7280;
   return cont;
 }
 // Bodycam storage channel: DB override (set in CAD Admin, stored on the
@@ -4667,24 +4661,9 @@ app.get('/api/cad/deployments', requireMember(), async (req, res) => {
     for (const dep of rows) {
       if (!permsCache[dep.division]) permsCache[dep.division] = await cadUserPermissions(req, dep.division);
       const p = permsCache[dep.division];
-      out.push({ ...dep, canManage: p.manageDeployments || dep.issuedById === req.userId, ackedByMe: (dep.acknowledgedBy || []).some((a) => a.discordId === req.userId) });
+      out.push({ ...dep, canManage: p.manageDeployments || dep.issuedById === req.userId });
     }
     res.json({ deployments: out });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-app.post('/api/cad/deployments/:id/acknowledge', requireMember(), cadAuth, async (req, res) => {
-  try {
-    const dep = await CadDeployment.findOne({ _id: req.params.id, guildId: GUILD_ID });
-    if (!dep) return res.status(404).json({ error: 'Deployment not found' });
-    const ch = req.cadChar;
-    if (ch.division !== dep.division) return res.status(403).json({ error: "This deployment is for another team — acknowledge it from that team's MDT." });
-    if (dep.status !== 'active') return res.status(400).json({ error: 'This deployment is no longer active.' });
-    const acks = Array.isArray(dep.acknowledgedBy) ? dep.acknowledgedBy : [];
-    if (!acks.some((a) => String(a.characterId) === String(ch._id))) {
-      acks.push({ characterId: String(ch._id), callsign: ch.callsign, name: ch.name, discordId: req.userId, at: new Date() });
-    }
-    await CadDeployment.updateOne({ _id: dep._id }, { $set: { acknowledgedBy: acks, updatedAt: new Date() } });
-    res.json({ success: true, deployment: await CadDeployment.findById(dep._id).lean() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.patch('/api/cad/deployments/:id', requireMember(), async (req, res) => {
