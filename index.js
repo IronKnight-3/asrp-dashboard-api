@@ -412,7 +412,7 @@ app.get('/api/me/preferences', async (req, res) => {
   const role = await getUserRole(discordId);
   if (!role && !(await getIsMember(discordId))) return res.status(403).json({ error: 'Not a member' });
   const pref = await UserPreference.findOne({ discordId }).lean().catch(() => null);
-  res.json(pref || { discordId, timezone: null, preferredName: '', afkDefault: '', activeStart: 10, activeEnd: 22 });
+  res.json(pref || { discordId, timezone: null, preferredName: '', afkDefault: '', activeStart: 10, activeEnd: 22, dmOnOutcome: true, dmShiftReminders: true, loaTemplate: '', sessionNoteTemplate: '' });
 });
 
 app.put('/api/me/preferences', async (req, res) => {
@@ -420,7 +420,7 @@ app.put('/api/me/preferences', async (req, res) => {
   if (!discordId) return res.status(401).json({ error: 'No token' });
   const role = await getUserRole(discordId);
   if (!role && !(await getIsMember(discordId))) return res.status(403).json({ error: 'Not a member' });
-  const { timezone, preferredName, afkDefault, activeStart, activeEnd } = req.body || {};
+  const { timezone, preferredName, afkDefault, activeStart, activeEnd, dmOnOutcome, dmShiftReminders, loaTemplate, sessionNoteTemplate } = req.body || {};
   const update = { updatedAt: new Date() };
   const du = await fetchDiscordUserById(discordId).catch(() => null);
   if (du?.username) update.discordUsername = du.username;
@@ -437,6 +437,11 @@ app.put('/api/me/preferences', async (req, res) => {
   const clampHour = (v, min, max, def) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def; };
   if (activeStart !== undefined) update.activeStart = clampHour(activeStart, 0, 23, 10);
   if (activeEnd !== undefined) update.activeEnd = clampHour(activeEnd, 1, 24, 22);
+  // Bot/account DM preferences + quick-insert templates (Personal Settings)
+  if (dmOnOutcome !== undefined) update.dmOnOutcome = dmOnOutcome === true;
+  if (dmShiftReminders !== undefined) update.dmShiftReminders = dmShiftReminders === true;
+  if (loaTemplate !== undefined) update.loaTemplate = String(loaTemplate).slice(0, 500);
+  if (sessionNoteTemplate !== undefined) update.sessionNoteTemplate = String(sessionNoteTemplate).slice(0, 500);
   const pref = await UserPreference.findOneAndUpdate({ discordId }, { $set: update }, { upsert: true, new: true }).lean();
   res.json(pref);
 });
@@ -2676,7 +2681,9 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
     const dmParts = [C.text(dmLines.join('\n'))];
     const appealsUrl = sitePageUrl('/appeals');
     if (appealsUrl) dmParts.push(C.actionRow(C.button({ label: isReport ? 'View my reports' : 'View my appeals', style: C.BTN_STYLE.LINK, url: appealsUrl })));
-    await sendDM(appeal.discordId, { components: [C.container(...dmParts)] }).catch(() => {});
+    // Respect the appellant/reporter's DM preference (Personal Settings)
+    const _dmPref = await UserPreference.findOne({ discordId: appeal.discordId }).lean().catch(() => null);
+    if (_dmPref?.dmOnOutcome !== false) await sendDM(appeal.discordId, { components: [C.container(...dmParts)] }).catch(() => {});
 
     await writeAudit(req.userId, 'appeal.review', 'appeal', String(appeal._id), { status, type: appeal.type, effects });
     res.json({ success: true, appeal, effects });
