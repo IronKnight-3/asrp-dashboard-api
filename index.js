@@ -2326,6 +2326,7 @@ app.post('/api/appeals', async (req, res) => {
     if (why.length < 10) return res.status(400).json({ error: type === 'other' ? 'Please describe what happened (at least 10 characters).' : 'Please tell us why you were banned (at least 10 characters).' });
     if (why.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
     if (type !== 'other' && wouldDo.length < 10) return res.status(400).json({ error: 'Please tell us what you would do if somebody else did the same (at least 10 characters).' });
+    if (type === 'other' && String(reportedUser || '').trim().length < 2) return res.status(400).json({ error: 'Please tell us who you are reporting — their Discord username or user ID.' });
     if (wouldDo.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
     const when = String(bannedWhen || '').trim().slice(0, 100) || null;
     const extra = String(statement || '').trim().slice(0, 4000);
