@@ -1837,6 +1837,11 @@ app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
         raidMode: doc?.raidMode || { active: false },
         applications: doc?.applications || { enabled: true, disabledTypes: [] },
       },
+      bot: {
+        version: doc?.botVersion || null,
+        startedAt: doc?.botStartedAt || null,
+        heartbeatAt: doc?.botHeartbeatAt || null,
+      },
       systems: BOT_CONTROL_SYSTEMS,
       commands: BOT_COMMAND_NAMES,
       ticketTypes: TICKET_TYPE_KEYS,
@@ -3906,6 +3911,9 @@ app.post('/api/discord-staff/ban-requests/:caseId/decide', requireDiscordStaff, 
 // least-busy available unit. ER:LC emergency calls sync in by polling
 // /v2/server?EmergencyCalls=true (event webhook replaces this later).
 const CadCharacter = mongoose.model('CadCharacter', new mongoose.Schema({}, { strict: false }));
+// Per-user CAD memory (last board + character signed into), so the CAD
+// page reopens where the user left off. PIN is still required each login.
+const CadPreference = mongoose.model('CadPreference', new mongoose.Schema({}, { strict: false }));
 const CadCall = mongoose.model('CadCall', new mongoose.Schema({}, { strict: false }));
 let _cadStaleSweepRunning = false;
 const CAD_DIVISIONS = ['le', 'fd', 'dot', 'civ'];
@@ -4317,7 +4325,31 @@ app.get('/api/cad/access', requireMember(), async (req, res) => {
     const p = await cadUserPermissions(req, d);
     myPermissions[d] = { readReports: p.readReports, viewBodycam: p.viewBodycam || await cadCanViewBodycam(req, d), manageDeployments: p.manageDeployments };
   }
-  res.json({ configured: true, hasAccess: mgmt || Object.values(divisionAccess).some(Boolean) || headOf.length > 0 || dispatchOf.length > 0, isMgmt: mgmt, divisionAccess, headOf, dispatchOf, heads: headsMap, characters: chars.map(cadPublicChar), myPermissions });
+  const prefs = await CadPreference.findOne({ guildId: GUILD_ID, discordId: req.userId }).lean().catch(() => null);
+  const charIds = new Set(chars.map((c) => String(c._id)));
+  res.json({ configured: true, hasAccess: mgmt || Object.values(divisionAccess).some(Boolean) || headOf.length > 0 || dispatchOf.length > 0, isMgmt: mgmt, divisionAccess, headOf, dispatchOf, heads: headsMap, characters: chars.map(cadPublicChar), myPermissions, lastBoard: prefs?.lastBoard || null, lastCharacterId: prefs?.lastCharacterId && charIds.has(String(prefs.lastCharacterId)) ? String(prefs.lastCharacterId) : null });
+});
+app.patch('/api/cad/me/preferences', requireMember(), async (req, res) => {
+  try {
+    const { lastBoard, lastCharacterId } = req.body || {};
+    const $set = { updatedAt: new Date() };
+    if (lastBoard !== undefined) {
+      if (lastBoard !== null && !CAD_DIVISIONS.includes(lastBoard)) return res.status(400).json({ error: 'Invalid board.' });
+      $set.lastBoard = lastBoard;
+    }
+    if (lastCharacterId !== undefined) {
+      if (lastCharacterId !== null) {
+        const mine = await CadCharacter.findOne({ _id: lastCharacterId, guildId: GUILD_ID, discordId: req.userId }).select('_id').lean().catch(() => null);
+        if (mine) $set.lastCharacterId = String(lastCharacterId);
+      } else $set.lastCharacterId = null;
+    }
+    await CadPreference.updateOne(
+      { guildId: GUILD_ID, discordId: req.userId },
+      { $set, $setOnInsert: { guildId: GUILD_ID, discordId: req.userId } },
+      { upsert: true }
+    );
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/codes', requireMember(), async (req, res) => {
   res.json({ codes: CAD_CODES, callTypes: CAD_CALL_TYPES, divisions: CAD_DIVISION_LABELS, statuses: CAD_STATUS_LABELS });
@@ -9022,6 +9054,37 @@ app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, r
       erlcPunishments: erlcPunishments.map(p => ({ _id: p._id, type: p.type || 'punishment', status: p.status || null, reason: String(p.reason || '').slice(0, 200) || null, punishmentId: p.punishmentId || null, createdAt: p.createdAt || p.timestamp || null })),
       handledTickets: handledTickets.map(slimTicket),
     });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// Chronological merge of every dossier source into one timeline
+// (newest first) — infractions, mod cases, tickets opened/handled,
+// appeals, LOAs and shifts.
+app.get('/api/management/dossier/:id/timeline', requireRole(DOSSIER_ROLES), async (req, res) => {
+  try {
+    const id = String(req.params.id || '');
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Invalid Discord ID.' });
+    const [staffInfr, dsInfr, modCases, tickets, handled, appeals, loas, shifts] = await Promise.all([
+      StaffInfraction.find({ guildId: GUILD_ID, userId: id }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []),
+      DiscordStaffInfraction.find({ guildId: GUILD_ID, userId: id }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []),
+      ModCase.find({ guildId: GUILD_ID, $or: [{ userId: id }, { discordId: id }] }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []),
+      Ticket.find({ guildId: GUILD_ID, openerId: id }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []),
+      Ticket.find({ guildId: GUILD_ID, $or: [{ claimedBy: id }, { closedBy: id }] }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []),
+      Appeal.find({ guildId: GUILD_ID, discordId: id }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []),
+      LeaveOfAbsence.find({ guildId: GUILD_ID, discordId: id }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, discordId: id }).sort({ startedAt: -1 }).limit(20).lean().catch(() => []),
+    ]);
+    const ev = (kind, at, title, detail) => ({ kind, at: at || null, title: title || '', detail: detail || null });
+    const events = [
+      ...staffInfr.map(i => ev('Staff infraction', i.timestamp || i.createdAt, i.type || i.infractionType || 'Infraction', String(i.reason || i.description || '').slice(0, 200) || null)),
+      ...dsInfr.map(i => ev('Discord infraction', i.timestamp || i.createdAt, i.type || i.infractionType || 'Infraction', String(i.reason || i.description || '').slice(0, 200) || null)),
+      ...modCases.map(c => ev('Mod case', c.timestamp || c.createdAt, c.action || c.type || 'Case', String(c.reason || '').slice(0, 200) || null)),
+      ...tickets.map(t => ev('Ticket opened', t.createdAt, `#${t.ticketNumber ?? '—'} ${t.typeKey || t.type || 'ticket'}`, t.status || null)),
+      ...handled.map(t => ev('Ticket handled', t.closedAt || t.createdAt, `#${t.ticketNumber ?? '—'} ${t.typeKey || t.type || 'ticket'}`, t.status || null)),
+      ...appeals.map(a => ev('Appeal', a.createdAt, a.type || 'Appeal', a.status || (a.reason ? String(a.reason).slice(0, 120) : null))),
+      ...loas.map(l => ev('LOA', l.createdAt || l.startsAt, l.status || 'LOA', `${l.startsAt ? new Date(l.startsAt).toISOString().slice(0, 10) : '?'} → ${l.endsAt ? new Date(l.endsAt).toISOString().slice(0, 10) : '?'}`)),
+      ...shifts.map(s => ev('Shift', s.startedAt, 'Shift', s.durationMs ? `${Math.round(s.durationMs / 3600e3 * 10) / 10}h` : (s.status || null))),
+    ].filter(e => e.at).sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, 100);
+    res.json({ events });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // ─── Giveaways: website connection to the bot's giveaway system ───
