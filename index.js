@@ -3100,6 +3100,7 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
 const DS_LOG_CHANNEL_ID = process.env.DISCORD_STAFF_LOG_CHANNEL_ID || '1488880095358881963';
 const DiscordStaffInfraction = mongoose.model('DiscordStaffInfraction', new mongoose.Schema({}, { strict: false }));
 const DiscordStaffPromotion = mongoose.model('DiscordStaffPromotion', new mongoose.Schema({}, { strict: false }));
+const DsInfractionCounter = mongoose.model('DsInfractionCounter', new mongoose.Schema({}, { strict: false })); // own DC- sequence for Discord Staff cases
 // DS_DIVISION_ROLE_IDS is defined with the Discord Staff rank ladder
 // near DISCORD_STAFF_ROLE_ID above (team role + full Manager→Helper ladder).
 
@@ -3124,6 +3125,7 @@ async function requireBanRequestReviewer(req, res, next) {
 function dsInfractionContainer(doc, avatarUrl) {
   const base = buildInfractionAnnouncement(doc, avatarUrl, { top: null, bottom: null }, {
     heading: 'Discord Staff Infraction',
+    casePrefix: 'DC',
     teamLabel: 'Discord Staff Team',
     investigationText: '> Your Discord Staff permissions are suspended while this investigation is active. A Discord Staff high rank will contact you about the case.',
   });
@@ -3136,15 +3138,27 @@ function dsInfractionContainer(doc, avatarUrl) {
   if (!webEvidence.length) return C.container(...base.components, C.separator(), C.text('-# Evidence is attached to this case on the dashboard (not posted to Discord).'));
   return C.container(...base.components, C.separator(), C.mediaGallery(webEvidence.map((u) => ({ url: u, spoiler: true }))));
 }
+const dsCaseLabel = (n) => `DC-${n}`;
 async function nextDsInfractionCaseNumber() {
-  // Bot parity: ONE guild-wide counter doc ({ guildId } only, unique index
-  // on guildId) numbers staff AND Discord Staff infractions in the same
-  // sequence. Filtering by division here matches no doc → upsert tries to
-  // insert a second guildId doc → E11000 duplicate key.
-  const counter = await InfractionCounter.findOneAndUpdate(
-    { guildId: GUILD_ID }, { $inc: { seq: 1 } }, { upsert: true, new: true },
-  );
-  return counter.seq;
+  // Discord Staff cases use their OWN sequence (DC-1, DC-2, …), separate
+  // from the guild-wide staff infraction counter. First run renumbers the
+  // existing Discord Staff cases to a clean 1..N in creation order (they
+  // previously shared the staff sequence) and seeds the DC counter at N.
+  let counter = await DsInfractionCounter.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+  if (!counter) {
+    const docs = await DiscordStaffInfraction.find({ guildId: GUILD_ID }).sort({ createdAt: 1, _id: 1 }).select('_id caseNumber').lean().catch(() => []);
+    for (let i = 0; i < docs.length; i++) {
+      if (docs[i].caseNumber !== i + 1) await DiscordStaffInfraction.updateOne({ _id: docs[i]._id }, { $set: { caseNumber: i + 1 } }).catch(() => {});
+    }
+    try { counter = await DsInfractionCounter.create({ guildId: GUILD_ID, seq: docs.length }); }
+    catch { counter = await DsInfractionCounter.findOne({ guildId: GUILD_ID }).lean().catch(() => null); }
+    if (!counter) { // fallback: never block infractions on counter trouble
+      const c = await InfractionCounter.findOneAndUpdate({ guildId: GUILD_ID }, { $inc: { seq: 1 } }, { upsert: true, new: true });
+      return c.seq;
+    }
+  }
+  const updated = await DsInfractionCounter.findOneAndUpdate({ guildId: GUILD_ID }, { $inc: { seq: 1 } }, { new: true });
+  return updated.seq;
 }
 async function dsRestoreStrippedRoles(doc) {
   if (!Array.isArray(doc.savedRoleIds) || !doc.savedRoleIds.length) return false;
@@ -3158,7 +3172,7 @@ async function dsRestoreStrippedRoles(doc) {
     return false;
   }
   for (const roleId of doc.savedRoleIds) {
-    await addRole(doc.userId, roleId, `Discord Staff ${doc.type} ended — Case #${doc.caseNumber}`).catch(() => {});
+    await addRole(doc.userId, roleId, `Discord Staff ${doc.type} ended — Case ${dsCaseLabel(doc.caseNumber)}`).catch(() => {});
   }
   return true;
 }
@@ -3226,11 +3240,11 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
     // suspension per member at a time.
     if (type === 'investigation') {
       const existing = await DiscordStaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'investigation', status: 'active' }).lean().catch(() => null);
-      if (existing) return res.status(400).json({ error: `They're already under investigation (Case #${existing.caseNumber}).` });
+      if (existing) return res.status(400).json({ error: `They're already under investigation (Case ${dsCaseLabel(existing.caseNumber)}).` });
     }
     if (type === 'suspension') {
       const existing = await DiscordStaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'suspension', status: 'active' }).lean().catch(() => null);
-      if (existing) return res.status(400).json({ error: `They're already suspended (Case #${existing.caseNumber}).` });
+      if (existing) return res.status(400).json({ error: `They're already suspended (Case ${dsCaseLabel(existing.caseNumber)}).` });
     }
     const evUrls = Array.isArray(evidenceUrls) ? evidenceUrls.filter((u) => typeof u === 'string' && u.trim()).slice(0, 5) : [];
     if (evUrls.reduce((a, u) => a + u.length, 0) > 12 * 1024 * 1024) return res.status(400).json({ error: 'Those evidence files are too large to store on the dashboard (Discord Staff evidence is never uploaded to Discord). Use smaller screenshots (2MB each) or paste external links.' });
@@ -5138,6 +5152,7 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners, opts = {}) {
     active: 'Active Infraction', completed: 'Suspension Completed', lifted: 'Infraction Lifted', voided: 'Infraction Voided',
   }[doc.status] || 'Infraction Status';
   const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
+  const caseIdText = opts.casePrefix ? `${opts.casePrefix}-${doc.caseNumber}` : `#${doc.caseNumber}`;
   const lines = [
     `## ${opts.heading || 'Staff Infraction'}${voided ? ' — VOIDED' : ''}`,
     voided
@@ -5152,7 +5167,7 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners, opts = {}) {
     `> **Issued by:** <@${doc.issuedById}>`,
     `> **Type:** ${label}`,
     ...(['warning', 'strike'].includes(doc.type) ? [`> **Infraction:** ${infractionNumberLabel(doc.type, doc.typeNumber)}`] : []),
-    `> **Case ID:** #${doc.caseNumber}`,
+    `> **Case ID:** ${caseIdText}`,
     `> **Reason:** ${doc.reason}`,
   ];
   if (doc.type === 'suspension' && doc.endsAt) lines.push(`> **Suspension ends:** <t:${infractionUnix(doc.endsAt)}:F> (<t:${infractionUnix(doc.endsAt)}:R>)`);
@@ -5161,7 +5176,7 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners, opts = {}) {
   if (doc.type === 'demotion') lines.push(`> **Old rank:** ${doc.oldRankId ? `<@&${doc.oldRankId}>` : doc.oldRankName || 'None'}`, `> **New rank:** ${doc.newRankId ? `<@&${doc.newRankId}>` : doc.newRankName || 'None'}`);
   if (doc.type === 'investigation') lines.push('', `> **Investigator:** <@${doc.issuedById}>`, opts.investigationText || '> Your staff permissions are suspended while this investigation is active. Please use the automatically opened ticket to discuss the case.');
   if (voided) lines.push('', `> **Voided by:** <@${doc.endedById}>${doc.endReason ? `\n> **Void reason:** ${doc.endReason}` : ''}`);
-  const caseButton = C.button({ customId: `infraction_case_${doc.caseNumber}`, label: `Case ID: #${doc.caseNumber}`, style: C.BTN_STYLE.SECONDARY, disabled: true });
+  const caseButton = C.button({ customId: `infraction_case_${doc.caseNumber}`, label: `Case ID: ${caseIdText}`, style: C.BTN_STYLE.SECONDARY, disabled: true });
   const statusButton = C.button({ customId: `infraction_status_${doc.caseNumber}`, label: statusLabel, style: voided ? C.BTN_STYLE.DANGER : doc.status === 'completed' ? C.BTN_STYLE.SUCCESS : C.BTN_STYLE.SECONDARY, disabled: true });
   const parts = [];
   if (_b.top) parts.push(C.mediaGallery([_b.top]), C.separator());
