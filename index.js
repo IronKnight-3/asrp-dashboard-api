@@ -4627,9 +4627,11 @@ app.post('/api/cad/deployments', requireMember(), async (req, res) => {
     const container = cadDeploymentContainer(draft, emoji);
     let msg = null;
     try {
+      // Components V2 forbids the legacy `content` field (Discord 50035) —
+      // role pings go in a top-level TextDisplay above the container.
+      const pingLine = pingRoles.length ? C.text(pingRoles.map((r) => `<@&${r}>`).join(' ')) : null;
       msg = await discordRest('POST', `/channels/${channelId}/messages`, {
-        content: pingRoles.length ? pingRoles.map((r) => `<@&${r}>`).join(' ') : undefined,
-        components: [container],
+        components: pingLine ? [pingLine, container] : [container],
         flags: C.FLAGS_COMPONENTS_V2,
         allowed_mentions: { roles: pingRoles, parse: [] },
       });

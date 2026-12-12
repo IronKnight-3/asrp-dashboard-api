@@ -1,4 +1,4 @@
-const { FLAGS_COMPONENTS_V2 } = require('./components');
+const { FLAGS_COMPONENTS_V2, text: textDisplay } = require('./components');
 
 const API = 'https://discord.com/api/v10';
 
@@ -16,9 +16,13 @@ let _lastDiscordError = null;
 function getLastDiscordError() { return _lastDiscordError; }
 
 async function sendChannelMessage(channelId, { components, content = '', mentionRoles = [], mentionUsers = [], files = [] }) {
+  // Components V2 forbids legacy fields (content/embeds) — Discord 50035.
+  // Any plain content becomes a top-level TextDisplay above the components
+  // (role/user pings in it still work via allowed_mentions).
+  const comps = [...(components || [])];
+  if (content) comps.unshift(textDisplay(content));
   const body = {
-    content,
-    components,
+    components: comps,
     flags: FLAGS_COMPONENTS_V2,
     allowed_mentions: { roles: mentionRoles, users: mentionUsers },
   };
@@ -51,9 +55,10 @@ async function sendChannelMessage(channelId, { components, content = '', mention
 // Edit an existing message. Do NOT pass flags — the message already carries
 // FLAGS_COMPONENTS_V2 from creation; re-setting it on PATCH is rejected by Discord.
 async function editChannelMessage(channelId, messageId, { components, content = '', mentionRoles = [], mentionUsers = [] }) {
+  const comps = [...(components || [])];
+  if (content) comps.unshift(textDisplay(content));
   const body = {
-    content,
-    components,
+    components: comps,
     allowed_mentions: { roles: mentionRoles, users: mentionUsers },
   };
   const res = await fetch(`${API}/channels/${channelId}/messages/${messageId}`, {
