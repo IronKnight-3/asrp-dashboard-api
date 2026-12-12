@@ -1788,6 +1788,43 @@ app.post('/api/admin/discord/announce', requireRole(['ownership']), async (req, 
 // Build a Components V2 message payload from the dashboard component
 // tree (Discohook-style): text / container / section / gallery / file /
 // separator / row(+buttons). Validates Discord's V2 limits.
+function dcIsSnow(v) { const t = String(v || ''); return t.length >= 17 && t.length <= 20 && [...t].every((c) => c >= '0' && c <= '9'); }
+function dcButton(b) {
+  const u = String(b?.url || '');
+  const hasUrl = u.toLowerCase().startsWith('http://') || u.toLowerCase().startsWith('https://');
+  const st = [1, 2, 3, 4].includes(parseInt(b?.style, 10)) ? parseInt(b?.style, 10) : 2;
+  const out = { type: 2, style: hasUrl ? 5 : st, label: String(b?.label || 'Button').slice(0, 80) };
+  if (hasUrl) out.url = u.slice(0, 512);
+  else out.custom_id = String(b?.customId || '').slice(0, 100) || ('v2btn_' + Math.random().toString(36).slice(2, 10));
+  return out;
+}
+function dcSelect(s) {
+  const typeMap = { string: 3, user: 5, role: 6, mentionable: 7, channel: 8 };
+  const type = typeMap[s?.selectType] || 3;
+  const out = { type, custom_id: String(s?.customId || '').slice(0, 100) || ('v2sel_' + Math.random().toString(36).slice(2, 10)) };
+  const ph = String(s?.placeholder || '').slice(0, 150); if (ph) out.placeholder = ph;
+  let minV = parseInt(s?.minValues, 10); if (!Number.isInteger(minV) || minV < 0) minV = 1;
+  let maxV = parseInt(s?.maxValues, 10); if (!Number.isInteger(maxV) || maxV < 1) maxV = 1;
+  minV = Math.min(25, minV); maxV = Math.max(minV, Math.min(25, maxV));
+  out.min_values = minV; out.max_values = maxV;
+  if (s?.disabled === true) out.disabled = true;
+  if (type === 3) {
+    const opts = (Array.isArray(s.options) ? s.options : []).slice(0, 25)
+      .map((o) => { const label = String(o?.label || '').slice(0, 100); const value = String(o?.value || label).slice(0, 100); if (!label || !value) return null; const oo = { label, value }; const d = String(o?.description || '').slice(0, 100); if (d) oo.description = d; if (o?.default === true) oo.default = true; return oo; })
+      .filter(Boolean);
+    if (!opts.length) throw new Error('String select menus need at least one option with a label.');
+    out.options = opts;
+  } else if (type === 8) {
+    const allowed = [0, 2, 4, 5, 13, 15];
+    const cts = [...new Set((Array.isArray(s.channelTypes) ? s.channelTypes : []).map(Number).filter((n) => allowed.includes(n)))];
+    out.channel_types = cts.length ? cts : [0, 5, 2];
+    if (dcIsSnow(s?.defaultChannelId)) out.default_values = [{ id: String(s.defaultChannelId), type: 'channel' }];
+  } else {
+    const did = String(type === 5 ? (s?.defaultUserId || '') : (s?.defaultRoleId || ''));
+    if (dcIsSnow(did)) out.default_values = [{ id: did, type: type === 5 ? 'user' : 'role' }];
+  }
+  return out;
+}
 function buildV2Message(nodes, content) {
   let total = 0;
   const urlOk = (v) => /^https?:\/\//i.test(String(v || ''));
@@ -1809,6 +1846,7 @@ function buildV2Message(nodes, content) {
         return items.length ? { type: 12, items } : null;
       }
       case 'file': return urlOk(n.url) ? { type: 15, file: { url: String(n.url).slice(0, 512) }, ...(n.spoiler ? { spoiler: true } : {}) } : null;
+      case 'select': return { type: 1, components: [dcSelect(n)] };
       case 'row': {
         const comps = (Array.isArray(n.buttons) ? n.buttons : []).slice(0, 5).map(button);
         return comps.length ? { type: 1, components: comps } : null;
@@ -1839,7 +1877,7 @@ function buildV2Message(nodes, content) {
   const components = [];
   if (String(content || '').trim()) components.push({ type: 10, content: text(content) });
   for (const n of (Array.isArray(nodes) ? nodes : []).slice(0, 40)) { const built = node(n, false); if (built) components.push(built); }
-  const countAll = (o) => { let c = 0; if (Array.isArray(o)) o.forEach((x) => { c += countAll(x); }); else if (o && typeof o === 'object') { if ([1, 2, 9, 10, 12, 13, 14, 15, 17].includes(o.type)) c++; Object.values(o).forEach((v) => { c += countAll(v); }); } return c; };
+  const countAll = (o) => { let c = 0; if (Array.isArray(o)) o.forEach((x) => { c += countAll(x); }); else if (o && typeof o === 'object') { if ([1, 2, 3, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 17].includes(o.type)) c++; Object.values(o).forEach((v) => { c += countAll(v); }); } return c; };
   if (countAll(components) > 40) throw new Error('Too many components — Discord allows 40 per message, counting nested ones. Remove some inside containers/sections.');
   if (total > 4000) throw new Error('Text is too long — Discord allows 4000 characters across all text displays in a V2 message.');
   if (!components.length) throw new Error('Add at least one component with content first.');
@@ -1857,39 +1895,41 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
     const channelId = String(req.body?.channelId || '');
     if (!/^\d{17,20}$/.test(channelId)) return res.status(400).json({ error: 'Pick a channel first.' });
     const content = String(req.body?.content || '').slice(0, 2000);
-    const raw = req.body?.embed || {};
     const str = (v, n) => String(v ?? '').slice(0, n);
-    const urlOk = (v) => /^https?:\/\//i.test(String(v || ''));
-    const embed = {};
-    const title = str(raw.title, 256); if (title) embed.title = title;
-    const description = str(raw.description, 4096); if (description) embed.description = description;
-    if (raw.url && urlOk(raw.url)) embed.url = str(raw.url, 512);
-    const colorHex = String(raw.color || '').trim().replace(/^#/, '');
-    if (/^[0-9a-fA-F]{6}$/.test(colorHex)) embed.color = parseInt(colorHex, 16);
-    if (String(raw.authorName || '').trim()) {
-      embed.author = { name: str(raw.authorName, 256) };
-      if (raw.authorUrl && urlOk(raw.authorUrl)) embed.author.url = str(raw.authorUrl, 512);
-      if (raw.authorIconUrl && urlOk(raw.authorIconUrl)) embed.author.icon_url = str(raw.authorIconUrl, 512);
+    const urlOk = (v) => { const t = String(v || '').toLowerCase(); return t.startsWith('http://') || t.startsWith('https://'); };
+    function buildOneEmbed(raw) {
+      const embed = {};
+      const title = str(raw.title, 256); if (title) embed.title = title;
+      const description = str(raw.description, 4096); if (description) embed.description = description;
+      if (raw.url && urlOk(raw.url)) embed.url = str(raw.url, 512);
+      const colorHex = String(raw.color || '').trim().replace(/^#/, '');
+      if (/^[0-9a-fA-F]{6}$/.test(colorHex)) embed.color = parseInt(colorHex, 16);
+      if (String(raw.authorName || '').trim()) {
+        embed.author = { name: str(raw.authorName, 256) };
+        if (raw.authorUrl && urlOk(raw.authorUrl)) embed.author.url = str(raw.authorUrl, 512);
+        if (raw.authorIconUrl && urlOk(raw.authorIconUrl)) embed.author.icon_url = str(raw.authorIconUrl, 512);
+      }
+      if (raw.thumbnailUrl && urlOk(raw.thumbnailUrl)) embed.thumbnail = { url: str(raw.thumbnailUrl, 512) };
+      if (raw.imageUrl && urlOk(raw.imageUrl)) embed.image = { url: str(raw.imageUrl, 512) };
+      if (String(raw.footerText || '').trim()) {
+        embed.footer = { text: str(raw.footerText, 2048) };
+        if (raw.footerIconUrl && urlOk(raw.footerIconUrl)) embed.footer.icon_url = str(raw.footerIconUrl, 512);
+      }
+      if (raw.timestamp === true) embed.timestamp = new Date().toISOString();
+      if (Array.isArray(raw.fields)) {
+        embed.fields = raw.fields.slice(0, 25)
+          .map((f) => ({ name: str(f?.name, 256), value: str(f?.value, 1024), inline: f?.inline === true }))
+          .filter((f) => f.name.trim() && f.value.trim());
+        if (!embed.fields.length) delete embed.fields;
+      }
+      return embed;
     }
-    if (raw.thumbnailUrl && urlOk(raw.thumbnailUrl)) embed.thumbnail = { url: str(raw.thumbnailUrl, 512) };
-    if (raw.imageUrl && urlOk(raw.imageUrl)) embed.image = { url: str(raw.imageUrl, 512) };
-    if (String(raw.footerText || '').trim()) {
-      embed.footer = { text: str(raw.footerText, 2048) };
-      if (raw.footerIconUrl && urlOk(raw.footerIconUrl)) embed.footer.icon_url = str(raw.footerIconUrl, 512);
-    }
-    if (raw.timestamp === true) embed.timestamp = new Date().toISOString();
-    if (Array.isArray(raw.fields)) {
-      embed.fields = raw.fields.slice(0, 25)
-        .map((f) => ({ name: str(f?.name, 256), value: str(f?.value, 1024), inline: f?.inline === true }))
-        .filter((f) => f.name.trim() && f.value.trim());
-      if (!embed.fields.length) delete embed.fields;
-    }
-    const totalChars = content.length
-      + (embed.title?.length || 0) + (embed.description?.length || 0)
-      + (embed.author?.name?.length || 0) + (embed.footer?.text?.length || 0)
-      + (embed.fields || []).reduce((a, f) => a + f.name.length + f.value.length, 0);
-    if (totalChars > 6000) return res.status(400).json({ error: 'Embed is too large — Discord allows 6000 characters total (including message content).' });
-    if (!Object.keys(embed).length && !content) return res.status(400).json({ error: 'Add some embed content first.' });
+    const rawList = Array.isArray(req.body?.embeds) && req.body.embeds.length ? req.body.embeds : [req.body?.embed || {}];
+    const embeds = rawList.slice(0, 10).map((r) => buildOneEmbed(r || {})).filter((e) => Object.keys(e).length);
+    const embed = embeds[0] || {};
+    const totalChars = content.length + embeds.reduce((a, e) => a + (e.title?.length || 0) + (e.description?.length || 0) + (e.author?.name?.length || 0) + (e.footer?.text?.length || 0) + (e.fields || []).reduce((x, f) => x + f.name.length + f.value.length, 0), 0);
+    if (totalChars > 6000) return res.status(400).json({ error: 'Embeds are too large — Discord allows 6000 characters total (including message content).' });
+    if (!embeds.length && !content && !(Array.isArray(req.body?.components) && req.body.components.length)) return res.status(400).json({ error: 'Add some embed content first.' });
     const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
     if (!ch) return res.status(404).json({ error: 'Channel not found — the bot may not have access to it. Check the bot role can view + send messages there.' });
     if (![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel type cannot receive embeds — pick a text or announcement channel.' });
@@ -1926,10 +1966,22 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
         components.push(container);
         sent = await discordRest('POST', `/channels/${channelId}/messages`, { flags: 32768, components, allowed_mentions: { parse: [] } });
       } else {
-        sent = await discordRest('POST', `/channels/${channelId}/messages`, { content: content || undefined, embeds: [embed], allowed_mentions: { parse: [] } });
+        const payload = { content: content || undefined, allowed_mentions: { parse: [] } };
+        if (embeds.length) payload.embeds = embeds;
+        if (Array.isArray(req.body?.components) && req.body.components.length) {
+          try {
+            const rows = [];
+            for (const r of req.body.components.slice(0, 5)) {
+              if (r?.kind === 'select') rows.push({ type: 1, components: [dcSelect(r.select || {})] });
+              else if (Array.isArray(r?.buttons) && r.buttons.length) rows.push({ type: 1, components: r.buttons.slice(0, 5).map(dcButton) });
+            }
+            if (rows.length) payload.components = rows;
+          } catch (ve) { return res.status(400).json({ error: ve.message }); }
+        }
+        sent = await discordRest('POST', `/channels/${channelId}/messages`, payload);
       }
     } catch (e) { return res.status(502).json({ error: `Discord rejected the post: ${e.message}` }); }
-    await writeAudit(req.userId, 'discord.embed.send', 'channel', channelId, { title: embed.title || null, fields: embed.fields?.length || 0, format: isV2 ? 'v2' : 'embed' }).catch(() => {});
+    await writeAudit(req.userId, 'discord.embed.send', 'channel', channelId, { title: embed.title || null, fields: embed.fields?.length || 0, embeds: embeds.length, format: isV2 ? 'v2' : 'embed' }).catch(() => {});
     res.json({ success: true, messageId: sent?.id || null, url: sent?.id ? `https://discord.com/channels/${GUILD_ID}/${channelId}/${sent.id}` : null });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
