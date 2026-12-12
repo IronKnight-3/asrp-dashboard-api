@@ -716,7 +716,7 @@ app.post('/api/staff/shift/start', requireRole(STAFF_ROLES), async (req, res) =>
   const verif = await Verification.findOne({ discordId: req.userId }).catch(() => null);
   const shift = await Shift.create({
     guildId: GUILD_ID, discordId: req.userId, status: 'active', startedAt: new Date(),
-    source: 'dashboard', robloxUsername: verif?.robloxUsername || null, robloxId: verif?.robloxId || null,
+    source: 'dashboard', robloxUsername: (await verifRobloxName(verif)) || null, robloxId: verif?.robloxId || null,
   });
   try {
     await addRole(req.userId, ROLES.ON_DUTY, 'Shift started via Dashboard');
@@ -1204,8 +1204,8 @@ app.post('/api/erlc/player-action', requireRole(STAFF_ROLES), async (req, res) =
     let commandText;
     if (action === 'teleport') {
       const verif = await Verification.findOne({ discordId: req.userId }).catch(() => null);
-      const staffName = verif?.robloxUsername;
-      if (!staffName) return res.status(400).json({ error: 'Link your Roblox account first (Play page) so we know which character to teleport.' });
+      const staffName = await verifRobloxName(verif);
+      if (!staffName) return res.status(400).json({ error: 'No verified Roblox account found for you, so we don\'t know which character to teleport. Verify with the bot first (or link your account on the Play page).' });
       commandText = `:tp ${staffName} ${robloxUsername}`;
     } else {
       commandText = `:${action} ${robloxUsername}`;
@@ -2639,7 +2639,8 @@ app.get('/api/appeals/context', async (req, res) => {
       appealEligibility(discordId, 'ban').catch(() => ({ ok: true })),
       (async () => {
         const verif = await Verification.findOne({ discordId }).lean().catch(() => null);
-        return verif?.robloxUsername ? appealEligibility(discordId, 'erlc_ban', verif.robloxUsername).catch(() => ({ ok: true })) : { ok: false };
+        const rbxName = await verifRobloxName(verif);
+        return rbxName ? appealEligibility(discordId, 'erlc_ban', rbxName).catch(() => ({ ok: true })) : { ok: false };
       })(),
       appealEligibility(discordId, 'ticket_blacklist').catch(() => ({ ok: true })),
     ]);
@@ -8331,6 +8332,22 @@ async function robloxNamesForIds(ids) {
     } catch {}
   }
   return _robloxNameCache;
+}
+// The bot's Verification docs store { discordId, robloxId, verifiedAt }
+// only — no robloxUsername. Resolve the name from the id (and backfill
+// it onto the doc) so username-based features (teleport-to-player,
+// shift character, appeal eligibility) work for bot-verified users,
+// not just users who linked through the website's Play page.
+async function verifRobloxName(verif) {
+  if (!verif) return null;
+  if (verif.robloxUsername) return verif.robloxUsername;
+  if (!verif.robloxId) return null;
+  try {
+    const cache = await robloxNamesForIds([String(verif.robloxId)]);
+    const name = cache.get(String(verif.robloxId)) || null;
+    if (name && verif.discordId) Verification.updateOne({ discordId: verif.discordId }, { $set: { robloxUsername: name } }).catch(() => {});
+    return name;
+  } catch { return null; }
 }
 app.get('/api/admin/verifications', requireRole(['administration', 'ownership']), async (req, res) => {
   try {
