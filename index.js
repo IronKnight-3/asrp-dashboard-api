@@ -2088,6 +2088,7 @@ app.get('/api/admin/analytics', requireRole(['ownership']), async (req, res) => 
 // can approve/deny. Approving a ban appeal unbans the user; approving a
 // ticket-blacklist appeal removes the blacklist entry.
 const APPEAL_LOG_CHANNEL_ID = '1525513570219987095';
+const USER_REPORTS_CHANNEL_ID = process.env.USER_REPORTS_CHANNEL_ID || '1581276393038291007'; // Discord user reports (appeal type 'other') — NOT the appeals log
 const DISCORD_STAFF_ROLE_ID = '1459609014865236030';
 const APPEAL_REVIEWER_ROLE_IDS = ['1482018691439923374', '1482018254158565416', '1482018777347395766'];
 // Discord Staff rank ladder (highest → lowest). Only these ranks may be
@@ -2382,11 +2383,12 @@ app.post('/api/appeals', async (req, res) => {
       latestModCase,
       blacklistSnapshot,
       status: 'pending',
-      logChannelId: APPEAL_LOG_CHANNEL_ID,
+      logChannelId: type === 'other' ? USER_REPORTS_CHANNEL_ID : APPEAL_LOG_CHANNEL_ID,
       createdAt: new Date(),
     });
     try {
-      const msg = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [appealContainer(appeal.toObject())], mentionRoles: APPEAL_REVIEWER_ROLE_IDS });
+      const _logCh = type === 'other' ? USER_REPORTS_CHANNEL_ID : APPEAL_LOG_CHANNEL_ID;
+      const msg = await sendChannelMessage(_logCh, { components: [appealContainer(appeal.toObject())], mentionRoles: type === 'other' ? [DISCORD_STAFF_ROLE_ID] : APPEAL_REVIEWER_ROLE_IDS });
       if (msg) { await persistFields(Appeal, appeal, { logMessageId: msg.id }); }
     } catch (e) { console.error('[Appeals] log post failed:', e.message); }
     await writeAudit(discordId, 'appeal.create', 'appeal', String(appeal._id), { type });
@@ -2648,7 +2650,7 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
             '',
             `> ${reason}`,
           ];
-          await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [C.container(C.text(logLines.join('\n').slice(0, 3900)))] }).catch(() => null);
+          await sendChannelMessage(USER_REPORTS_CHANNEL_ID, { components: [C.container(C.text(logLines.join('\n').slice(0, 3900)))] }).catch(() => null);
         } catch {}
         effects.push(applied ? `${pun} applied to <@${targetId}>${caseDoc ? ` (case ${caseId})` : ''}` : `could not apply ${pun} to <@${targetId}>`);
         if (caseDoc && !applied) effects.push('logged in mod history');
