@@ -4469,27 +4469,87 @@ app.get('/api/management/overview', requireRole(MGMT_ROLES), async (req, res) =>
 // ─── TICKETS ───
 app.get('/api/management/tickets', requireRole(MGMT_ROLES), async (req, res) => {
   try {
-    const tickets = await Ticket.find({ 
-      guildId: GUILD_ID, 
-      status: { $in: ['open', 'claimed', 'pending'] } 
-    }).sort({ createdAt: -1 }).limit(100);
+    const wantStatus = String(req.query.status || '');
+    const q = String(req.query.q || '').trim();
+    const filter = { guildId: GUILD_ID };
+    if (wantStatus === 'closed') filter.status = 'closed';
+    else if (wantStatus === 'all') { /* no status filter */ }
+    else filter.status = { $in: ['open', 'claimed', 'pending'] };
+    if (q) {
+      const or = [{ openerUsername: new RegExp(escapeRegExp(q), 'i') }, { openerId: q }, { userId: q }];
+      if (/^\d+$/.test(q)) or.push({ ticketNumber: parseInt(q, 10) });
+      filter.$or = or;
+    }
+    const tickets = await Ticket.find(filter).select('-transcript').sort({ createdAt: -1 }).limit(wantStatus ? 50 : 100);
     res.json(tickets);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
+// Ticket transcript (saved by the bot on close, or generated below when
+// closed from the dashboard). Visible to staff, the ticket opener, and —
+// for directive tickets — Management/Ownership only.
+app.get('/api/tickets/:id/transcript', requireRole([...STAFF_ROLES, 'member']), async (req, res) => {
+  try {
+    const ticket = await Ticket.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+    const isMgmt = MGMT_ROLES.includes(req.role);
+    const isOpener = String(ticket.openerId || ticket.userId || '') === String(req.userId);
+    if (!isMgmt && !isOpener && !STAFF_ROLES.includes(req.role)) return res.status(403).json({ error: 'Only staff, Management, or the ticket opener can view transcripts.' });
+    if (ticket.typeKey === 'directive' && !isMgmt && !isOpener) return res.status(403).json({ error: 'Directive ticket transcripts are Management-only.' });
+    res.json({
+      ticketNumber: ticket.ticketNumber ?? null, typeKey: ticket.typeKey || null, status: ticket.status || null,
+      openerUsername: ticket.openerUsername || null, openerId: ticket.openerId || ticket.userId || null,
+      createdAt: ticket.createdAt || null, closedAt: ticket.closedAt || null, closedBy: ticket.closedBy || null,
+      closeReason: ticket.closeReason || null, rating: ticket.rating ?? null,
+      transcript: ticket.transcript || null,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // Close a ticket from the dashboard (Management tickets tab + Administration
 // all-tickets browser). Mirrors the bot closeTicket essentials: mark closed,
-// post a closing container, delete the channel after 10s. (Transcript,
-// summary and feedback DMs stay bot-side.)
+// post a closing container, delete the channel after 10s. A transcript is
+// generated from the channel history first (same format as the bot's) so
+// web-closed tickets are viewable in the dashboard too; the AI summary and
+// feedback DMs stay bot-side.
 app.post('/api/management/tickets/:id/close', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const ticket = await Ticket.findOne({ _id: req.params.id, guildId: GUILD_ID });
     if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
     if (ticket.status === 'closed') return res.status(400).json({ error: 'This ticket is already closed.' });
     const reason = String(req.body?.reason || 'Closed via the dashboard.').slice(0, 500);
-    await persistFields(Ticket, ticket, { status: 'closed', closedAt: new Date(), closedBy: req.userId, closeReason: reason });
+    // Generate the transcript from channel history BEFORE closing (bot format)
+    let generatedTranscript = null;
+    if (ticket.channelId) {
+      try {
+        const msgs = [];
+        let before = null;
+        for (let i = 0; i < 5; i++) {
+          const batch = await discordRest('GET', `/channels/${ticket.channelId}/messages?limit=100${before ? `&before=${before}` : ''}`).catch(() => null);
+          if (!Array.isArray(batch) || !batch.length) break;
+          msgs.push(...batch);
+          before = batch[batch.length - 1]?.id;
+          if (batch.length < 100) break;
+        }
+        msgs.reverse();
+        const lines = [
+          `Ticket #${ticket.ticketNumber} — ${ticket.typeKey || 'ticket'}`,
+          `Opened by: ${ticket.openerUsername || 'Unknown'} (${ticket.openerId || ticket.userId || 'unknown'})`,
+          `Opened at: ${ticket.createdAt ? new Date(ticket.createdAt).toISOString() : 'unknown'}`,
+          `Closed at: ${new Date().toISOString()}`,
+          '-'.repeat(60), ''
+        ];
+        for (const m of msgs) {
+          const tag = m.author?.bot ? `${m.author.username} [BOT]` : (m.author?.username || 'Unknown');
+          lines.push(`[${m.createdAt}] ${tag}: ${m.content || '(no text content)'}`);
+          for (const a of (m.attachments || [])) lines.push(`  [attachment: ${a.url}]`);
+        }
+        generatedTranscript = lines.join('\n');
+      } catch {}
+    }
+    await persistFields(Ticket, ticket, { status: 'closed', closedAt: new Date(), closedBy: req.userId, closeReason: reason, ...(generatedTranscript ? { transcript: generatedTranscript } : {}) });
     if (ticket.channelId) {
       const closeText = '### <\:lock\:1515840425628270653> Ticket Closed\nClosed by <@' + req.userId + '> — ' + reason + '\n-# Closing in 10 seconds…';
       await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(closeText))] }).catch(() => {});
