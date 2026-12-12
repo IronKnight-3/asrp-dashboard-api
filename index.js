@@ -2424,7 +2424,15 @@ app.get('/api/admin/tickets/analytics', requireRole(['ownership']), async (req, 
     for (const t of tickets) {
       if (t.claimedBy && t.claimedAt && new Date(t.claimedAt) >= weekStart) claimsById[t.claimedBy] = (claimsById[t.claimedBy] || 0) + 1;
     }
-    const claimsThisWeek = Object.entries(claimsById).map(([discordId, count]) => ({ discordId, username: names[discordId] || discordId, count })).sort((a, b) => b.count - a.count).slice(0, 10);
+    // Resolve names for claimers missing from the staff snapshot (e.g.
+    // the guild owner) via the cached Discord user resolver instead of
+    // falling back to raw user IDs.
+    const claimRows = await Promise.all(Object.entries(claimsById).map(async ([discordId, count]) => ({
+      discordId,
+      username: names[discordId] || await discordUsernameFor(discordId).catch(() => null) || discordId,
+      count,
+    })));
+    const claimsThisWeek = claimRows.sort((a, b) => b.count - a.count).slice(0, 10);
     const unclaimed = tickets.filter(t => t.status === 'open')
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)).slice(0, 20)
       .map(t => ({ ticketNumber: t.ticketNumber, typeKey: t.typeKey || 'general', openerUsername: t.openerUsername, openerId: t.openerId, channelId: t.channelId, channelName: t.channelName, createdAt: t.createdAt }));
