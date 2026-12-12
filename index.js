@@ -2201,6 +2201,8 @@ function appealContainer(appeal) {
     lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may approve or deny this appeal.`);
   }
   const parts = [C.text(lines.join('\n').slice(0, 3900))];
+  const appealEvidence = [...new Set((Array.isArray(appeal.evidenceUrls) ? appeal.evidenceUrls : []).filter((u) => /^https:\/\//i.test(String(u || ''))))].slice(0, 5);
+  if (appealEvidence.length) parts.push(C.mediaGallery(appealEvidence.map((u) => ({ url: u, spoiler: true }))));
   if (appeal.status === 'pending') {
     parts.push(C.actionRow(
       C.button({ customId: `appeal_approve_${appeal._id}`, label: 'Approve Appeal', style: C.BTN_STYLE.SUCCESS }),
@@ -2303,6 +2305,7 @@ app.post('/api/appeals', async (req, res) => {
     if (wouldDo.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
     const when = String(bannedWhen || '').trim().slice(0, 100) || null;
     const extra = String(statement || '').trim().slice(0, 4000);
+    const appealEvidenceUrls = [...new Set((Array.isArray(req.body?.evidenceUrls) ? req.body.evidenceUrls : []).map((u) => String(u || '').trim()).filter((u) => /^https:\/\//i.test(u)).slice(0, 5))];
     const me = await fetchDiscordUserById(discordId);
     const discordUsername = me?.username || 'unknown-user';
 
@@ -2345,6 +2348,7 @@ app.post('/api/appeals', async (req, res) => {
       bannedWhen: when,
       whatWouldYouDo: wouldDo,
       statement: extra || null,
+      evidenceUrls: appealEvidenceUrls,
       latestModCase,
       blacklistSnapshot,
       status: 'pending',
@@ -2961,7 +2965,10 @@ app.post('/api/cad/characters', requireMember(), async (req, res) => {
     const cs = String(callsign).trim().toUpperCase().slice(0, 20);
     const dupe = await CadCharacter.findOne({ guildId: GUILD_ID, division, callsign: cs });
     if (dupe) return res.status(409).json({ error: `Callsign ${cs} is already taken in ${CAD_DIVISION_LABELS[division]}.` });
-    const ch = await CadCharacter.create({ guildId: GUILD_ID, discordId: req.userId, division, name: String(name).trim().slice(0, 60), callsign: cs, pinHash: cadHashPin(String(pin)), available: false, createdAt: new Date() });
+    const cleanName = String(name).trim().replace(/\s+/g, ' ').slice(0, 60);
+    const dupeName = await CadCharacter.findOne({ guildId: GUILD_ID, division, name: new RegExp(`^${escapeRegExp(cleanName)}$`, 'i') }).select('_id callsign').lean().catch(() => null);
+    if (dupeName) return res.status(409).json({ error: `A character named "${cleanName}" already exists in ${CAD_DIVISION_LABELS[division]} (callsign ${dupeName.callsign}) — character names must be unique per division.` });
+    const ch = await CadCharacter.create({ guildId: GUILD_ID, discordId: req.userId, division, name: cleanName, callsign: cs, pinHash: cadHashPin(String(pin)), available: false, createdAt: new Date() });
     res.status(201).json({ success: true, character: cadPublicChar(ch.toObject()) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -4363,7 +4370,14 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
 // the infraction log channel and the returned Discord CDN URL is stored
 // on the infraction (evidenceUrls) and shown spoilered in the log post.
 // Body is JSON { name, mime, dataBase64 } (express.json limit raised above).
-app.post('/api/evidence/upload', requireMember(), async (req, res) => {
+// Dashboard members (session JWT) or signed-in appellants (appeals JWT —
+// same signing key, sub = Discord ID) may upload evidence files.
+async function requireMemberOrAppealsJwt(req, res, next) {
+  const jwtId = getJwtDiscordId(req);
+  if (jwtId) { req.userId = jwtId; return next(); }
+  return requireMember()(req, res, next);
+}
+app.post('/api/evidence/upload', requireMemberOrAppealsJwt, async (req, res) => {
   try {
     const name = String(req.body?.name || 'evidence').replace(/[^\w.\-]+/g, '_').slice(0, 80) || 'evidence';
     const mime = String(req.body?.mime || '').toLowerCase().trim();
@@ -4989,6 +5003,8 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
     const rule = String(req.body?.rule || '').trim().slice(0, 120);
     const desc = String(req.body?.description || '').trim().slice(0, 1500);
     const evidence = String(req.body?.evidence || '').trim().slice(0, 500);
+    const uploadedEvidence = [...new Set((Array.isArray(req.body?.evidenceUrls) ? req.body.evidenceUrls : []).map((u) => String(u || '').trim()).filter((u) => /^https:\/\//i.test(u)).slice(0, 5))];
+    const evidenceAll = [...new Set([...uploadedEvidence, ...(/^https:\/\//i.test(evidence) ? [evidence] : [])])].slice(0, 5);
     if (!player || !rule || !desc) return res.status(400).json({ error: 'Player, rule and description are required.' });
     let robloxId = 'Unknown', robloxProfile = 'Unknown';
     try {
@@ -5001,13 +5017,14 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
     } catch {}
     const report = await PlayerReport.create({
       guildId: GUILD_ID, submitterId: req.userId, reportedRobloxId: robloxId, reportedRobloxName: player,
-      reason: `${rule} - ${desc}`, evidence: evidence || 'None provided', status: 'pending',
+      reason: `${rule} - ${desc}`, evidence: evidence || 'None provided', evidenceUrls: evidenceAll, status: 'pending',
     });
     const container = {
       type: 17,
       components: [
         { type: 12, items: [{ media: { url: 'https://cdn.discordapp.com/attachments/1459609025254527205/1579513889849221170/Arkansas_Banner11.png?ex=6b181c71&is=6b16caf1&hm=ed872ce1880381daf6b19b5effff6acc8c2d61e9f5de4846a15e6327cbcd97f7' } }] },
         { type: 10, content: `##  <:Arkansas_Logo:1576645425304183095>  AKSRP Player report\n-# CC: <@&1459609014873620795> \nNew player report submitted:\n- Submitted by: <@${req.userId}>\n\n### Report: \n- Reported user: ${player}\n- Roblox account: [${player}](${robloxProfile}) \n- Reported for: **${rule}**\n- Description: ${desc}\n- Proof: ||${evidence || 'None provided'}|| \n-# Submitted via the web dashboard` },
+        ...(evidenceAll.length ? [{ type: 12, items: evidenceAll.map((u) => ({ media: { url: u, spoiler: true } })) }] : []),
         sepComp(1),
         { type: 1, components: [
           { type: 2, custom_id: `report_approve_${report._id}`, label: 'Approve report', emoji: { id: '1482036290022015014', name: 'checkmark', animated: true }, style: 3 },
@@ -6250,6 +6267,96 @@ app.delete('/api/admin/member/:discordId/notes/:noteId', requireRole(['administr
     await StaffNote.deleteOne({ _id: note._id }).catch(() => null);
     await writeAudit(req.userId, 'staff_note_deleted', 'member', String(req.params.discordId || ''), { noteId: String(note._id) }).catch(() => null);
     res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── HANDBOOKS ─── Docs with ordered sections (Google-Docs-lite).
+// Administration members create/edit/delete in every area; viewing uses
+// the same gate as the page that embeds the section.
+const Handbook = mongoose.model('Handbook', new mongoose.Schema({}, { strict: false }));
+const HANDBOOK_AREAS = ['staff', 'management', 'highranks', 'discordstaff'];
+function cleanHandbookSections(arr) {
+  return (Array.isArray(arr) ? arr : []).slice(0, 60).map((s, i) => ({
+    id: String(s?.id || '').slice(0, 60) || `s${i}-${Date.now().toString(36)}`,
+    heading: String(s?.heading || '').trim().replace(/\s+/g, ' ').slice(0, 140) || 'Untitled section',
+    body: String(s?.body || '').slice(0, 30000),
+  }));
+}
+async function handbookAuth(req, area) {
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return { ok: false };
+  let payload = null;
+  try { payload = require('jsonwebtoken').verify(header.slice(7), process.env.JWT_SECRET); } catch { return { ok: false }; }
+  req.userId = payload.sub;
+  const fresh = await getUserRole(payload.sub).catch(() => undefined);
+  const role = fresh === undefined ? payload.role : fresh;
+  req.userRole = role;
+  const canEdit = role === 'administration' || role === 'ownership';
+  if (area === 'discordstaff') {
+    if (canEdit) return { ok: true, canEdit };
+    const roles = await getMemberRoleIds(payload.sub).catch(() => []);
+    return { ok: !!discordStaffTierFlags(roles, payload.sub).canViewDiscordStaff, canEdit };
+  }
+  if (!role) return { ok: false };
+  if (area === 'staff') return { ok: STAFF_ROLES.includes(role), canEdit };
+  if (canEdit || MGMT_ROLES.includes(role)) return { ok: true, canEdit };
+  if (area === 'highranks' && await userHighRankAccess(payload.sub).catch(() => false)) return { ok: true, canEdit };
+  return { ok: false, canEdit };
+}
+app.get('/api/handbooks', async (req, res) => {
+  try {
+    const area = String(req.query.area || '');
+    if (!HANDBOOK_AREAS.includes(area)) return res.status(400).json({ error: 'Unknown handbook area.' });
+    const auth = await handbookAuth(req, area).catch(() => ({ ok: false }));
+    if (!auth.ok) return res.status(403).json({ error: 'No access to this handbook section.' });
+    const docs = await Handbook.find({ guildId: GUILD_ID, area }).sort({ updatedAt: -1 }).lean().catch(() => []);
+    res.json({ canEdit: !!auth.canEdit, handbooks: docs.map((d) => ({ _id: d._id, title: d.title, area: d.area, sectionCount: (d.sections || []).length, createdBy: d.createdBy || null, updatedBy: d.updatedBy || null, createdAt: d.createdAt || null, updatedAt: d.updatedAt || null })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/handbooks/:id', async (req, res) => {
+  try {
+    const doc = await Handbook.findOne({ guildId: GUILD_ID, _id: req.params.id }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Handbook not found.' });
+    const auth = await handbookAuth(req, doc.area).catch(() => ({ ok: false }));
+    if (!auth.ok) return res.status(403).json({ error: 'No access to this handbook section.' });
+    res.json({ canEdit: !!auth.canEdit, handbook: doc });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/handbooks', async (req, res) => {
+  try {
+    const area = String(req.body?.area || '');
+    if (!HANDBOOK_AREAS.includes(area)) return res.status(400).json({ error: 'Unknown handbook area.' });
+    const auth = await handbookAuth(req, area).catch(() => ({ ok: false }));
+    if (!auth.canEdit) return res.status(403).json({ error: 'Only Administration can create handbooks.' });
+    const title = String(req.body?.title || '').trim().slice(0, 120) || 'Untitled handbook';
+    const now = new Date();
+    const doc = await Handbook.create({ guildId: GUILD_ID, area, title, sections: [{ id: `s-${Date.now().toString(36)}`, heading: 'Introduction', body: '' }], createdBy: req.userId, updatedBy: req.userId, createdAt: now, updatedAt: now });
+    await writeAudit(req.userId, 'handbook.create', 'handbook', String(doc._id), { area, title });
+    res.status(201).json({ success: true, canEdit: true, handbook: doc.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/handbooks/:id', async (req, res) => {
+  try {
+    const doc = await Handbook.findOne({ guildId: GUILD_ID, _id: req.params.id }).catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Handbook not found.' });
+    const auth = await handbookAuth(req, doc.area).catch(() => ({ ok: false }));
+    if (!auth.canEdit) return res.status(403).json({ error: 'Only Administration can edit handbooks.' });
+    const title = String(req.body?.title || '').trim().slice(0, 120) || doc.title;
+    const sections = cleanHandbookSections(req.body?.sections);
+    const now = new Date();
+    await persistFields(Handbook, doc, { title, sections, updatedBy: req.userId, updatedAt: now });
+    await writeAudit(req.userId, 'handbook.update', 'handbook', String(doc._id), { area: doc.area, title, sections: sections.length });
+    res.json({ success: true, canEdit: true, handbook: { guildId: GUILD_ID, _id: doc._id, area: doc.area, title, sections, createdBy: doc.createdBy || null, updatedBy: req.userId, createdAt: doc.createdAt || null, updatedAt: now } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/handbooks/:id', async (req, res) => {
+  try {
+    const doc = await Handbook.findOne({ guildId: GUILD_ID, _id: req.params.id }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Handbook not found.' });
+    const auth = await handbookAuth(req, doc.area).catch(() => ({ ok: false }));
+    if (!auth.canEdit) return res.status(403).json({ error: 'Only Administration can delete handbooks.' });
+    await Handbook.deleteOne({ _id: doc._id });
+    await writeAudit(req.userId, 'handbook.delete', 'handbook', String(doc._id), { area: doc.area, title: doc.title });
+    res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/management/feedback', requireMember(), async (req, res) => {
