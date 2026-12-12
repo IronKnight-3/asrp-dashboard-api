@@ -21,7 +21,7 @@ app.use(cors({
   origin: (origin, cb) => {
     if (!origin) return cb(null, true);
     if (_corsOrigins.includes(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return cb(null, true);
-    return cb(new Error('CORS origin not allowed'));
+    return cb(null, false); // no ACAO header — browser blocks the read; no 500s
   },
 }));
 app.use((req, res, next) => {
