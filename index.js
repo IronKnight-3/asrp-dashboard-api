@@ -8842,7 +8842,15 @@ app.get('/api/admin/export', requireRole(['ownership']), async (req, res) => {
 let _statusCache = { at: 0, data: null };
 app.get('/api/status', async (req, res) => {
   if (Date.now() - _statusCache.at < 20000 && _statusCache.data) return res.json(_statusCache.data);
-  const data = { ok: true, at: new Date(), apiUptimeSec: Math.round(process.uptime()), mongoConnected: mongoose.connection.readyState === 1, erlc: null };
+  const data = { ok: true, at: new Date(), apiUptimeSec: Math.round(process.uptime()), mongoConnected: mongoose.connection.readyState === 1, erlc: null, botOnline: false, botHeartbeatAt: null };
+  // Real bot liveness: the bot stamps botHeartbeatAt on the shared
+  // BotControl doc every 60s while running. >3 min stale = offline.
+  try {
+    const bc = await BotControl.findOne({ guildId: GUILD_ID }).select('botHeartbeatAt').lean();
+    const hb = bc?.botHeartbeatAt ? new Date(bc.botHeartbeatAt).getTime() : 0;
+    data.botHeartbeatAt = hb ? new Date(hb).toISOString() : null;
+    data.botOnline = hb > 0 && Date.now() - hb < 180000;
+  } catch {}
   try {
     const r = await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true', { headers: { 'server-key': process.env.ERLC_API_KEY || process.env.ERLC_SERVER_KEY || '' } });
     if (r.ok) {
