@@ -2090,6 +2090,26 @@ app.get('/api/admin/analytics', requireRole(['ownership']), async (req, res) => 
 const APPEAL_LOG_CHANNEL_ID = '1525513570219987095';
 const DISCORD_STAFF_ROLE_ID = '1459609014865236030';
 const APPEAL_REVIEWER_ROLE_IDS = ['1482018691439923374', '1482018254158565416', '1482018777347395766'];
+// Discord Staff rank ladder (highest → lowest). Only these ranks may be
+// selected for Discord Staff promotions, and only holders of the team
+// role or one of these ladder roles appear on the Discord Staff roster
+// used for infractions/promotions.
+const DS_RANK_LADDER = [
+  { id: '1482018777347395766', name: 'Manager' },
+  { id: '1482018691439923374', name: 'Head Administrator' },
+  { id: '1482018254158565416', name: 'Administrator' },
+  { id: '1459609014865236032', name: 'Head Moderator' },
+  { id: '1459609014865236031', name: 'Moderator' },
+  { id: '1482017095117176873', name: 'Helper' },
+];
+const DS_LADDER_ROLE_IDS = DS_RANK_LADDER.map((r) => r.id);
+const DS_DIVISION_ROLE_IDS = [DISCORD_STAFF_ROLE_ID, ...DS_LADDER_ROLE_IDS];
+function dsLadderRankForRoles(roleIds) {
+  return DS_RANK_LADDER.find((r) => (roleIds || []).includes(r.id)) || null;
+}
+function dsIsDivisionMember(roleIds) {
+  return (roleIds || []).some((id) => DS_DIVISION_ROLE_IDS.includes(id));
+}
 const APPEAL_TYPES = { ban: 'Ban Appeal', erlc_ban: 'ER:LC Ban Appeal', kick: 'Kick Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Other Appeal' };
 
 const memberRolesCache = new Map();
@@ -2664,7 +2684,7 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
       accountCreatedAt: snowflakeCreatedAt(userId),
       user: me ? { username: me.username || null, globalName: me.global_name || null, avatar: me.avatar || null, bot: !!me.bot } : null,
       member: member ? { inGuild: true, joinedAt: member.joined_at || null, roleNames } : { inGuild: false },
-      isDiscordStaff: !!(member && Array.isArray(member.roles) && member.roles.includes(DISCORD_STAFF_ROLE_ID)),
+      isDiscordStaff: !!(member && Array.isArray(member.roles) && dsIsDivisionMember(member.roles)),
       messageCount: Number(messageStats?.count) || 0,
       modCases: (modCases || []).map((c) => ({ caseId: c.caseId, action: c.action, reason: c.reason || '', moderatorId: c.moderatorId || null, timestamp: c.timestamp || null })),
       appeals: (appealRows || []).map((a) => ({ _id: String(a._id), type: a.type, status: a.status, caseNumber: a.caseNumber || null, createdAt: a.createdAt || null, reviewedAt: a.reviewedAt || null })),
@@ -2687,7 +2707,8 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
 const DS_LOG_CHANNEL_ID = process.env.DISCORD_STAFF_LOG_CHANNEL_ID || '1488880095358881963';
 const DiscordStaffInfraction = mongoose.model('DiscordStaffInfraction', new mongoose.Schema({}, { strict: false }));
 const DiscordStaffPromotion = mongoose.model('DiscordStaffPromotion', new mongoose.Schema({}, { strict: false }));
-const DS_DIVISION_ROLE_IDS = [DISCORD_STAFF_ROLE_ID, ...APPEAL_REVIEWER_ROLE_IDS];
+// DS_DIVISION_ROLE_IDS is defined with the Discord Staff rank ladder
+// near DISCORD_STAFF_ROLE_ID above (team role + full Manager→Helper ladder).
 
 async function requireDiscordStaffManager(req, res, next) {
   try {
@@ -2790,6 +2811,8 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
     if (!/^\d{17,20}$/.test(String(staffId || ''))) return res.status(400).json({ error: 'Select a Discord Staff member first.' });
     if (!INFRACTION_TYPES[type]) return res.status(400).json({ error: 'Invalid infraction type.' });
     if (!String(reason || '').trim()) return res.status(400).json({ error: 'A reason is required.' });
+    const targetRoleIds = await fetchMemberRoleIds(String(staffId)).catch(() => []);
+    if (!dsIsDivisionMember(targetRoleIds)) return res.status(400).json({ error: 'That user is not on the Discord Staff roster. Only the Discord Staff team role and the Manager → Helper rank ladder can receive Discord Staff infractions.' });
     await completeExpiredDsSuspensions().catch(() => {});
     let durationMs = null; let endsAt = null;
     if (type === 'suspension') {
@@ -2874,8 +2897,77 @@ app.patch('/api/discord-staff/infractions/:id', requireDiscordStaff, requireDisc
     res.json({ success: true, infraction: fresh, rolesRestored });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+let _dsRosterCache = { at: 0, data: null };
+app.get('/api/discord-staff/roster', requireDiscordStaff, async (req, res) => {
+  try {
+    if (_dsRosterCache.data && Date.now() - _dsRosterCache.at < 60000) return res.json({ members: _dsRosterCache.data });
+    const rolesMap = await guildRolesMap().catch(() => new Map());
+    const byId = new Map();
+    let fetched = 0;
+    for (const roleId of DS_DIVISION_ROLE_IDS) {
+      let members = [];
+      try {
+        const data = await discordRest('GET', `/guilds/${GUILD_ID}/members?role=${roleId}&limit=1000`);
+        if (!Array.isArray(data)) throw new Error('Unexpected Discord roster response');
+        members = data;
+        fetched++;
+      } catch (e) {
+        try {
+          const users = await discordRest('GET', `/guilds/${GUILD_ID}/roles/${roleId}/members`);
+          members = (Array.isArray(users) ? users : []).map((u) => ({ user: u?.user || u, roles: [roleId] }));
+          fetched++;
+        } catch (e2) { console.error('[DS Roster] role lookup failed:', roleId, e2.message); }
+      }
+      for (const m of members || []) {
+        const u = m?.user || {};
+        const id = String(u.id || m?.id || '');
+        if (!id) continue;
+        const roleIds = Array.isArray(m?.roles) ? m.roles.map(String) : [];
+        if (roleIds.length && !dsIsDivisionMember(roleIds)) continue;
+        const effectiveRoleIds = roleIds.length ? roleIds : [roleId];
+        const existing = byId.get(id);
+        const mergedRoleIds = [...new Set([...(existing?.roleIds || []), ...effectiveRoleIds])];
+        const username = u.username || existing?.username || null;
+        const globalName = u.global_name || u.globalName || existing?.globalName || null;
+        const avatar = u.avatar || existing?.avatar || null;
+        byId.set(id, {
+          ...(existing || {}), userId: id, roleIds: mergedRoleIds, username, globalName, avatar,
+          user: { id, username, global_name: globalName, globalName, avatar },
+        });
+      }
+    }
+    if (!fetched) return res.status(502).json({ error: 'Discord roster lookup failed.' });
+    const members = [...byId.values()].map((m) => {
+      const rank = dsLadderRankForRoles(m.roleIds);
+      return {
+        ...m,
+        rankId: rank?.id || null,
+        rankName: rank ? (rolesMap.get(rank.id)?.name || rank.name) : null,
+        isTeamRole: m.roleIds.includes(DISCORD_STAFF_ROLE_ID),
+        isDiscordStaff: true,
+      };
+    }).sort((a, b) => {
+      const ai = a.rankId ? DS_RANK_LADDER.findIndex((r) => r.id === a.rankId) : DS_RANK_LADDER.length;
+      const bi = b.rankId ? DS_RANK_LADDER.findIndex((r) => r.id === b.rankId) : DS_RANK_LADDER.length;
+      if (ai !== bi) return ai - bi;
+      return String(a.globalName || a.username || a.userId).localeCompare(String(b.globalName || b.username || b.userId));
+    });
+    _dsRosterCache = { at: Date.now(), data: members };
+    res.json({ members });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/discord-staff/rank-roles', requireDiscordStaff, async (req, res) => {
-  try { res.json(await fetchGuildRoles()); }
+  try {
+    let roles = [];
+    try { roles = await fetchGuildRoles(); } catch { roles = []; }
+    const byId = new Map((roles || []).map((r) => [String(r.id), r]));
+    const ladder = DS_RANK_LADDER.map((entry) => {
+      const live = byId.get(entry.id);
+      if (live) return { ...live, name: live.name || entry.name };
+      return roles.length ? null : { ...entry, color: 0, position: 0 };
+    }).filter(Boolean);
+    res.json(ladder);
+  }
   catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/discord-staff/promotions', requireDiscordStaff, async (req, res) => {
@@ -2891,18 +2983,24 @@ app.post('/api/discord-staff/promotions', requireDiscordStaff, requireDiscordSta
     const { discordId, newRankId, oldRankId, reason, notes } = req.body || {};
     if (!/^\d{17,20}$/.test(String(discordId || ''))) return res.status(400).json({ error: 'Select a Discord Staff member first.' });
     if (!String(reason || '').trim()) return res.status(400).json({ error: 'A reason is required.' });
+    const memberRoleIds = await fetchMemberRoleIds(String(discordId)).catch(() => []);
+    if (!dsIsDivisionMember(memberRoleIds)) return res.status(400).json({ error: 'That user is not on the Discord Staff roster. Only the Discord Staff team role and the Manager → Helper rank ladder can be promoted.' });
     const roles = await fetchGuildRoles();
-    const newRank = roles.find((r) => r.id === String(newRankId));
+    const roleById = new Map((roles || []).map((r) => [String(r.id), r]));
+    const newRankIdStr = String(newRankId || '');
+    if (!DS_LADDER_ROLE_IDS.includes(newRankIdStr)) return res.status(400).json({ error: 'Pick a Discord Staff ladder rank (Manager to Helper).' });
+    const newRank = roleById.get(newRankIdStr) || DS_RANK_LADDER.find((r) => r.id === newRankIdStr) || null;
     if (!newRank) return res.status(400).json({ error: 'Pick a valid new rank role.' });
     let oldRank = null;
     if (oldRankId) {
-      oldRank = roles.find((r) => r.id === String(oldRankId)) || null;
+      const suppliedId = String(oldRankId);
+      if (!DS_LADDER_ROLE_IDS.includes(suppliedId)) return res.status(400).json({ error: 'Previous rank must be a Discord Staff ladder rank (Manager to Helper).' });
+      oldRank = roleById.get(suppliedId) || DS_RANK_LADDER.find((r) => r.id === suppliedId) || null;
       if (!oldRank) return res.status(400).json({ error: 'Pick a valid previous rank role.' });
     } else {
-      // Auto-detect their current Discord Staff division rank (highest
-      // held division role), like the staff promotion flow detects theirs.
-      const memberRoleIds = await fetchMemberRoleIds(String(discordId));
-      oldRank = roles.find((r) => memberRoleIds.includes(r.id) && DS_DIVISION_ROLE_IDS.includes(r.id)) || null;
+      // Auto-detect their current rank by ladder order (Manager first).
+      const detected = dsLadderRankForRoles(memberRoleIds);
+      oldRank = detected ? (roleById.get(detected.id) || detected) : null;
     }
     if (oldRank && oldRank.id === newRank.id) return res.status(400).json({ error: 'That is already their rank.' });
     const last = await DiscordStaffPromotion.findOne({ guildId: GUILD_ID, discordId: String(discordId) }).sort({ timestamp: -1 }).lean().catch(() => null);
@@ -6685,7 +6783,7 @@ app.delete('/api/admin/member/:discordId/notes/:noteId', requireRole(['administr
 // Administration members create/edit/delete in every area; viewing uses
 // the same gate as the page that embeds the section.
 const Handbook = mongoose.model('Handbook', new mongoose.Schema({}, { strict: false }));
-const HANDBOOK_AREAS = ['staff', 'management', 'highranks', 'discordstaff'];
+const HANDBOOK_AREAS = ['staff', 'management', 'highranks', 'discordstaff', 'administration'];
 function cleanHandbookSections(arr) {
   return (Array.isArray(arr) ? arr : []).slice(0, 60).map((s, i) => ({
     id: String(s?.id || '').slice(0, 60) || `s${i}-${Date.now().toString(36)}`,
@@ -6708,6 +6806,7 @@ async function handbookAuth(req, area) {
     const roles = await getMemberRoleIds(payload.sub).catch(() => []);
     return { ok: !!discordStaffTierFlags(roles, payload.sub).canViewDiscordStaff, canEdit };
   }
+  if (area === 'administration') return { ok: canEdit, canEdit };
   if (!role) return { ok: false };
   if (area === 'staff') return { ok: STAFF_ROLES.includes(role), canEdit };
   if (canEdit || MGMT_ROLES.includes(role)) return { ok: true, canEdit };
@@ -6783,6 +6882,10 @@ app.get('/api/emojis', requireMember(), async (req, res) => {
     _emojiCache = { at: Date.now(), data: emojis };
     res.json({ emojis });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/roles', requireMember(), async (req, res) => {
+  try { res.json(await fetchGuildRoles()); }
+  catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/management/feedback', requireMember(), async (req, res) => {
   try {
