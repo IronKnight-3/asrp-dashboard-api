@@ -6938,7 +6938,7 @@ app.delete('/api/admin/member/:discordId/notes/:noteId', requireRole(['administr
 // Administration members create/edit/delete in every area; viewing uses
 // the same gate as the page that embeds the section.
 const Handbook = mongoose.model('Handbook', new mongoose.Schema({}, { strict: false }));
-const HANDBOOK_AREAS = ['staff', 'management', 'highranks', 'discordstaff', 'administration'];
+const HANDBOOK_AREAS = ['staff', 'management', 'highranks', 'discordstaff', 'administration', 'trainings'];
 function cleanHandbookSections(arr) {
   return (Array.isArray(arr) ? arr : []).slice(0, 60).map((s, i) => ({
     id: String(s?.id || '').slice(0, 60) || `s${i}-${Date.now().toString(36)}`,
