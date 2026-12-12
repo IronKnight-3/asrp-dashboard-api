@@ -83,6 +83,7 @@ function requireRole(allowedTeams) {
       const role = fresh === undefined ? decoded.role : fresh;
       if (!role || !allowedTeams.includes(role)) return res.status(403).json({ error: 'Insufficient permissions' });
       req.userRole = role;
+      req.role = role; // alias — several handlers read req.role (transcript gate, directive visibility, pending counts); leaving it unset denied even the owner
       req.userId = decoded.sub;
       next();
     } catch {
@@ -139,6 +140,7 @@ function requireMember() {
       const fresh = await getUserRole(decoded.sub);
       if (fresh) {
         req.userRole = fresh;
+        req.role = fresh;
         req.userId = decoded.sub;
         return next();
       }
@@ -146,12 +148,14 @@ function requireMember() {
         // Discord unreachable — fall back to the staff claim in the JWT
         // (same behaviour as requireRole).
         req.userRole = decoded.role;
+        req.role = decoded.role;
         req.userId = decoded.sub;
         return next();
       }
       const isMember = await getIsMember(decoded.sub);
       if (isMember) {
         req.userRole = 'member';
+        req.role = 'member';
         req.userId = decoded.sub;
         return next();
       }

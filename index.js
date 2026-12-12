@@ -2534,6 +2534,7 @@ async function requireDiscordStaff(req, res, next) {
     if (payload.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
     req.userId = payload.sub;
     req.userRole = payload.role;
+    req.role = payload.role;
     req.memberRoles = await getMemberRoleIds(payload.sub);
     if (discordStaffTierFlags(req.memberRoles, req.userId).canViewDiscordStaff) return next();
     return res.status(403).json({ error: 'Discord Staff access required' });
@@ -3214,6 +3215,7 @@ async function requireDiscordStaffManager(req, res, next) {
       return res.status(403).json({ error: 'Discord Staff high ranks (appeal reviewers), Administration or Ownership only.' });
     }
     req.userRole = getRoleFromMember({ roles, user: { id: req.userId } }) || req.userRole;
+    req.role = req.userRole;
     return next();
   } catch (err) { return res.status(500).json({ error: err.message }); }
 }
@@ -7527,7 +7529,26 @@ app.get('/api/management/call-heatmap', requireRole(MGMT_ROLES), async (req, res
 });
 
 // Pending-review counts for the Management notifications banner.
-app.get('/api/management/pending-counts', async (req, res) => {
+// Populates req.userId/req.userRole/req.role/req.memberRoles from the JWT
+// (role re-resolved like requireRole) WITHOUT gating — the handler itself
+// decides mgmt vs Discord-Staff-only vs forbidden. (This route previously
+// had no auth middleware at all, so every check read undefined and it
+// always 403'd.)
+async function populateAuth(req, res, next) {
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
+  try {
+    const payload = require('jsonwebtoken').verify(header.slice(7), process.env.JWT_SECRET);
+    if (payload.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
+    req.userId = payload.sub;
+    const fresh = await getUserRole(payload.sub).catch(() => undefined);
+    req.userRole = fresh === undefined ? payload.role : fresh;
+    req.role = req.userRole;
+    req.memberRoles = await getMemberRoleIds(payload.sub).catch(() => []);
+    return next();
+  } catch { return res.status(401).json({ error: 'Invalid token' }); }
+}
+app.get('/api/management/pending-counts', populateAuth, async (req, res) => {
   try {
     // Management gets the full review queue; Discord-Staff-only viewers get
     // just the pending USER REPORT count. User reports are DS-owned, so
@@ -8064,6 +8085,7 @@ async function handbookAuth(req, area) {
   const fresh = await getUserRole(payload.sub).catch(() => undefined);
   const role = fresh === undefined ? payload.role : fresh;
   req.userRole = role;
+  req.role = role;
   const canEdit = role === 'administration' || role === 'ownership';
   if (area === 'discordstaff') {
     if (canEdit) return { ok: true, canEdit };
