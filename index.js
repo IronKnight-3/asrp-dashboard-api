@@ -3811,10 +3811,120 @@ async function cadBodycamMinLevel(division) {
 }
 async function cadCanViewBodycam(req, division) {
   if (await cadCanManageDivision(req, division)) return true;
+  // Rank permission (set by the department head on the rank): grants
+  // bodycam viewing even below the level floor.
+  const rp = await cadRankPermsForUser(req, division);
+  if (rp.perms.has('viewBodycam')) return true;
   const min = await cadBodycamMinLevel(division);
   if (min == null) return false;
   const lvl = await cadViewerRankLevel(req, division);
   return lvl != null && lvl >= min;
+}
+// ─── CAD rank permissions (checked by department heads on each rank) ───
+// A person's permissions come from the rank on their roster entry for
+// that division. Legacy ranks created before permissions existed have
+// no permissions array: they keep the old behaviour (reports readable,
+// deployments head/management only) until a head saves the rank once.
+const CAD_RANK_PERMISSIONS = ['readReports', 'viewBodycam', 'manageDeployments'];
+function cadSanitizeRankPerms(v) {
+  if (!Array.isArray(v)) return null;
+  return CAD_RANK_PERMISSIONS.filter((p) => v.includes(p));
+}
+async function cadRankPermsForUser(req, division) {
+  const empty = { explicit: false, perms: new Set(), entry: null, rank: null };
+  const e = await CadRosterEntry.findOne({ guildId: GUILD_ID, discordId: req.userId, division }).lean().catch(() => null);
+  if (!e || e.status === 'terminated' || e.status === 'suspended') return { ...empty, entry: e };
+  if (!e.rankId) return { ...empty, entry: e };
+  const r = await CadRank.findById(e.rankId).lean().catch(() => null);
+  if (!r) return { ...empty, entry: e };
+  if (Array.isArray(r.permissions)) return { explicit: true, perms: new Set(r.permissions), entry: e, rank: r };
+  return { explicit: false, perms: new Set(), entry: e, rank: r };
+}
+async function cadUserPermissions(req, division) {
+  const mgmt = await cadIsMgmt(req);
+  const heads = await cadHeadsMap();
+  const isHead = heads[division] === req.userId;
+  const rp = await cadRankPermsForUser(req, division);
+  const has = (p) => mgmt || isHead || rp.perms.has(p);
+  return {
+    isMgmt: mgmt,
+    isHead,
+    // Legacy ranks (no explicit permissions saved yet) keep reading.
+    readReports: has('readReports') || !rp.explicit,
+    viewBodycam: has('viewBodycam'),
+    manageDeployments: has('manageDeployments'),
+    explicit: rp.explicit,
+  };
+}
+async function cadBoardAccess(req, division) {
+  if (await cadIsMgmt(req)) return true;
+  const heads = await cadHeadsMap();
+  if (heads[division] === req.userId) return true;
+  if (await cadIsDispatcherOf(req, division)) return true;
+  return (await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division }).catch(() => 0)) > 0;
+}
+// ─── CAD call reports + deployments ───
+const CadCallReport = mongoose.model('CadCallReport', new mongoose.Schema({}, { strict: false }));
+const CadDeployment = mongoose.model('CadDeployment', new mongoose.Schema({}, { strict: false }));
+const CAD_REPORT_OUTCOMES = ['Cleared', 'Arrest', 'Citation', 'Warning', 'Medical aid', 'Vehicle tow', 'No action', 'Other'];
+const CAD_DEPLOYMENT_CHANNEL_ID = '1459609016043835407';
+function cadDeploymentChannelId() {
+  return cadSanitizeChannelId(process.env.CAD_DEPLOYMENT_CHANNEL_ID) || CAD_DEPLOYMENT_CHANNEL_ID;
+}
+function cadStripMentions(s) {
+  return String(s || '').replace(/<@[!&]?\d+>/g, '').replace(/@everyone/gi, '').replace(/@here/gi, '').trim();
+}
+let _cadEmojiCache = { at: 0, list: null };
+async function cadGuildEmojis() {
+  if (_cadEmojiCache.list && Date.now() - _cadEmojiCache.at < 5 * 60 * 1000) return _cadEmojiCache.list;
+  const list = await discordRest('GET', `/guilds/${GUILD_ID}/emojis`).catch(() => null);
+  if (Array.isArray(list)) _cadEmojiCache = { at: Date.now(), list };
+  return Array.isArray(list) ? list : (_cadEmojiCache.list || []);
+}
+function cadPickServerEmoji(list, division) {
+  const kws = {
+    le: ['police', 'sheriff', 'badge', 'siren', 'leo', 'trooper', 'cop'],
+    fd: ['fire', 'emt', 'ambulance', 'medic'],
+    dot: ['tow', 'truck', 'wrench', 'mechanic'],
+  }[division] || [];
+  const general = ['megaphone', 'alert', 'deployment', 'radio', 'siren'];
+  const find = (words) => list.find((e) => words.some((w) => String(e.name || '').toLowerCase().includes(w)));
+  const e = find(kws) || find(general);
+  if (!e || !e.id) return '';
+  return e.animated ? `<a:${e.name}:${e.id}>` : `<:${e.name}:${e.id}>`;
+}
+async function cadDeploymentPingRoles(division) {
+  try {
+    const c = await CadConfig.findOne({ guildId: GUILD_ID, division: 'global' }).lean().catch(() => null);
+    const configured = (c?.deploymentPingRoleIds || {})[division];
+    if (Array.isArray(configured)) {
+      const clean = configured.map((r) => String(r)).filter((r) => /^\d{17,20}$/.test(r)).slice(0, 10);
+      if (clean.length) return clean;
+    }
+  } catch {}
+  return (CAD_DIVISION_ROLE_IDS[division] || []).slice(0, 10);
+}
+const CAD_DEPLOYMENT_COLORS = { le: 0x2563eb, fd: 0xdc2626, dot: 0xd97706 };
+const CAD_DEPLOYMENT_STATUS_LABELS = { active: 'Active', 'stood-down': 'Stood down', completed: 'Completed' };
+function cadDeploymentEmbed(dep, emojiToken) {
+  const created = dep.createdAt ? new Date(dep.createdAt) : new Date();
+  const unix = Math.floor(created.getTime() / 1000);
+  const fields = [
+    { name: 'Team', value: CAD_DIVISION_LABELS[dep.division] || dep.division, inline: true },
+    { name: 'Issued by', value: `<@${dep.issuedById}>${dep.issuedByCallsign ? ` (${dep.issuedByCallsign})` : ''}`, inline: true },
+    { name: 'When', value: `<t:${unix}:F>\n<t:${unix}:R>`, inline: true },
+  ];
+  if (dep.location) fields.push({ name: 'Location', value: String(dep.location).slice(0, 1024), inline: false });
+  if (dep.details) fields.push({ name: 'Details', value: String(dep.details).slice(0, 1024), inline: false });
+  if (Number(dep.requestedCount) > 0) fields.push({ name: 'Units requested', value: String(dep.requestedCount), inline: true });
+  fields.push({ name: 'Status', value: CAD_DEPLOYMENT_STATUS_LABELS[dep.status] || dep.status, inline: true });
+  return {
+    title: `${emojiToken ? `${emojiToken} ` : ''}DEPLOYMENT — ${String(dep.title || 'Deployment').slice(0, 200)}`,
+    color: CAD_DEPLOYMENT_COLORS[dep.division] || 0x2563eb,
+    fields,
+    footer: { text: 'AKSRP CAD Deployment' },
+    timestamp: created.toISOString(),
+  };
 }
 // Bodycam storage channel: DB override (set in CAD Admin, stored on the
 // 'global' CadConfig doc) wins over env. Env accepts the canonical name
@@ -3943,7 +4053,12 @@ app.get('/api/cad/access', requireMember(), async (req, res) => {
   const dispMap = await cadDispatchersMap();
   const dispatchOf = CAD_DIVISIONS.filter((d) => (dispMap[d] || []).includes(req.userId));
   const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: 1 }).lean().catch(() => []);
-  res.json({ configured: true, hasAccess: mgmt || Object.values(divisionAccess).some(Boolean) || headOf.length > 0 || dispatchOf.length > 0, isMgmt: mgmt, divisionAccess, headOf, dispatchOf, heads: headsMap, characters: chars.map(cadPublicChar) });
+  const myPermissions = {};
+  for (const d of CAD_DIVISIONS) {
+    const p = await cadUserPermissions(req, d);
+    myPermissions[d] = { readReports: p.readReports, viewBodycam: p.viewBodycam || await cadCanViewBodycam(req, d), manageDeployments: p.manageDeployments };
+  }
+  res.json({ configured: true, hasAccess: mgmt || Object.values(divisionAccess).some(Boolean) || headOf.length > 0 || dispatchOf.length > 0, isMgmt: mgmt, divisionAccess, headOf, dispatchOf, heads: headsMap, characters: chars.map(cadPublicChar), myPermissions });
 });
 app.get('/api/cad/codes', requireMember(), async (req, res) => {
   res.json({ codes: CAD_CODES, callTypes: CAD_CALL_TYPES, divisions: CAD_DIVISION_LABELS, statuses: CAD_STATUS_LABELS });
@@ -4090,7 +4205,7 @@ app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
     const isAssigned = !!ch && call.assignedCharacterId && String(ch._id) === String(call.assignedCharacterId);
     if (!mgmt && !sameDiv && !isAssigned && !isHead) return res.status(403).json({ error: 'You cannot act on this call.' });
     const by = ch ? `${ch.callsign} · ${ch.name}` : 'Management';
-    const { status, assignedCharacterId, note } = req.body || {};
+    const { status, assignedCharacterId, note, attach, detach } = req.body || {};
     const fields = {};
     const pushes = [];
     if (note && String(note).trim()) pushes.push({ at: new Date(), by, text: String(note).trim().slice(0, 1000) });
@@ -4108,6 +4223,26 @@ app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
         if (call.status === 'dispatched') fields.status = 'pending';
       }
     }
+    // Attach/detach: an extra unit joining this call (backup/second unit).
+    // Requires a logged-in CAD character on the same board (MDT/board).
+    if (attach || detach) {
+      if (!ch) return res.status(401).json({ error: 'Log your CAD character in first to attach to a call.' });
+      if (ch.division !== call.division) return res.status(403).json({ error: 'You can only attach to calls on your own board.' });
+      if (call.status === 'closed') return res.status(400).json({ error: 'That call is closed.' });
+      const attachedUnits = Array.isArray(call.attachedUnits) ? call.attachedUnits : [];
+      const already = attachedUnits.find((u) => String(u.characterId) === String(ch._id));
+      if (attach) {
+        if (String(call.assignedCharacterId || '') === String(ch._id)) return res.status(400).json({ error: 'You are already the assigned unit on this call.' });
+        if (!already) {
+          fields.attachedUnits = [...attachedUnits, { characterId: String(ch._id), callsign: ch.callsign, name: ch.name, discordId: req.userId, attachedAt: new Date() }].slice(-12);
+          pushes.push({ at: new Date(), by, text: `${ch.callsign} · ${ch.name} attached to this call` });
+        }
+      } else if (detach) {
+        if (!already) return res.status(400).json({ error: "You're not attached to this call." });
+        fields.attachedUnits = attachedUnits.filter((u) => String(u.characterId) !== String(ch._id));
+        pushes.push({ at: new Date(), by, text: `${ch.callsign} · ${ch.name} detached from this call` });
+      }
+    }
     if (status) {
       if (!CAD_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status.' });
       if (status === 'dispatched' && !fields.assignedCharacterId && !call.assignedCharacterId) return res.status(400).json({ error: 'Assign a unit before dispatching.' });
@@ -4121,6 +4256,214 @@ app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
     await CadCall.updateOne({ _id: call._id }, update);
     const out = await CadCall.findById(call._id).lean();
     res.json({ success: true, call: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── CAD call reports ───
+function cadReportPublic(r, canReadAll, perms) {
+  return { ...r, canEdit: r.discordId === perms._uid || perms.isHead || perms.isMgmt, canDelete: r.discordId === perms._uid || perms.isHead || perms.isMgmt, canReadAll };
+}
+async function cadResolveReportWriter(req, call) {
+  let ch = null;
+  const tok = req.headers['x-cad-token'];
+  if (tok) { try { const p = jwt.verify(tok, process.env.JWT_SECRET); if (p.type === 'cad') ch = await CadCharacter.findOne({ _id: p.cid, guildId: GUILD_ID }).lean().catch(() => null); } catch {} }
+  if (!ch || ch.division !== call.division) {
+    const mine = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId, division: call.division }).lean().catch(() => []);
+    ch = mine.find((c) => String(c._id) === String(call.assignedCharacterId || ''))
+      || mine.find((c) => (call.attachedUnits || []).some((u) => String(u.characterId) === String(c._id)))
+      || mine[0] || null;
+  }
+  const perms = await cadUserPermissions(req, call.division);
+  const assigned = !!ch && String(call.assignedCharacterId || '') === String(ch._id);
+  const attached = !!ch && (call.attachedUnits || []).some((u) => String(u.characterId) === String(ch._id));
+  const eligible = assigned || attached || perms.isMgmt || perms.isHead || await cadIsDispatcherOf(req, call.division);
+  return { character: ch, eligible, assigned, attached, perms };
+}
+app.post('/api/cad/calls/:id/reports', requireMember(), async (req, res) => {
+  try {
+    const call = await CadCall.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean();
+    if (!call) return res.status(404).json({ error: 'Call not found' });
+    const w = await cadResolveReportWriter(req, call);
+    if (!w.eligible) return res.status(403).json({ error: 'Only the assigned unit, attached units, dispatch or command can write a report on this call.' });
+    const body = cadStripMentions(req.body?.body).slice(0, 4000);
+    if (!body) return res.status(400).json({ error: 'Report body is required.' });
+    const title = cadStripMentions(req.body?.title).slice(0, 120) || `${call.type} — ${call.location || 'No location'}`;
+    const outcomeRaw = cadStripMentions(req.body?.outcome).slice(0, 80);
+    const outcome = CAD_REPORT_OUTCOMES.includes(outcomeRaw) ? outcomeRaw : (outcomeRaw || null);
+    const report = await CadCallReport.create({
+      guildId: GUILD_ID, callId: String(call._id), division: call.division,
+      callType: call.type, callLocation: call.location || '', callStatus: call.status,
+      characterId: w.character ? String(w.character._id) : null,
+      discordId: req.userId,
+      callsign: w.character?.callsign || (w.perms.isHead ? 'Command' : 'Staff'),
+      name: w.character?.name || await cadResolveName(req.userId),
+      title, body, outcome,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    await cadTimeline(call._id, w.character ? `${w.character.callsign} · ${w.character.name}` : 'Command', `Wrote a call report (${title})`);
+    await writeAudit(req.userId, 'cad.report_write', 'cad_call_report', String(report._id), { callId: String(call._id), division: call.division });
+    res.status(201).json({ success: true, report });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/calls/:id/reports', requireMember(), async (req, res) => {
+  try {
+    const call = await CadCall.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean();
+    if (!call) return res.status(404).json({ error: 'Call not found' });
+    if (!(await cadBoardAccess(req, call.division))) return res.status(403).json({ error: 'No access to this board.' });
+    const perms = await cadUserPermissions(req, call.division);
+    const w = await cadResolveReportWriter(req, call);
+    const filter = { guildId: GUILD_ID, callId: String(call._id) };
+    if (!perms.readReports) filter.discordId = req.userId;
+    const rows = await CadCallReport.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ reports: rows.map((r) => cadReportPublic(r, perms.readReports, { ...perms, _uid: req.userId })), canWrite: w.eligible, canReadAll: perms.readReports });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/reports', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || '');
+    if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Pick a division board (LE, FD or DOT).' });
+    if (!(await cadBoardAccess(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+    const perms = await cadUserPermissions(req, division);
+    const filter = { guildId: GUILD_ID, division };
+    if (!perms.readReports) filter.discordId = req.userId;
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    if (q) {
+      const rx = new RegExp(escapeRegExp(q), 'i');
+      filter.$or = [{ title: rx }, { body: rx }, { name: rx }, { callsign: rx }, { callType: rx }];
+    }
+    const rows = await CadCallReport.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ reports: rows.map((r) => cadReportPublic(r, perms.readReports, { ...perms, _uid: req.userId })), canReadAll: perms.readReports });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/reports/:id', requireMember(), async (req, res) => {
+  try {
+    const report = await CadCallReport.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!report) return res.status(404).json({ error: 'Report not found' });
+    const perms = await cadUserPermissions(req, report.division);
+    if (report.discordId !== req.userId && !perms.isHead && !perms.isMgmt) return res.status(403).json({ error: 'Only the author, your department head or management can edit this report.' });
+    const fields = { updatedAt: new Date() };
+    if (typeof req.body?.body === 'string' && req.body.body.trim()) fields.body = cadStripMentions(req.body.body).slice(0, 4000);
+    if (typeof req.body?.title === 'string') fields.title = cadStripMentions(req.body.title).slice(0, 120) || report.title;
+    if (typeof req.body?.outcome === 'string') fields.outcome = cadStripMentions(req.body.outcome).slice(0, 80) || null;
+    if (!fields.body && !fields.title && fields.outcome === undefined) return res.status(400).json({ error: 'Nothing to update.' });
+    fields.editedBy = req.userId; fields.editedAt = new Date();
+    await CadCallReport.updateOne({ _id: report._id }, { $set: fields });
+    await writeAudit(req.userId, 'cad.report_edit', 'cad_call_report', String(report._id), {});
+    res.json({ success: true, report: await CadCallReport.findById(report._id).lean() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/cad/reports/:id', requireMember(), async (req, res) => {
+  try {
+    const report = await CadCallReport.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!report) return res.status(404).json({ error: 'Report not found' });
+    const perms = await cadUserPermissions(req, report.division);
+    if (report.discordId !== req.userId && !perms.isHead && !perms.isMgmt) return res.status(403).json({ error: 'Only the author, your department head or management can delete this report.' });
+    await CadCallReport.deleteOne({ _id: report._id });
+    await writeAudit(req.userId, 'cad.report_delete', 'cad_call_report', String(report._id), { callId: report.callId });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── CAD deployments (pings a team in Discord) ───
+app.post('/api/cad/deployments', requireMember(), async (req, res) => {
+  try {
+    const target = String(req.body?.division || '');
+    if (!['le', 'fd', 'dot'].includes(target)) return res.status(400).json({ error: 'Pick the team to deploy (Law Enforcement, Fire / EMS or DOT).' });
+    const perms = await cadUserPermissions(req, target);
+    if (!perms.manageDeployments) return res.status(403).json({ error: `You need the Manage Deployments permission on your ${CAD_DIVISION_LABELS[target]} rank to send a deployment (department heads and management always can).` });
+    const title = cadStripMentions(req.body?.title).slice(0, 120);
+    if (!title) return res.status(400).json({ error: 'Deployment title is required.' });
+    const location = cadStripMentions(req.body?.location).slice(0, 140);
+    const details = cadStripMentions(req.body?.details).slice(0, 1000);
+    let requestedCount = parseInt(req.body?.requestedCount, 10);
+    if (!Number.isFinite(requestedCount) || requestedCount < 0) requestedCount = 0;
+    requestedCount = Math.min(50, requestedCount);
+    const pingRoles = await cadDeploymentPingRoles(target);
+    const channelId = cadDeploymentChannelId();
+    const myChars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId, division: target }).lean().catch(() => []);
+    const myChar = myChars[0] || null;
+    const draft = {
+      guildId: GUILD_ID, division: target, title, location: location || null, details: details || null,
+      requestedCount, status: 'active',
+      issuedById: req.userId, issuedByName: await cadResolveName(req.userId),
+      issuedByCallsign: myChar?.callsign || null, issuedByCharacterName: myChar?.name || null,
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    let emoji = '';
+    try { emoji = cadPickServerEmoji(await cadGuildEmojis(), target); } catch {}
+    const embed = cadDeploymentEmbed(draft, emoji);
+    let msg = null;
+    try {
+      msg = await discordRest('POST', `/channels/${channelId}/messages`, {
+        content: pingRoles.length ? pingRoles.map((r) => `<@&${r}>`).join(' ') : undefined,
+        embeds: [embed],
+        allowed_mentions: { roles: pingRoles, parse: [] },
+      });
+    } catch (e) {
+      return res.status(502).json({ error: `Could not post the deployment to the Discord deployments channel (${channelId}) — check the bot can post and mention roles there. (${e.message})` });
+    }
+    const dep = await CadDeployment.create({ ...draft, discordChannelId: channelId, discordMessageId: msg?.id || null, pingedRoleIds: pingRoles, emojiToken: emoji || null });
+    await writeAudit(req.userId, 'cad.deployment_create', 'cad_deployment', String(dep._id), { division: target, title });
+    res.status(201).json({ success: true, deployment: dep });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/deployments', requireMember(), async (req, res) => {
+  try {
+    const mgmt = await cadIsMgmt(req);
+    let divisions;
+    if (req.query.division) {
+      const d = String(req.query.division);
+      if (!['le', 'fd', 'dot'].includes(d)) return res.status(400).json({ error: 'Invalid division.' });
+      if (!(await cadBoardAccess(req, d))) return res.status(403).json({ error: 'No access to this board.' });
+      divisions = [d];
+    } else if (mgmt) {
+      divisions = ['le', 'fd', 'dot'];
+    } else {
+      const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).select('division').lean().catch(() => []);
+      const heads = await cadHeadsMap();
+      const dispMap = await cadDispatchersMap();
+      divisions = [...new Set([...chars.map((c) => c.division), ...Object.entries(heads).filter(([, id]) => id === req.userId).map(([d]) => d), ...CAD_DIVISIONS.filter((d) => (dispMap[d] || []).includes(req.userId))])].filter((d) => ['le', 'fd', 'dot'].includes(d));
+    }
+    const rows = await CadDeployment.find({ guildId: GUILD_ID, division: { $in: divisions } }).sort({ createdAt: -1 }).limit(50).lean();
+    const permsCache = {};
+    const out = [];
+    for (const dep of rows) {
+      if (!permsCache[dep.division]) permsCache[dep.division] = await cadUserPermissions(req, dep.division);
+      const p = permsCache[dep.division];
+      out.push({ ...dep, canManage: p.manageDeployments || dep.issuedById === req.userId, ackedByMe: (dep.acknowledgedBy || []).some((a) => a.discordId === req.userId) });
+    }
+    res.json({ deployments: out });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/deployments/:id/acknowledge', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const dep = await CadDeployment.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!dep) return res.status(404).json({ error: 'Deployment not found' });
+    const ch = req.cadChar;
+    if (ch.division !== dep.division) return res.status(403).json({ error: "This deployment is for another team — acknowledge it from that team's MDT." });
+    if (dep.status !== 'active') return res.status(400).json({ error: 'This deployment is no longer active.' });
+    const acks = Array.isArray(dep.acknowledgedBy) ? dep.acknowledgedBy : [];
+    if (!acks.some((a) => String(a.characterId) === String(ch._id))) {
+      acks.push({ characterId: String(ch._id), callsign: ch.callsign, name: ch.name, discordId: req.userId, at: new Date() });
+    }
+    await CadDeployment.updateOne({ _id: dep._id }, { $set: { acknowledgedBy: acks, updatedAt: new Date() } });
+    res.json({ success: true, deployment: await CadDeployment.findById(dep._id).lean() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/deployments/:id', requireMember(), async (req, res) => {
+  try {
+    const dep = await CadDeployment.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!dep) return res.status(404).json({ error: 'Deployment not found' });
+    const status = String(req.body?.status || '');
+    if (!['active', 'stood-down', 'completed'].includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+    const perms = await cadUserPermissions(req, dep.division);
+    if (!perms.manageDeployments && dep.issuedById !== req.userId) return res.status(403).json({ error: 'Only the issuer, a rank with Manage Deployments, your department head or management can change this deployment.' });
+    await CadDeployment.updateOne({ _id: dep._id }, { $set: { status, updatedAt: new Date(), ...(status !== 'active' ? { stoodDownAt: new Date(), stoodDownBy: req.userId } : {}) } });
+    const updated = await CadDeployment.findById(dep._id).lean();
+    // Best-effort: reflect the new status on the Discord embed.
+    if (updated.discordMessageId && updated.discordChannelId) {
+      try { await discordRest('PATCH', `/channels/${updated.discordChannelId}/messages/${updated.discordMessageId}`, { embeds: [cadDeploymentEmbed(updated, updated.emojiToken || '')] }); } catch {}
+    }
+    await writeAudit(req.userId, 'cad.deployment_status', 'cad_deployment', String(dep._id), { status });
+    res.json({ success: true, deployment: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 async function maybeSendDutySummary(ch) {
@@ -4212,7 +4555,9 @@ app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
   const bodycamMinLevels = {};
   for (const div of CAD_DIVISIONS) bodycamMinLevels[div] = await cadBodycamMinLevel(div);
   const bodycamChannelId = await cadBodycamChannelId();
-  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId });
+  const deploymentPingRoles = {};
+  for (const d of ['le', 'fd', 'dot']) deploymentPingRoles[d] = await cadDeploymentPingRoles(d);
+  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId, deploymentChannelId: cadDeploymentChannelId(), deploymentPingRoles });
 });
 app.post('/api/cad/admin/heads', requireMember(), async (req, res) => {
   if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can assign department heads.' });
@@ -4253,8 +4598,9 @@ app.post('/api/cad/ranks', requireMember(), async (req, res) => {
     lvl = (top?.level ?? 0) + 1;
   }
   lvl = Math.min(999, Math.max(0, lvl));
-  const rank = await CadRank.create({ guildId: GUILD_ID, division, name: nm, level: lvl, createdAt: new Date() });
-  await writeAudit(req.userId, 'cad.rank_create', 'cad_rank', String(rank._id), { division, name: nm, level: lvl });
+  const perms = cadSanitizeRankPerms(req.body?.permissions);
+  const rank = await CadRank.create({ guildId: GUILD_ID, division, name: nm, level: lvl, ...(perms ? { permissions: perms } : {}), createdAt: new Date() });
+  await writeAudit(req.userId, 'cad.rank_create', 'cad_rank', String(rank._id), { division, name: nm, level: lvl, permissions: perms });
   res.status(201).json({ success: true, rank });
 });
 app.patch('/api/cad/ranks/:id', requireMember(), async (req, res) => {
@@ -4265,6 +4611,8 @@ app.patch('/api/cad/ranks/:id', requireMember(), async (req, res) => {
   if (typeof req.body?.name === 'string' && req.body.name.trim()) fields.name = req.body.name.trim().slice(0, 60);
   const lvl = parseInt(req.body?.level, 10);
   if (Number.isFinite(lvl)) fields.level = Math.min(999, Math.max(0, lvl));
+  const perms = cadSanitizeRankPerms(req.body?.permissions);
+  if (perms) fields.permissions = perms;
   if (!Object.keys(fields).length) return res.status(400).json({ error: 'Nothing to update.' });
   await CadRank.updateOne({ _id: rank._id }, { $set: fields });
   if (fields.name) await CadRosterEntry.updateMany({ guildId: GUILD_ID, rankId: String(rank._id) }, { $set: { rankName: fields.name } }).catch(() => null);
@@ -4408,6 +4756,21 @@ app.post('/api/cad/admin/bodycam-channel', requireMember(), async (req, res) => 
     await CadConfig.updateOne({ guildId: GUILD_ID, division: 'global' }, { $set: { guildId: GUILD_ID, division: 'global', bodycamChannelId: channelId, updatedBy: req.userId, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
     await writeAudit(req.userId, 'cad.bodycam_channel_set', 'cad_config', channelId, { channel: ch.name || null });
     res.json({ success: true, channelId, channelName: ch.name || null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/admin/deployment-roles', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can set deployment ping roles.' });
+    const division = String(req.body?.division || '');
+    if (!['le', 'fd', 'dot'].includes(division)) return res.status(400).json({ error: 'Pick a team (LE, FD or DOT).' });
+    const raw = Array.isArray(req.body?.roleIds) ? req.body.roleIds : String(req.body?.roleIds || '').split(/[\s,]+/);
+    const roleIds = raw.map((r) => String(r).trim().replace(/<@&|>/g, '')).filter((r) => /^\d{17,20}$/.test(r)).slice(0, 10);
+    const cur = await CadConfig.findOne({ guildId: GUILD_ID, division: 'global' }).lean().catch(() => null);
+    const existing = (cur?.deploymentPingRoleIds && typeof cur.deploymentPingRoleIds === 'object') ? cur.deploymentPingRoleIds : {};
+    const next = { ...existing, [division]: roleIds };
+    await CadConfig.updateOne({ guildId: GUILD_ID, division: 'global' }, { $set: { guildId: GUILD_ID, division: 'global', deploymentPingRoleIds: next, updatedBy: req.userId, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+    await writeAudit(req.userId, 'cad.deployment_roles', 'cad_config', division, { roleIds });
+    res.json({ success: true, division, roleIds });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 async function cadRadioAuthority(req, res, division) {
