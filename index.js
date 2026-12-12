@@ -8758,7 +8758,7 @@ const _wcEmergencyHash = (s) => require('crypto').createHash('sha256').update(St
 const WC_EMERGENCY_PASSWORD_SHA256 = '857f6e61ac3a1ce309b74b5272bec553c478932bc029648fa095c7955485ae5f';
 app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5), async (req, res) => {
   try {
-    const pw = req.body?.password;
+    const pw = typeof req.body?.password === 'string' ? req.body.password.trim() : req.body?.password;
     if (typeof pw !== 'string' || !pw) return res.status(400).json({ error: 'Owner password required.' });
     const expected = process.env.WEBCONTROL_EMERGENCY_PASSWORD ? _wcEmergencyHash(process.env.WEBCONTROL_EMERGENCY_PASSWORD) : WC_EMERGENCY_PASSWORD_SHA256;
     const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
