@@ -2371,10 +2371,10 @@ app.post('/api/admin/marketplace/revoke-role', requireRole(['ownership']), async
         await PremiumVC.deleteOne({ _id: vc._id }).catch(() => null);
       }
     }
-    // Plain-text DM like the bot (no V2 flags on a content-only message)
+    // V2 container DM — same card style as every other dashboard DM
     try {
       const dm = await discordRest('POST', '/users/@me/channels', { recipient_id: String(discordId) });
-      if (dm?.id) await discordRest('POST', `/channels/${dm.id}/messages`, { content: `<a:xmark:1482372774684000306> **Your ${tier.name} role has been revoked.**\n> **Reason:** ${reason || 'Revoked by the staff team'}` });
+      if (dm?.id) await discordRest('POST', `/channels/${dm.id}/messages`, { components: [C.container(C.text(`<a:xmark:1482372774684000306> **Your ${tier.name} role has been revoked.**\n> **Reason:** ${reason || 'Revoked by the staff team'}`))], flags: C.FLAGS_COMPONENTS_V2 });
     } catch {}
     await writeAudit(req.userId, 'marketplace.role_revoke', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId, reason: reason || null });
     res.json({ success: true });
