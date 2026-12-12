@@ -6359,6 +6359,19 @@ app.delete('/api/handbooks/:id', async (req, res) => {
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Discord server emojis for the handbook editor picker (cached 5 min).
+let _emojiCache = { at: 0, data: null };
+app.get('/api/emojis', requireMember(), async (req, res) => {
+  try {
+    if (_emojiCache.data && Date.now() - _emojiCache.at < 300000) return res.json({ emojis: _emojiCache.data });
+    const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/emojis`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+    if (!r.ok) return res.status(502).json({ error: `Discord emoji list failed (${r.status}).` });
+    const arr = await r.json().catch(() => []);
+    const emojis = (Array.isArray(arr) ? arr : []).map((e) => ({ id: String(e.id), name: e.name, animated: !!e.animated, url: `https://cdn.discordapp.com/emojis/${e.id}.${e.animated ? 'gif' : 'png'}?size=64` }));
+    _emojiCache = { at: Date.now(), data: emojis };
+    res.json({ emojis });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/management/feedback', requireMember(), async (req, res) => {
   try {
     if (!(await feedbackAccess(req))) return res.status(403).json({ error: 'Management or High Ranks only.' });
