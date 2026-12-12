@@ -7771,8 +7771,10 @@ app.get('/api/management/trainings', requireMember(), async (req, res) => {
 app.get('/api/management/trainings/trainees', requireMember(), async (req, res) => {
   try {
     if (!(await trainingAccess(req))) return res.status(403).json({ error: 'Training Team or management only.' });
-    const members = await discordRest('GET', `/guilds/${GUILD_ID}/members?role=${TRAINEE_ROLE_ID}`).catch(() => []);
-    const list = Array.isArray(members) ? members : [];
+    // NOTE: Discord defaults members?role= to limit=1 — without &limit=1000
+    // only the first role holder came back and got shown as the lone 'trainee'.
+    const members = await discordRest('GET', `/guilds/${GUILD_ID}/members?role=${TRAINEE_ROLE_ID}&limit=1000`).catch(() => []);
+    const list = (Array.isArray(members) ? members : []).filter((m) => m.user && !m.user.bot);
     const ids = list.map((m) => String(m.user?.id || '')).filter(Boolean);
     const [nameMap, sessions, shifts] = await Promise.all([
       trainingNameMap(ids),
@@ -7794,7 +7796,10 @@ app.get('/api/management/trainings/trainees', requireMember(), async (req, res) 
       const a = att.get(id) || { count: 0, passes: 0, lastAt: null };
       const fs = firstShift.get(id) || null;
       return { discordId: id, username: list.find((m) => String(m.user?.id) === id)?.user?.username || null, robloxName: nameMap.get(id) || null, trainings: a.count, passes: a.passes, lastTrainingAt: a.lastAt, trained: a.passes > 0, firstShiftAt: fs, firstShiftDone: !!fs };
-    }).sort((a, b) => String(a.username || a.robloxName || '').localeCompare(String(b.username || b.robloxName || '')));
+    }).sort((a, b) => String(a.username || a.robloxName || '').localeCompare(String(b.username || b.robloxName || '')))
+      // Already onboarded (did a first shift with no recorded pass — e.g.
+      // trained before session tracking existed): they're staff, not trainees.
+      .filter((t) => !(t.firstShiftDone && !t.trained));
     res.json({ trainees });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
