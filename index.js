@@ -2110,7 +2110,7 @@ function dsLadderRankForRoles(roleIds) {
 function dsIsDivisionMember(roleIds) {
   return (roleIds || []).some((id) => DS_DIVISION_ROLE_IDS.includes(id));
 }
-const APPEAL_TYPES = { ban: 'Ban Appeal', erlc_ban: 'ER:LC Ban Appeal', kick: 'Kick Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Other Appeal' };
+const APPEAL_TYPES = { ban: 'Ban Appeal', erlc_ban: 'ER:LC Ban Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Other Appeal' };
 
 const memberRolesCache = new Map();
 async function getMemberRoleIds(discordId) {
@@ -2240,9 +2240,9 @@ function appealContainer(appeal) {
 
 // Eligibility gate: only real cases can be appealed. Ban appeals need an
 // actual ban on record (a Discord ban entry, a ban ModCase with no later
-// unban, or an active ER:LC ban for the Roblox name given); kick appeals
-// need a kick on record; blacklist appeals need an active blacklist
-// entry. 'Other' stays open for general help requests.
+// unban, or an active ER:LC ban for the Roblox name given); blacklist
+// appeals need an active blacklist entry. 'Other' stays open for
+// general help requests.
 async function appealEligibility(discordId, type, robloxUsername) {
   if (type === 'ban') {
     try {
@@ -2271,11 +2271,6 @@ async function appealEligibility(discordId, type, robloxUsername) {
     if (b) return { ok: true };
     return { ok: false, error: "We couldn't find an active ER:LC ban for that Roblox username. Double-check the spelling, or choose 'Something else' below and explain — staff will look into it." };
   }
-  if (type === 'kick') {
-    const k = await ModCase.findOne({ userId: discordId, action: 'kick' }).lean().catch(() => null);
-    if (k) return { ok: true };
-    return { ok: false, error: "We couldn't find a kick on record for your account, so a kick appeal isn't available. If something else happened, choose 'Something else' below." };
-  }
   if (type === 'ticket_blacklist') {
     const bl = await TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId: discordId }, { discordId }] }).lean().catch(() => null);
     if (bl) return { ok: true };
@@ -2292,7 +2287,7 @@ app.get('/api/appeals/context', async (req, res) => {
   try {
     const discordId = getJwtDiscordId(req);
     if (!discordId) return res.status(401).json({ error: 'Sign in with Discord first.' });
-    const [me, latestCase, banEligibility, erlcEligibility, kickEligibility, blacklistEligibility] = await Promise.all([
+    const [me, latestCase, banEligibility, erlcEligibility, blacklistEligibility] = await Promise.all([
       fetchDiscordUserById(discordId),
       getLatestModCase(discordId, 'ban').catch(() => null),
       appealEligibility(discordId, 'ban').catch(() => ({ ok: true })),
@@ -2300,7 +2295,6 @@ app.get('/api/appeals/context', async (req, res) => {
         const verif = await Verification.findOne({ discordId }).lean().catch(() => null);
         return verif?.robloxUsername ? appealEligibility(discordId, 'erlc_ban', verif.robloxUsername).catch(() => ({ ok: true })) : { ok: false };
       })(),
-      appealEligibility(discordId, 'kick').catch(() => ({ ok: true })),
       appealEligibility(discordId, 'ticket_blacklist').catch(() => ({ ok: true })),
     ]);
     const created = snowflakeCreatedAt(discordId);
@@ -2310,7 +2304,7 @@ app.get('/api/appeals/context', async (req, res) => {
       avatar: me?.avatar || null,
       accountCreatedAt: created ? created.toISOString() : null,
       latestCase,
-      eligibility: { ban: banEligibility.ok !== false, erlc_ban: erlcEligibility.ok !== false, kick: kickEligibility.ok !== false, ticket_blacklist: blacklistEligibility.ok !== false },
+      eligibility: { ban: banEligibility.ok !== false, erlc_ban: erlcEligibility.ok !== false, ticket_blacklist: blacklistEligibility.ok !== false },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
