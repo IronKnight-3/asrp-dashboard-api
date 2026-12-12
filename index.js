@@ -8710,6 +8710,17 @@ app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, r
       LeaveOfAbsence.find({ guildId: GUILD_ID, discordId: id }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []),
       Shift.find({ guildId: GUILD_ID, discordId: id }).sort({ startedAt: -1 }).limit(10).lean().catch(() => []),
     ]);
+    // Investigation files: linked Roblox identity → watchdog alerts +
+    // ER:LC punishments; tickets this person handled as staff.
+    const verif = await Verification.findOne({ discordId: id }).lean().catch(() => null);
+    const robloxUsername = verif ? await verifRobloxName(verif).catch(() => null) : null;
+    const robloxId = verif?.robloxId ? String(verif.robloxId) : null;
+    const nameRe = robloxUsername ? new RegExp(`^${escapeRegExp(robloxUsername)}$`, 'i') : null;
+    const [watchdogAlerts, erlcPunishments, handledTickets] = await Promise.all([
+      (robloxId || nameRe) ? WatchdogAlert.find({ guildId: GUILD_ID, $or: [...(robloxId ? [{ targetRobloxId: robloxId }] : []), ...(nameRe ? [{ targetUsername: nameRe }] : [])] }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []) : [],
+      (robloxId || nameRe) ? ErlcPunishment.find({ guildId: GUILD_ID, $or: [...(robloxId ? [{ robloxId }] : []), ...(nameRe ? [{ robloxUsername: nameRe }, { robloxName: nameRe }, { username: nameRe }] : [])] }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []) : [],
+      Ticket.find({ guildId: GUILD_ID, $or: [{ claimedBy: id }, { closedBy: id }] }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []),
+    ]);
     const slimTicket = (t) => ({ _id: t._id, ticketNumber: t.ticketNumber ?? null, typeKey: t.typeKey || t.type || null, status: t.status, createdAt: t.createdAt, closedAt: t.closedAt || null, rating: t.rating ?? null });
     const slimAppeal = (a) => ({ _id: a._id, type: a.type, status: a.status, reason: String(a.reason || '').slice(0, 200) || null, reportedUser: a.reportedUser || null, createdAt: a.createdAt, reviewedBy: a.reviewedBy || null });
     res.json({
@@ -8718,6 +8729,10 @@ app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, r
       staffInfractions: staffInfr, discordStaffInfractions: dsInfr, modCases,
       tickets: tickets.map(slimTicket), appeals: appeals.map(slimAppeal), loas,
       recentShifts: recentShifts.map(s => ({ startedAt: s.startedAt, endedAt: s.endedAt || null, durationMs: s.durationMs || null, status: s.status })),
+      verification: verif ? { robloxId, robloxUsername, verifiedAt: verif.verifiedAt || null } : null,
+      watchdogAlerts: watchdogAlerts.map(a => ({ _id: a._id, type: a.alertType || a.type || 'Alert', status: a.status || 'pending', reason: String(a.aiReason || a.reason || '').slice(0, 240) || null, suggestedPunishment: a.suggestedPunishment || null, repeatWindowCount: a.repeatWindowCount ?? null, kills: Array.isArray(a.recentKills) ? a.recentKills.length : null, createdAt: a.createdAt || null })),
+      erlcPunishments: erlcPunishments.map(p => ({ _id: p._id, type: p.type || 'punishment', status: p.status || null, reason: String(p.reason || '').slice(0, 200) || null, punishmentId: p.punishmentId || null, createdAt: p.createdAt || p.timestamp || null })),
+      handledTickets: handledTickets.map(slimTicket),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
