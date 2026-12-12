@@ -9267,13 +9267,32 @@ function developerPasswordOk(pw) {
   const want = Buffer.from(expected, 'hex');
   return got.length === want.length && require('crypto').timingSafeEqual(got, want);
 }
+// Mirroring onto the bot WITHOUT touching bot files: the bot gates
+// commands as "has role OR is guild owner" (see its utils/permissions.js),
+// so granting the bot's Manager role makes manager-gated bot commands
+// (e.g. /botconfig) work for developers. A few spots check the owner's
+// exact user ID instead (e.g. /shutdown) and stay owner-only. Override
+// with BOT_MANAGER_ROLE_ID if that role is ever recreated.
+const BOT_MANAGER_ROLE_ID = process.env.BOT_MANAGER_ROLE_ID || '1482023429719724225';
+async function syncDeveloperBotRole(discordId, grant) {
+  try {
+    if (grant) await addRole(discordId, BOT_MANAGER_ROLE_ID, 'Web Developer granted via dashboard');
+    else await removeRole(discordId, BOT_MANAGER_ROLE_ID, 'Web Developer revoked via dashboard');
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
 app.get('/api/webcontrol/developers', requirePhysicalOwner, async (req, res) => {
   const list = await WebDeveloper.find({ guildId: GUILD_ID }).sort({ createdAt: 1 }).lean().catch(() => []);
   const developers = await Promise.all((list || []).map(async (d) => {
     const u = await fetchDiscordUserById(d.discordId).catch(() => null);
     return { discordId: String(d.discordId), username: u?.username || null, globalName: u?.global_name || null, addedBy: d.addedBy || null, createdAt: d.createdAt || null };
   }));
-  res.json({ developers });
+  // Backfill: developers granted before bot-role sync existed get the
+  // bot Manager role now (best-effort, never fails the list).
+  for (const d of developers) { syncDeveloperBotRole(d.discordId, true).catch(() => {}); }
+  res.json({ developers, botManagerRoleId: BOT_MANAGER_ROLE_ID });
 });
 app.post('/api/webcontrol/developers', rateLimit('wc-developers', 60000, 5), requirePhysicalOwner, async (req, res) => {
   try {
@@ -9288,8 +9307,9 @@ app.post('/api/webcontrol/developers', rateLimit('wc-developers', 60000, 5), req
       { upsert: true }
     );
     invalidateWebDeveloperCache();
-    await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, {}).catch(() => {});
-    res.json({ success: true });
+    const botRoleSync = await syncDeveloperBotRole(discordId, true);
+    await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { botRoleSync: botRoleSync.ok ? 'granted' : `failed: ${botRoleSync.error}` }).catch(() => {});
+    res.json({ success: true, botRoleSync });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.delete('/api/webcontrol/developers/:discordId', rateLimit('wc-developers', 60000, 5), requirePhysicalOwner, async (req, res) => {
@@ -9299,8 +9319,9 @@ app.delete('/api/webcontrol/developers/:discordId', rateLimit('wc-developers', 6
     if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Invalid Discord user ID.' });
     await WebDeveloper.deleteOne({ guildId: GUILD_ID, discordId });
     invalidateWebDeveloperCache();
-    await writeAudit(req.userId, 'webcontrol.developer.remove', 'web_developer', discordId, {}).catch(() => {});
-    res.json({ success: true });
+    const botRoleSync = await syncDeveloperBotRole(discordId, false);
+    await writeAudit(req.userId, 'webcontrol.developer.remove', 'web_developer', discordId, { botRoleSync: botRoleSync.ok ? 'revoked' : `failed: ${botRoleSync.error}` }).catch(() => {});
+    res.json({ success: true, botRoleSync });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
