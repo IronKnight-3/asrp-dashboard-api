@@ -236,6 +236,19 @@ async function fetchErlcStatus() {
 // down active deployments so stale incidents never linger on boards.
 // The CAD frontend also blocks dispatch while serverUp === false.
 let _cadServerWasUp = null;
+let _cadDownSince = null;
+let _cadDownStreak = 0;
+// CAD up/down must key off ACTUAL players in-game, not the session-panel
+// override: a stale 'offline' override (planned shutdown pressed, server
+// later restarted by hand) reported isOnline=false while people were
+// in-game and blocked/reset the CAD on a live server.
+function cadServerIsUp(s) {
+  if (!s) return null;
+  return s.players > 0 || s.isOnline === true;
+}
+function cadServerDownConfirmed() {
+  return _cadDownSince !== null && Date.now() - _cadDownSince > 20000;
+}
 async function resetCadForServerDown() {
   const now = new Date();
   const [callsRes, panicsRes] = await Promise.all([
@@ -258,9 +271,21 @@ async function resetCadForServerDown() {
 setInterval(async () => {
   try {
     const s = await fetchErlcStatus();
-    const up = s.isOnline !== false;
-    if (_cadServerWasUp === true && !up) await resetCadForServerDown().catch((e) => console.error('[cad] server-down reset failed:', e.message));
-    _cadServerWasUp = up;
+    const up = cadServerIsUp(s);
+    if (up === true) {
+      _cadDownSince = null;
+      _cadDownStreak = 0;
+      _cadServerWasUp = true;
+    } else if (up === false) {
+      if (_cadDownSince === null) _cadDownSince = Date.now();
+      _cadDownStreak++;
+      // Destructive reset only after ~60s of confirmed-empty readings, so
+      // a transient ER:LC API blip can never wipe live calls/deployments.
+      if ((_cadServerWasUp === true || _cadServerWasUp === null) && _cadDownStreak >= 2) {
+        await resetCadForServerDown().catch((e) => console.error('[cad] server-down reset failed:', e.message));
+        _cadServerWasUp = false;
+      }
+    }
   } catch {}
 }, 30000);
 // Spawned vehicles with license plates (ER:LC v2: GET /v2/server?Vehicles=true
@@ -4285,7 +4310,7 @@ app.post('/api/cad/character/login', requireMember(), async (req, res) => {
 app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
-    try { const _es = await fetchErlcStatus(); if (_es.isOnline === false) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' }); } catch {}
+    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' });
     const { callType, type, location, description, priority, division } = req.body || {};
     const typeName = String(callType || type || 'Other').trim().slice(0, 80) || 'Other';
     const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
@@ -4373,7 +4398,12 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
     const callsRaw = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
     const calls = callsRaw.map((c) => ({ ...c, location: cadCleanLocation(c.location) }));
     let serverUp = null;
-    try { serverUp = (await fetchErlcStatus()).isOnline !== false; } catch {}
+    try {
+      const _up = cadServerIsUp(await fetchErlcStatus());
+      if (_up === true) _cadDownSince = null;
+      else if (_up === false && _cadDownSince === null) _cadDownSince = Date.now();
+      serverUp = !cadServerDownConfirmed();
+    } catch {}
     res.json({ calls, isMgmt: mgmt, myDivisions: [...myDivs], serverUp });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -4973,7 +5003,7 @@ app.post('/api/cad/radio/call', requireMember(), async (req, res) => {
     const { division, type, location, description, priority, code10 } = req.body || {};
     if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Invalid division.' });
     if (!(await cadRadioAuthority(req, res, division))) return;
-    try { const _es = await fetchErlcStatus(); if (_es.isOnline === false) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' }); } catch {}
+    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' });
     const typeName = String(type || 'Other').trim().slice(0, 80) || 'Other';
     const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
     const div = known?.division && known.division !== 'civ' ? division : division;
@@ -6563,6 +6593,51 @@ app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
   const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(25);
   res.json(alerts);
+});
+
+// Watchdog stats for Administration → Overview (last 30 days).
+app.get('/api/admin/watchdog-stats', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const now = Date.now();
+    const rows = await WatchdogAlert.find({ guildId: GUILD_ID, createdAt: { $gte: new Date(now - 30 * 86400000) } }).select('alertType status actionTaken actedAt createdAt targetUsername targetRobloxId').lean().catch(() => []) || [];
+    const byType = {};
+    const byAction = {};
+    const byTarget = new Map();
+    const byDay = new Array(14).fill(0);
+    let pending = 0, decided = 0, actioned = 0, respSum = 0, respN = 0, total7 = 0;
+    for (const a of rows) {
+      const type = a.alertType || 'Kill feed alert';
+      byType[type] = (byType[type] || 0) + 1;
+      if (!a.status || a.status === 'pending' || a.status === 'open') pending++; else decided++;
+      if (a.actionTaken) byAction[a.actionTaken] = (byAction[a.actionTaken] || 0) + 1;
+      if (a.status === 'actioned') actioned++;
+      if (a.createdAt && new Date(a.createdAt).getTime() > now - 7 * 86400000) total7++;
+      if (a.actedAt && a.createdAt) {
+        const mins = (new Date(a.actedAt).getTime() - new Date(a.createdAt).getTime()) / 60000;
+        if (mins >= 0 && mins < 43200) { respSum += mins; respN++; }
+      }
+      const key = String(a.targetRobloxId || a.targetUsername || 'unknown');
+      const cur = byTarget.get(key) || { name: a.targetUsername || key, count: 0, lastAt: null };
+      cur.count++;
+      if (!cur.lastAt || new Date(a.createdAt) > new Date(cur.lastAt)) cur.lastAt = a.createdAt;
+      byTarget.set(key, cur);
+      const dayIdx = Math.floor((now - new Date(a.createdAt).getTime()) / 86400000);
+      if (dayIdx >= 0 && dayIdx < 14) byDay[13 - dayIdx]++;
+    }
+    res.json({
+      total30: rows.length,
+      total7,
+      pending,
+      actioned,
+      dismissed: Math.max(0, decided - actioned),
+      actionRate: decided ? Math.round((actioned / decided) * 100) : null,
+      avgResponseMin: respN ? Math.round(respSum / respN) : null,
+      byType: Object.entries(byType).map(([type, count]) => ({ type, count })).sort((x, y) => y.count - x.count),
+      byAction,
+      byDay,
+      topRepeat: [...byTarget.values()].filter((t) => t.count > 1).sort((x, y) => y.count - x.count).slice(0, 5),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // Kick / Ban / Dismiss a watchdog alert (route was missing — buttons always failed)
@@ -9487,7 +9562,7 @@ async function cadPanicScope(req) {
 app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
-    try { const _es = await fetchErlcStatus(); if (_es.isOnline === false) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' }); } catch {}
+    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' });
     if (ch.division === 'civ') return res.status(403).json({ error: 'The panic button is for on-duty division units only.' });
     const location = String(req.body?.location || '').trim().slice(0, 180) || 'Not provided';
     const panic = await CadPanic.create({
