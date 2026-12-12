@@ -9269,7 +9269,11 @@ function developerPasswordOk(pw) {
 }
 app.get('/api/webcontrol/developers', requirePhysicalOwner, async (req, res) => {
   const list = await WebDeveloper.find({ guildId: GUILD_ID }).sort({ createdAt: 1 }).lean().catch(() => []);
-  res.json({ developers: (list || []).map((d) => ({ discordId: d.discordId, addedBy: d.addedBy || null, createdAt: d.createdAt || null })) });
+  const developers = await Promise.all((list || []).map(async (d) => {
+    const u = await fetchDiscordUserById(d.discordId).catch(() => null);
+    return { discordId: String(d.discordId), username: u?.username || null, globalName: u?.global_name || null, addedBy: d.addedBy || null, createdAt: d.createdAt || null };
+  }));
+  res.json({ developers });
 });
 app.post('/api/webcontrol/developers', rateLimit('wc-developers', 60000, 5), requirePhysicalOwner, async (req, res) => {
   try {
