@@ -2110,7 +2110,7 @@ function dsLadderRankForRoles(roleIds) {
 function dsIsDivisionMember(roleIds) {
   return (roleIds || []).some((id) => DS_DIVISION_ROLE_IDS.includes(id));
 }
-const APPEAL_TYPES = { ban: 'Ban Appeal', erlc_ban: 'ER:LC Ban Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Other Appeal' };
+const APPEAL_TYPES = { ban: 'Ban Appeal', erlc_ban: 'ER:LC Ban Appeal', ticket_blacklist: 'Ticket Blacklist Appeal', other: 'Report a Discord User' };
 
 const memberRolesCache = new Map();
 async function getMemberRoleIds(discordId) {
@@ -2193,27 +2193,33 @@ async function getLatestModCase(discordId, type) {
 }
 function appealContainer(appeal) {
   const label = APPEAL_TYPES[appeal.type] || 'Appeal';
+  const isReport = appeal.type === 'other';
   const created = appeal.discordAccountCreatedAt ? Math.floor(new Date(appeal.discordAccountCreatedAt).getTime() / 1000) : null;
   const mc = appeal.latestModCase;
   const lines = [
-    `## ${appeal.status === 'pending' ? 'New Appeal' : `Appeal ${appeal.status === 'approved' ? 'Approved' : 'Denied'}`}`,
+    `## ${appeal.status === 'pending' ? (isReport ? 'New User Report' : 'New Appeal') : isReport ? `Report ${appeal.status === 'approved' ? 'Actioned' : 'Dismissed'}` : `Appeal ${appeal.status === 'approved' ? 'Approved' : 'Denied'}`}`,
     `**Type:** ${label}`,
-    `**Appellant:** <@${appeal.discordId}> (${appeal.discordUsername})`,
+    `**${isReport ? 'Reported by' : 'Appellant'}:** <@${appeal.discordId}> (${appeal.discordUsername})`,
     `**Discord ID:** ${appeal.discordId}${created ? ` · **Account created:** <t:${created}:D>` : ''}`,
+    ...(appeal.reportedUser ? [`**Reported user:** ${appeal.reportedUser}`] : []),
     ...(appeal.robloxUsername ? [`**Roblox username:** ${appeal.robloxUsername}`] : []),
     ...(appeal.caseNumber ? [`**Related case:** #${appeal.caseNumber}`] : []),
     `**Submitted:** <t:${Math.floor(new Date(appeal.createdAt).getTime() / 1000)}:R>`,
     '',
-    '**Mod case on record:**',
-    mc
-      ? `Case \`${mc.caseId}\` (${mc.action})${mc.moderatorId ? ` by <@${mc.moderatorId}>` : ''}${mc.timestamp ? ` · <t:${Math.floor(new Date(mc.timestamp).getTime() / 1000)}:D>` : ''}\n> ${mc.reason}`
-      : '*No matching mod case found for this user.*',
-    '',
-    '**Why were you banned?**',
+    ...(isReport ? [] : [
+      '**Mod case on record:**',
+      mc
+        ? `Case \`${mc.caseId}\` (${mc.action})${mc.moderatorId ? ` by <@${mc.moderatorId}>` : ''}${mc.timestamp ? ` · <t:${Math.floor(new Date(mc.timestamp).getTime() / 1000)}:D>` : ''}\n> ${mc.reason}`
+        : '*No matching mod case found for this user.*',
+      '',
+    ]),
+    `**${isReport ? 'What happened?' : 'Why were you banned?'}**`,
     `> ${String(appeal.whyBanned || '').split('\n').join('\n> ')}`,
-    `**When were you banned?** ${appeal.bannedWhen || 'Not specified'}`,
-    '**What would you do if somebody else does it?**',
-    `> ${String(appeal.whatWouldYouDo || '').split('\n').join('\n> ')}`,
+    `**${isReport ? 'When did it happen?' : 'When were you banned?'}** ${appeal.bannedWhen || 'Not specified'}`,
+    ...(isReport ? [] : [
+      '**What would you do if somebody else does it?**',
+      `> ${String(appeal.whatWouldYouDo || '').split('\n').join('\n> ')}`,
+    ]),
   ];
   if (appeal.statement) {
     lines.push('', '**Anything else:**', `> ${String(appeal.statement).split('\n').join('\n> ')}`);
@@ -2222,15 +2228,15 @@ function appealContainer(appeal) {
     lines.push('', `**Reviewed by:** <@${appeal.reviewedBy}>`);
     if (appeal.reviewNote) lines.push(`**Review note:** ${appeal.reviewNote}`);
   } else {
-    lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may approve or deny this appeal.`);
+    lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may ${isReport ? 'action or dismiss this report' : 'approve or deny this appeal'} — or review it on the Discord Staff page.`);
   }
   const parts = [C.text(lines.join('\n').slice(0, 3900))];
   const appealEvidence = [...new Set((Array.isArray(appeal.evidenceUrls) ? appeal.evidenceUrls : []).filter((u) => /^https:\/\//i.test(String(u || ''))))].slice(0, 5);
   if (appealEvidence.length) parts.push(C.mediaGallery(appealEvidence.map((u) => ({ url: u, spoiler: true }))));
   if (appeal.status === 'pending') {
     parts.push(C.actionRow(
-      C.button({ customId: `appeal_approve_${appeal._id}`, label: 'Approve Appeal', style: C.BTN_STYLE.SUCCESS }),
-      C.button({ customId: `appeal_deny_${appeal._id}`, label: 'Deny Appeal', style: C.BTN_STYLE.DANGER }),
+      C.button({ customId: `appeal_approve_${appeal._id}`, label: isReport ? 'Action Report' : 'Approve Appeal', style: C.BTN_STYLE.SUCCESS }),
+      C.button({ customId: `appeal_deny_${appeal._id}`, label: isReport ? 'Dismiss Report' : 'Deny Appeal', style: C.BTN_STYLE.DANGER }),
     ));
   }
   const reviewUrl = sitePageUrl('/discord-staff');
@@ -2259,7 +2265,7 @@ async function appealEligibility(discordId, type, robloxUsername) {
       }).lean().catch(() => null);
       if (erlcBan) return { ok: true };
     }
-    return { ok: false, error: "We couldn't find an active ban for your account, so a ban appeal isn't available. If you think that's a mistake, choose 'Something else' below and explain — Discord Staff will look into it." };
+    return { ok: false, error: "We couldn't find an active ban for your account, so a ban appeal isn't available. If you need help with a ban, open a support ticket in the Discord — or use 'Report a Discord user' below if someone broke the rules." };
   }
   if (type === 'erlc_ban') {
     const name = String(robloxUsername || '').trim();
@@ -2269,12 +2275,12 @@ async function appealEligibility(discordId, type, robloxUsername) {
       robloxUsername: new RegExp(`^${escapeRegExp(name)}$`, 'i'),
     }).lean().catch(() => null);
     if (b) return { ok: true };
-    return { ok: false, error: "We couldn't find an active ER:LC ban for that Roblox username. Double-check the spelling, or choose 'Something else' below and explain — staff will look into it." };
+    return { ok: false, error: "We couldn't find an active ER:LC ban for that Roblox username. Double-check the spelling, or open a support ticket in the Discord for help." };
   }
   if (type === 'ticket_blacklist') {
     const bl = await TicketBlacklist.findOne({ guildId: GUILD_ID, $or: [{ userId: discordId }, { discordId }] }).lean().catch(() => null);
     if (bl) return { ok: true };
-    return { ok: false, error: "You're not currently on the ticket blacklist, so that appeal type isn't available. If you need help with something else, choose 'Something else' below." };
+    return { ok: false, error: "You're not currently on the ticket blacklist, so that appeal type isn't available. If you need to report a Discord user, choose 'Report a Discord user' below." };
   }
   return { ok: true };
 }
@@ -2313,13 +2319,13 @@ app.post('/api/appeals', async (req, res) => {
   try {
     const discordId = getJwtDiscordId(req);
     if (!discordId) return res.status(401).json({ error: 'Sign in with Discord to file an appeal.' });
-    const { type, robloxUsername, caseNumber, whyBanned, bannedWhen, whatWouldYouDo, statement } = req.body || {};
+    const { type, robloxUsername, caseNumber, whyBanned, bannedWhen, whatWouldYouDo, statement, reportedUser } = req.body || {};
     if (!APPEAL_TYPES[type]) return res.status(400).json({ error: 'Choose what kind of appeal this is.' });
     const why = String(whyBanned || '').trim();
     const wouldDo = String(whatWouldYouDo || '').trim();
-    if (why.length < 10) return res.status(400).json({ error: 'Please tell us why you were banned (at least 10 characters).' });
+    if (why.length < 10) return res.status(400).json({ error: type === 'other' ? 'Please describe what happened (at least 10 characters).' : 'Please tell us why you were banned (at least 10 characters).' });
     if (why.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
-    if (wouldDo.length < 10) return res.status(400).json({ error: 'Please tell us what you would do if somebody else did the same (at least 10 characters).' });
+    if (type !== 'other' && wouldDo.length < 10) return res.status(400).json({ error: 'Please tell us what you would do if somebody else did the same (at least 10 characters).' });
     if (wouldDo.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
     const when = String(bannedWhen || '').trim().slice(0, 100) || null;
     const extra = String(statement || '').trim().slice(0, 4000);
@@ -2330,9 +2336,13 @@ app.post('/api/appeals', async (req, res) => {
     // One pending appeal at a time + a short cooldown after a denial, so
     // the queue can't be spammed. Approved users unbanned can re-offend
     // later — only a *pending* one blocks, plus 7 days after a denial.
-    const pending = await Appeal.findOne({ discordId, status: 'pending' }).lean().catch(() => null);
-    if (pending) return res.status(409).json({ error: 'You already have an appeal pending review. Discord Staff will DM you the outcome — please wait for that decision before filing again.' });
-    const lastDenied = await Appeal.findOne({ discordId, status: 'denied' }).sort({ reviewedAt: -1, createdAt: -1 }).lean().catch(() => null);
+    // Reports ('other') get their own pending slot and don't trigger the
+    // 7-day appeal cooldown (and vice versa) — reporting a user shouldn't
+    // block a real ban appeal, and a denied appeal shouldn't block a report.
+    const isReport = type === 'other';
+    const pending = await Appeal.findOne({ discordId, status: 'pending', type: isReport ? 'other' : { $ne: 'other' } }).lean().catch(() => null);
+    if (pending) return res.status(409).json({ error: isReport ? 'You already have a user report pending review. Discord Staff will DM you the outcome — please wait for that decision before filing another.' : 'You already have an appeal pending review. Discord Staff will DM you the outcome — please wait for that decision before filing again.' });
+    const lastDenied = isReport ? null : await Appeal.findOne({ discordId, status: 'denied', type: { $ne: 'other' } }).sort({ reviewedAt: -1, createdAt: -1 }).lean().catch(() => null);
     if (lastDenied) {
       const decidedAt = new Date(lastDenied.reviewedAt || lastDenied.createdAt).getTime();
       if (Date.now() - decidedAt < 7 * 24 * 60 * 60 * 1000) {
@@ -2343,7 +2353,7 @@ app.post('/api/appeals', async (req, res) => {
     const eligibility = await appealEligibility(discordId, type, robloxUsername);
     if (!eligibility.ok) return res.status(400).json({ error: eligibility.error });
 
-    let latestModCase = await getLatestModCase(discordId, type).catch(() => null);
+    let latestModCase = type === 'other' ? null : await getLatestModCase(discordId, type).catch(() => null);
     if (type === 'erlc_ban' && robloxUsername) {
       const eb = await ErlcPunishment.findOne({ guildId: GUILD_ID, type: 'ban', status: 'active', robloxUsername: new RegExp(`^${escapeRegExp(String(robloxUsername).trim())}$`, 'i') }).sort({ timestamp: -1 }).lean().catch(() => null);
       if (eb) latestModCase = { caseId: eb.punishmentId, action: 'ban', reason: eb.reason, timestamp: eb.timestamp, moderatorId: eb.loggedById || null };
@@ -2360,11 +2370,12 @@ app.post('/api/appeals', async (req, res) => {
       discordUsername,
       discordAccountCreatedAt: snowflakeCreatedAt(discordId),
       type,
-      robloxUsername: String(robloxUsername || '').trim().slice(0, 64) || null,
+      robloxUsername: type === 'other' ? null : (String(robloxUsername || '').trim().slice(0, 64) || null),
+      reportedUser: type === 'other' ? (String(reportedUser || '').trim().slice(0, 200) || null) : null,
       caseNumber: type === 'erlc_ban' ? (String(caseNumber || '').trim().slice(0, 64) || null) : (/^\d{1,8}$/.test(String(caseNumber || '').trim()) ? String(caseNumber).trim() : null),
       whyBanned: why,
       bannedWhen: when,
-      whatWouldYouDo: wouldDo,
+      whatWouldYouDo: wouldDo || null,
       statement: extra || null,
       evidenceUrls: appealEvidenceUrls,
       latestModCase,
@@ -2398,7 +2409,7 @@ app.get('/api/appeals/mine', async (req, res) => {
 // can't help, it redirects the user to a human support ticket.
 const SUPPORT_KB = [
   { keys: ['sign in', 'login', 'log in', 'discord login', 'cant login', "can't login", 'sign-in'], answer: "To sign in, use the \"Sign in with Discord\" button. Make sure:\n1) You're signing in with the Discord account you use for the server.\n2) Popup/redirect blockers are off for this site.\n3) You accept the Discord authorization screen.\nAfter login, staff roles are detected automatically — if you still land on the wrong page, tell support which page you see." },
-  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — while signed in it's in the left sidebar under Community → Appeals (path: /appeals on this dashboard). You don't need to be in the Discord anymore, just sign in with Discord. The form types are exactly: Ban appeal, ER:LC ban appeal, Ticket blacklist appeal, and Something else (use Something else for anything else and explain). Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time, and 7 days between a denied appeal and the next one." },
+  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — while signed in it's in the left sidebar under Community → Appeals (path: /appeals on this dashboard). You don't need to be in the Discord anymore, just sign in with Discord. The form types are exactly: Ban appeal, ER:LC ban appeal, Ticket blacklist appeal, and Report a Discord user (use that to report a Discord user — it goes to the Discord Staff team for review). Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time (reports have their own slot), and 7 days between a denied appeal and the next one." },
   { keys: ['banned', 'ban appeal status', 'my appeal', 'pending appeal'], answer: "Your appeal status is shown under \"Your appeals\" on the Appeals page, and you'll get a DM when Discord Staff reviews it. Reviews can take a few days — please don't file duplicates, it slows things down." },
   { keys: ['play', 'join', 'server status', 'session', 'timezone'], answer: "The Play page (in the sidebar, for server members) shows live ER:LC server status and a Quick Join link. Session times are calculated from member timezones — set yours in Personal Settings (gear icon) so we schedule sessions at good times." },
   { keys: ['afk'], answer: "Your default AFK reason is set in Personal Settings (gear icon next to your profile) under \"Default AFK reason\". /afk in Discord uses it when you don't type a reason." },
@@ -2447,11 +2458,11 @@ async function aiChatAnswer(message, history, appealsUrl) {
     const appealsFact = appealsUrl ? `Official appeals link (use exactly this if you give a direct link): ${appealsUrl}` : 'No configured appeals URL is available right now; refer only to the in-dashboard Appeals page and do not invent a domain.';
     const system = [
       'You are the friendly help assistant for the AKSRP (Arkansas State Roleplay) Discord server website/dashboard. Answer ONLY basic questions about using this website: signing in with Discord, the Appeals page, the Play page (ER:LC server status/quick join), Personal Settings (timezone, default AFK reason), tickets, and general page access/roles. Keep answers short (2-5 sentences), steps numbered when helpful.',
-      'GROUNDING RULES (strict): Do not invent/guess URLs, domains, page names, sidebar/menu locations, button labels, form fields, appeal types, counts, times, or features. Only state facts listed below. Never output a full URL/domain unless it is the official appeals link listed below. If a detail is not listed, say you cannot verify that and direct the user to a human support ticket — or, if banned and unable to access Discord, to an appeal of type "Something else" describing the problem.',
+      'GROUNDING RULES (strict): Do not invent/guess URLs, domains, page names, sidebar/menu locations, button labels, form fields, appeal types, counts, times, or features. Only state facts listed below. Never output a full URL/domain unless it is the official appeals link listed below. If a detail is not listed, say you cannot verify that and direct the user to a human support ticket — or, if banned and unable to access Discord, to a "Report a Discord user" submission describing the problem.',
       'FACTS YOU MAY USE:',
       `- Appeals are filed on this dashboard at the /appeals path. ${appealsFact}`,
       '- While signed in, Appeals is in the LEFT SIDEBAR under the Community section, labelled "Appeals" (not a top navigation bar).',
-      '- The appeal form types are exactly: Ban appeal; ER:LC ban appeal; Ticket blacklist appeal; Something else. There is NO Kick appeal type and NO Mute appeal type. For kicks, mutes, or anything else, tell the user to choose "Something else" and explain what happened.',
+      '- The appeal/report form types are exactly: Ban appeal; ER:LC ban appeal; Ticket blacklist appeal; Report a Discord user (for reporting a Discord user to the Discord Staff team). There is NO Kick appeal type, NO Mute appeal type, and NO "Something else" type. For rule-breaking users, tell the user to choose "Report a Discord user" and describe what happened.',
       '- Banned users do not need to be in the Discord to appeal; signing in with Discord is enough. Ban appeal approved = unbanned automatically and DM\'d. One pending appeal at a time; 7 days after a denial before filing again.',
       '- Play is in the left sidebar labelled "Play" for server members and shows ER:LC status/quick join. Personal Settings is the gear icon by the profile in the sidebar bottom.',
       'Never invent staff-only information, never discuss moderation decisions, punishments, or specific users. If the question is about a specific punishment/appeal outcome or anything outside basic website help, use the cannot-verify/support-ticket direction above.',
@@ -2581,19 +2592,22 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
     if (appeal.logChannelId && appeal.logMessageId) {
       await editChannelMessage(appeal.logChannelId, appeal.logMessageId, { components: [appealContainer(appeal.toObject())] }).catch(() => {});
     }
+    const isReport = appeal.type === 'other';
     const dmLines = [
-      status === 'approved' ? '### Appeal approved' : '### Appeal denied',
-      status === 'approved'
-        ? 'Your appeal was approved by the Discord Staff team.'
-        : 'Your appeal was reviewed and denied by the Discord Staff team.',
+      isReport
+        ? (status === 'approved' ? '### Report actioned' : '### Report dismissed')
+        : (status === 'approved' ? '### Appeal approved' : '### Appeal denied'),
+      isReport
+        ? (status === 'approved' ? 'Thanks for reporting — Discord Staff reviewed your report and took action.' : 'Discord Staff reviewed your report and closed it without action.')
+        : (status === 'approved' ? 'Your appeal was approved by the Discord Staff team.' : 'Your appeal was reviewed and denied by the Discord Staff team.'),
       ...(effects.length ? [`Action taken: ${effects.join(', ')}.`] : []),
       ...(appeal.reviewNote ? [`Note from staff: ${appeal.reviewNote}`] : []),
       '',
-      'You can view your appeals any time on the dashboard.',
+      isReport ? 'You can view your reports any time on the dashboard.' : 'You can view your appeals any time on the dashboard.',
     ];
     const dmParts = [C.text(dmLines.join('\n'))];
     const appealsUrl = sitePageUrl('/appeals');
-    if (appealsUrl) dmParts.push(C.actionRow(C.button({ label: 'View my appeals', style: C.BTN_STYLE.LINK, url: appealsUrl })));
+    if (appealsUrl) dmParts.push(C.actionRow(C.button({ label: isReport ? 'View my reports' : 'View my appeals', style: C.BTN_STYLE.LINK, url: appealsUrl })));
     await sendDM(appeal.discordId, { components: [C.container(...dmParts)] }).catch(() => {});
 
     await writeAudit(req.userId, 'appeal.review', 'appeal', String(appeal._id), { status, type: appeal.type, effects });
