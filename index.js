@@ -8683,6 +8683,87 @@ app.get('/api/public/ban-check', rateLimit('bancheck', 60000, 10), async (req, r
     res.json({ query: q, displayName, banned: !!(discordBan || erlcBan), discordBan, erlcBan });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// ─── Public changelog + appeal/application status lookup ───
+const ChangelogEntry = mongoose.model('ChangelogEntry', new mongoose.Schema({}, { strict: false }));
+const CHANGELOG_TAGS = ['update', 'event', 'fix', 'announcement'];
+async function seedChangelog() {
+  try {
+    const n = await ChangelogEntry.countDocuments({}).catch(() => 0);
+    if (n > 0) return;
+    await ChangelogEntry.create({
+      title: 'Welcome to the AKSRP Changelog',
+      body: 'This is where we post server updates, events and fixes so everyone can follow along.\n\nRecent additions include the MDT tablet in CAD, watchdog alerts with suggested punishments, LOA coverage warnings and early returns, ticket transcripts, and staff investigation files in the user dossier.',
+      tag: 'announcement', pinned: true, published: true, createdBy: 'system', createdAt: new Date(),
+    });
+  } catch {}
+}
+app.get('/api/public/changelog', rateLimit('changelog', 60000, 30), async (req, res) => {
+  try {
+    await seedChangelog();
+    const rows = await ChangelogEntry.find({ published: true }).sort({ pinned: -1, createdAt: -1 }).limit(50).lean();
+    res.json({ entries: rows.map((e) => ({ _id: e._id, title: e.title, body: e.body, tag: e.tag || 'update', pinned: !!e.pinned, createdAt: e.createdAt })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/changelog', requireRole(['ownership']), async (req, res) => {
+  try {
+    const rows = await ChangelogEntry.find({}).sort({ pinned: -1, createdAt: -1 }).limit(100).lean();
+    res.json({ entries: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/changelog', requireRole(['ownership']), async (req, res) => {
+  try {
+    const title = String(req.body?.title || '').trim().slice(0, 140);
+    const body = String(req.body?.body || '').trim().slice(0, 6000);
+    const tag = CHANGELOG_TAGS.includes(req.body?.tag) ? req.body.tag : 'update';
+    if (title.length < 3) return res.status(400).json({ error: 'Give the entry a title (at least 3 characters).' });
+    if (body.length < 3) return res.status(400).json({ error: 'Write something in the entry body.' });
+    const doc = await ChangelogEntry.create({ title, body, tag, pinned: !!req.body?.pinned, published: req.body?.published !== false, createdBy: req.userId, createdAt: new Date(), updatedAt: new Date() });
+    await writeAudit(req.userId, 'changelog.create', 'changelog', String(doc._id), { title, tag }).catch(() => {});
+    res.status(201).json({ entry: doc });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/admin/changelog/:id', requireRole(['ownership']), async (req, res) => {
+  try {
+    const doc = await ChangelogEntry.findById(req.params.id).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Entry not found.' });
+    const set = { updatedAt: new Date() };
+    if (typeof req.body?.title === 'string' && req.body.title.trim().length >= 3) set.title = req.body.title.trim().slice(0, 140);
+    if (typeof req.body?.body === 'string' && req.body.body.trim().length >= 3) set.body = req.body.body.trim().slice(0, 6000);
+    if (CHANGELOG_TAGS.includes(req.body?.tag)) set.tag = req.body.tag;
+    if (typeof req.body?.pinned === 'boolean') set.pinned = req.body.pinned;
+    if (typeof req.body?.published === 'boolean') set.published = req.body.published;
+    await ChangelogEntry.updateOne({ _id: doc._id }, { $set: set });
+    await writeAudit(req.userId, 'changelog.update', 'changelog', String(doc._id), { fields: Object.keys(set) }).catch(() => {});
+    res.json({ entry: await ChangelogEntry.findById(doc._id).lean() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/admin/changelog/:id', requireRole(['ownership']), async (req, res) => {
+  try {
+    const doc = await ChangelogEntry.findById(req.params.id).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Entry not found.' });
+    await ChangelogEntry.deleteOne({ _id: doc._id });
+    await writeAudit(req.userId, 'changelog.delete', 'changelog', String(doc._id), { title: doc.title }).catch(() => {});
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// Unified status timeline: recent applications + appeals for one Discord
+// ID (public, rate-limited, minimal disclosure — same pattern as ban-check).
+app.get('/api/public/appeal-check', rateLimit('appealcheck', 60000, 15), async (req, res) => {
+  try {
+    const id = String(req.query.discordId || '').trim();
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
+    const [apps, appeals] = await Promise.all([
+      ApplicationSubmission.find({ guildId: GUILD_ID, applicantId: id }).sort({ createdAt: -1 }).limit(5).lean().catch(() => []),
+      Appeal.find({ guildId: GUILD_ID, discordId: id }).sort({ createdAt: -1 }).limit(5).lean().catch(() => []),
+    ]);
+    res.json({
+      found: apps.length + appeals.length,
+      applications: apps.map((a) => ({ type: a.type, status: a.status, decision: a.decision || null, reviewReason: a.decision === 'denied' ? (a.reviewReason || null) : null, submittedAt: a.submittedAt || a.createdAt || null, reviewedAt: a.reviewedAt || null })),
+      appeals: appeals.map((a) => ({ type: a.type, status: a.status, reviewNote: a.status === 'denied' ? (a.reviewNote || null) : null, createdAt: a.createdAt || null, reviewedAt: a.reviewedAt || null })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── User dossier (staff investigation view) ───
 const DOSSIER_ROLES = ['management', 'ownership', 'administration', 'internal_affairs'];
 app.get('/api/management/dossier/search', requireRole(DOSSIER_ROLES), async (req, res) => {
