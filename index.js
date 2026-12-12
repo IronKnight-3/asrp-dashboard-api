@@ -1286,15 +1286,33 @@ app.patch('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res) 
 
 app.delete('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res) => {
   try {
+    const existing = await ErlcPunishment.findById(req.params.id).catch(() => null);
+    if (!existing) return res.status(404).json({ error: 'Punishment not found' });
+    if (existing.status === 'voided') return res.status(400).json({ error: 'This punishment is already voided' });
     const doc = await ErlcPunishment.findByIdAndUpdate(
       req.params.id,
       { $set: { status: 'voided', voidedBy: req.userId, voidedAt: new Date() } },
       { new: true }
     );
     if (!doc) return res.status(404).json({ error: 'Punishment not found' });
-    
-    await writeAudit(req.userId, 'punishment.void', 'punishment', req.params.id);
-    res.json({ success: true, doc });
+    // Voiding an active ban must also unban the player in ER:LC —
+    // otherwise the record says voided but they're still banned in-game.
+    // Skipped when another active ban for the same player remains.
+    let unbanned = false, unbanError = null, otherActiveBan = false;
+    if (existing.type === 'ban' && existing.status === 'active' && existing.robloxUsername) {
+      const others = await ErlcPunishment.countDocuments({
+        guildId: GUILD_ID, type: 'ban', status: 'active', _id: { $ne: existing._id },
+        $or: [{ robloxUsername: existing.robloxUsername }, ...(existing.robloxId ? [{ robloxId: existing.robloxId }] : [])],
+      }).catch(() => 0);
+      if (others > 0) otherActiveBan = true;
+      else {
+        const r = await runErlcCommand(`:unban ${existing.robloxUsername}`).catch(() => null);
+        if (r?.ok) unbanned = true;
+        else unbanError = r?.message || 'ER:LC unban command failed';
+      }
+    }
+    await writeAudit(req.userId, 'punishment.void', 'punishment', req.params.id, { type: existing.type, previousStatus: existing.status, unbanned, otherActiveBan, unbanError });
+    res.json({ success: true, doc, unbanned, otherActiveBan, unbanError });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
