@@ -406,24 +406,38 @@ async function writeAudit(actorId, action, targetType, targetId, meta = {}) {
 app.get('/api/me/role', async (req, res) => {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
-  const meRes = await fetch(`${DISCORD_API}/users/@me`, { headers: { Authorization: `Bearer ${authHeader.split(' ')[1]}` } });
-  if (!meRes.ok) return res.status(401).json({ error: 'Invalid token' });
-  const me = await meRes.json();
-  const role = await getUserRole(me.id);
-  const isServerOwner = (await getGuildOwnerId().catch(() => null)) === me.id;
-  const memberRoles = await getMemberRoleIds(me.id).catch(() => []);
-  const staffFlags = discordStaffTierFlags(memberRoles, me.id);
-  const highRankAccess = await userHighRankAccess(me.id, memberRoles).catch(() => false);
+  const bearer = authHeader.split(' ')[1];
+  // Preferred: our own session JWT (no Discord credential involved).
+  // Legacy fallback: a raw Discord access token (pre-migration frontend
+  // cookies) — resolved via Discord /users/@me as before.
+  let discordId = null;
+  let username = null;
+  try {
+    const p = require('jsonwebtoken').verify(bearer, process.env.JWT_SECRET);
+    if (p?.sub && p.type !== 'cad') { discordId = p.sub; username = p.username || null; }
+  } catch {}
+  if (!discordId) {
+    const meRes = await fetch(`${DISCORD_API}/users/@me`, { headers: { Authorization: `Bearer ${bearer}` } });
+    if (!meRes.ok) return res.status(401).json({ error: 'Invalid token' });
+    const me = await meRes.json();
+    discordId = me.id;
+    username = me.username;
+  }
+  const role = await getUserRole(discordId);
+  const isServerOwner = (await getGuildOwnerId().catch(() => null)) === discordId;
+  const memberRoles = await getMemberRoleIds(discordId).catch(() => []);
+  const staffFlags = discordStaffTierFlags(memberRoles, discordId);
+  const highRankAccess = await userHighRankAccess(discordId, memberRoles).catch(() => false);
   const canAccessTrainings = ['management', 'ownership'].includes(role) || memberRoles.includes(TRAINER_ROLE_ID) || memberRoles.includes(TRAINEE_ROLE_ID);
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess, canAccessTrainings });
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
-  const isMember = await getIsMember(me.id);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess, canAccessTrainings });
+  const isMember = await getIsMember(discordId);
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, discordId: me.id, username: me.username, ...staffFlags, highRankAccess, canAccessTrainings });
+  return res.json({ role: null, isMember: false, isServerOwner, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -498,6 +512,25 @@ app.post('/api/auth/exchange', rateLimit('auth', 60000, 30), async (req, res) =>
     const token = require('jsonwebtoken').sign({ sub: me.id, role }, process.env.JWT_SECRET, { expiresIn: '7d' });
     res.json({ token, role, discordId: me.id });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Session refresh: mint a fresh JWT from a current one (signature-checked
+// ignoring expiry, but only within 30 days of issue). Lets the frontend
+// keep a sliding our-own-session cookie instead of storing the raw Discord
+// access token in a long-lived cookie.
+app.post('/api/auth/refresh', rateLimit('refresh', 60000, 60), async (req, res) => {
+  const auth = req.headers.authorization;
+  if (!auth?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
+  let payload;
+  try { payload = require('jsonwebtoken').verify(auth.split(' ')[1], process.env.JWT_SECRET, { ignoreExpiration: true }); }
+  catch { return res.status(401).json({ error: 'Invalid token' }); }
+  if (!payload?.sub || payload.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!payload.iat || nowSec - payload.iat > 30 * 86400) return res.status(401).json({ error: 'Session expired — sign in again' });
+  let role = await getUserRole(payload.sub);
+  if (!role && (await getIsMember(payload.sub))) role = 'member';
+  const token = require('jsonwebtoken').sign({ sub: payload.sub, role }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token, role, discordId: payload.sub });
 });
 
 // ─── MEMBER-FACING (public /play page) ───
