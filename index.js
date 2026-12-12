@@ -184,10 +184,20 @@ async function _fetchErlcStatusLive() {
     const [u, i] = String(p || '').split(':');
     return { username: u, robloxId: i || undefined };
   });
+  const playerList = parse(playersArr);
+  const staffList = parse(staffArr);
+  // "Staff in-game" = staff entries who are actually connected as players.
+  // ER:LC's Staff array can include staff who aren't in-game right now (it
+  // returns entries even with no session running), which made headers show
+  // e.g. Staff 3 alongside 1/50 players.
+  const _pIds = new Set(playerList.map((p) => p.robloxId).filter(Boolean));
+  const _pNames = new Set(playerList.map((p) => String(p.username || '').toLowerCase()));
+  const staffInGame = staffList.filter((s) => (s.robloxId && _pIds.has(s.robloxId)) || _pNames.has(String(s.username || '').toLowerCase())).length;
   return {
     players: playersArr.length,
     queue: queueArr.length,
     staff: staffArr.length,
+    staffInGame,
     maxPlayers: root.MaxPlayers || root.maxPlayers || 40,
     joinCode: root.JoinKey || root.joinKey || 'N/A',
     // Mirror the bot's session panel logic exactly: an explicit override
@@ -196,9 +206,9 @@ async function _fetchErlcStatusLive() {
     // ER:LC API returns JoinKey/Staff even with no session running, so
     // the old "JoinKey present = online" check was always true.
     isOnline: _sessionOverride === 'online' ? true : _sessionOverride === 'offline' ? false : playersArr.length > 0,
-    playerList: parse(playersArr),
+    playerList,
     queueList: parse(queueArr),
-    staffList: parse(staffArr),
+    staffList,
   };
 }
 // 5s TTL cache + in-flight dedupe: many endpoints (overview, session,
@@ -560,7 +570,7 @@ app.get('/api/member/server-status', requireMember(), async (req, res) => {
       players: erlc.players ?? 0,
       maxPlayers: erlc.maxPlayers || 40,
       queue: erlc.queue ?? 0,
-      staffInGame: erlc.staff ?? 0,
+      staffInGame: erlc.staffInGame ?? erlc.staff ?? 0,
       staffOnDuty,
       staffOnBreak,
       joinCode: erlc.joinCode && erlc.joinCode !== 'N/A' ? erlc.joinCode : null,
@@ -1197,7 +1207,7 @@ app.get('/api/admin/session/status', requireRole(STAFF_ROLES), async (req, res) 
 app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const s = await fetchErlcStatus();
-    res.json({ players: s.playerList, queue: s.queueList, staff: s.staffList, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
+    res.json({ players: s.playerList, queue: s.queueList, staff: s.staffList, staffInGame: s.staffInGame, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
   } catch (err) {
     console.error('[ERLC players]', err.message);
     res.json({ players: [], queue: [], staff: [], isOnline: false, error: err.message });
