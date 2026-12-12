@@ -16,11 +16,12 @@ const BTN_STYLE = { PRIMARY: 1, SECONDARY: 2, SUCCESS: 3, DANGER: 4, LINK: 5 };
 
 function text(content) { return { type: T.TEXT_DISPLAY, content }; }
 function separator(divider = true) { return { type: T.SEPARATOR, spacing: 1, divider }; }
-function button({ customId, label, style = BTN_STYLE.SECONDARY, url = null, disabled = false }) {
+function button({ customId, label, style = BTN_STYLE.SECONDARY, url = null, disabled = false, emoji = null }) {
   const b = { type: T.BUTTON, style, label };
   if (customId) b.custom_id = customId;
   if (url) b.url = url;
   if (disabled) b.disabled = true;
+  if (emoji) b.emoji = emoji;
   return b;
 }
 function actionRow(...buttons) { return { type: T.ACTION_ROW, components: buttons }; }

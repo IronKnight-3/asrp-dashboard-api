@@ -5436,7 +5436,7 @@ async function _findBannerInChannel(filename) {
 // media gallery pointing at attachment://<filename>. Discord then serves
 // the image from its own storage forever, exactly like the bot's ticket
 // panels that upload local banner files.
-const BANNER_FILE_NAMES = ['Arkansas-infraction.png', 'Arkansas-footer.png', 'Arkansas-promotions.png', 'Arkansas-results.png', 'Arkansas-application.png', 'Arkansas_Banner11.png', 'Arkansas-innovation.png', 'Arkansas-sessions.png', 'Arkansas-startup.png', 'Arkansas-full.png', 'Arkansas-boost.png', 'Arkansas-shutdown.png'];
+const BANNER_FILE_NAMES = ['Arkansas-infraction.png', 'Arkansas-footer.png', 'Arkansas-promotions.png', 'Arkansas-results.png', 'Arkansas-application.png', 'Arkansas_Banner11.png', 'Arkansas_Banner.png', 'Arkansas-innovation.png', 'Arkansas-sessions.png', 'Arkansas-startup.png', 'Arkansas-full.png', 'Arkansas-boost.png', 'Arkansas-shutdown.png'];
 const _bannerFileCache = new Map();
 async function fetchBannerFile(filename) {
   if (_bannerFileCache.has(filename)) return _bannerFileCache.get(filename);
@@ -8445,7 +8445,8 @@ app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, r
 // ─── Giveaways: website connection to the bot's giveaway system ───
 // Shared `giveaways` collection (bot model Giveaway). The bot's 15s sweep
 // ends expired giveaways and announces winners; the website can list,
-// create (posts the start container + Enter button) and end early.
+// create (posts the bot's exact container — Join/Check Odds handled by
+// the bot) and end early.
 const Giveaway = mongoose.model('Giveaway', new mongoose.Schema({}, { strict: false }));
 app.get('/api/giveaways', requireMember(), async (req, res) => {
   try {
@@ -8461,6 +8462,36 @@ app.get('/api/giveaways/channels', requireRole(MGMT_ROLES), async (req, res) => 
     res.json({ channels: list });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Port of the bot's buildGiveawayContainer (commands/giveaway.js) — the
+// website posts the bot's exact embed (same banner media, text and
+// in-container buttons) so web-created giveaways are indistinguishable
+// from bot-created ones: Join/Check Odds work, entries count up, and the
+// bot sweep ends + announces them. Banner URLs keep the bot's filenames
+// so prepareBannerFiles rewrites them to durable file attachments
+// (the bot's signed CDN links have expired — same fix as sessions).
+const GIVEAWAY_BANNER_TOP = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576643757359763599/Arkansas_Banner.png?ex=6b0dab6c&is=6b0c59ec&hm=042997752f098a84f032013aca4835888cf5641fd878e00e0ab9ef4fed97bc51';
+const GIVEAWAY_BANNER_BOTTOM = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
+function buildGiveawayContainer({ prize, hostMention, pingContent, entries, winners, unixEnd, giveawayId }) {
+  return C.container(
+    C.mediaGallery([{ url: GIVEAWAY_BANNER_TOP }]),
+    C.text(
+      `# <:cheers:1515840421727834214> Giveaway\n` +
+      `-# CC: ${pingContent || 'None Specified'}\n\n` +
+      `**${hostMention}** hosted a new giveaway where you can win <:robux:1515840439452696586> **${prize}**, to join click the button below and make sure you meet the Requirements!\n\n` +
+      `<:cmgt:1516048706707914903> **Entries:** \`${entries}\`\n\n` +
+      `<:directive:1516048006699548794> **Host:** ${hostMention}\n\n` +
+      `<:clock_var_2:1515840425628270653> **Duration:** <t:${unixEnd}:R> (<t:${unixEnd}:F>)\n\n` +
+      `<:confetti:1515840427251597332> **Winners:** \`${winners}\`\n\n` +
+      `> You must stay active throughout the giveaway and have **24** hours to claim it via opening a ticket, otherwise it will be rerolled!\n\n` +
+      `-# ID: ${giveawayId}`
+    ),
+    C.actionRow(
+      C.button({ customId: 'giveaway_join', label: 'Join', style: C.BTN_STYLE.SUCCESS, emoji: { id: '1516101614229000212', name: '_active' } }),
+      C.button({ customId: 'giveaway_odds', label: 'Check Odds', style: C.BTN_STYLE.SECONDARY, emoji: { id: '1515840433547116685', name: 'id_card' } })
+    ),
+    C.mediaGallery([{ url: GIVEAWAY_BANNER_BOTTOM }]),
+  );
+}
 app.post('/api/giveaways', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const channelId = String(req.body?.channelId || '');
@@ -8494,16 +8525,18 @@ app.post('/api/giveaways', requireRole(MGMT_ROLES), async (req, res) => {
     }
     const endTime = new Date(Date.now() + minutes * 60000);
     const doc = await Giveaway.create({ guildId: GUILD_ID, channelId, prize, winnerCount, endTime, ended: false, entries: [], hostId: req.userId, pingContent, createdAt: new Date() });
-    const container = C.container(
-      C.mediaGallery([{ url: 'https://i.postimg.cc/gkB0LRs6/image.png' }]),
-      C.text(`# <:cheers:1515840421727834214> Giveaway\n-# CC: ${pingContent || 'None Specified'}\n\n**<:robux:1515840439452696586> Prize:** **${prize}**\n\n**<:confetti:1515840427251597332> Winners:** ${winnerCount}\n**<:clock_var_2:1515840425628270653> Ends:** <t:${Math.floor(endTime.getTime() / 1000)}:R>\nHosted by <@${req.userId}> — hit **Enter** below to join!`),
-      C.mediaGallery([{ url: 'https://i.postimg.cc/rmcy29y6/image.png' }]),
-    );
-    const row = { type: 1, components: [{ type: 2, style: 3, label: 'Enter', emoji: { name: '🎉' }, custom_id: `giveaway_enter_${doc._id}` }] };
-    let sent;
-    try {
-      sent = await discordRest('POST', `/channels/${channelId}/messages`, { flags: 32768, components: [container, row], allowed_mentions: { parse: [] } });
-    } catch (e) { await Giveaway.deleteOne({ _id: doc._id }).catch(() => {}); return res.status(502).json({ error: `Discord rejected the giveaway post: ${e.message}` }); }
+    const container = buildGiveawayContainer({
+      prize,
+      hostMention: `<@${req.userId}>`,
+      pingContent,
+      entries: 0,
+      winners: winnerCount,
+      unixEnd: Math.floor(endTime.getTime() / 1000),
+      giveawayId: `GWAY-${Date.now().toString(36).toUpperCase()}`,
+    });
+    const prep = await prepareBannerFiles([container]).catch(() => null);
+    const sent = await sendChannelMessage(channelId, prep ? { components: prep.components, files: prep.files } : { components: [container] });
+    if (!sent?.id) { await Giveaway.deleteOne({ _id: doc._id }).catch(() => {}); return res.status(502).json({ error: 'Discord rejected the giveaway post — check the bot can post in that channel.' }); }
     await Giveaway.updateOne({ _id: doc._id }, { $set: { messageId: sent.id } });
     await writeAudit(req.userId, 'giveaway.create', 'giveaway', String(doc._id), { prize, winnerCount, channelId, ping: pingChoice, pingContent: pingContent || null }).catch(() => {});
     res.status(201).json({ success: true, giveawayId: String(doc._id), messageId: sent.id });
