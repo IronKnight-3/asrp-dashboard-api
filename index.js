@@ -319,6 +319,7 @@ const cadPlateKey = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '
 const ErlcPunishment = mongoose.model('ErlcPunishment', new mongoose.Schema({}, { strict: false }));
 const Shift = mongoose.model('Shift', new mongoose.Schema({}, { strict: false }));
 const LeaveOfAbsence = mongoose.model('LeaveOfAbsence', new mongoose.Schema({}, { strict: false }));
+const EmbedMenuResponse = mongoose.model('EmbedMenuResponse', new mongoose.Schema({}, { strict: false }));
 const StaffRequest = mongoose.model('StaffRequest', new mongoose.Schema({}, { strict: false }));
 const Verification = mongoose.model('Verification', new mongoose.Schema({}, { strict: false }));
 const SessionPanel = mongoose.model('SessionPanel', new mongoose.Schema({}, { strict: false }));
@@ -2127,6 +2128,38 @@ function buildV2Message(nodes, content) {
   if (!components.length) throw new Error('Add at least one component with content first.');
   return { flags: 32768, components, allowed_mentions: { parse: [] } };
 }
+
+// Embed Editor select-menu responses: options can carry a V2 message that
+// the bot shows when that option is picked. Saved (as ready-to-send Discord
+// components) keyed by the menu's Custom ID whenever a V2 embed with such
+// options is sent; the bot's generic select handler reads them.
+async function saveEmbedMenuResponses(components) {
+  const found = [];
+  const walk = (nodes) => {
+    for (const n of (Array.isArray(nodes) ? nodes : [])) {
+      if (!n || typeof n !== 'object') continue;
+      if (n.type === 'select') found.push(n);
+      if (Array.isArray(n.children)) walk(n.children);
+    }
+  };
+  walk(components);
+  for (const sel of found) {
+    const customId = String(sel.customId || '').trim().slice(0, 100);
+    if (!customId || (sel.selectType || 'string') !== 'string') continue;
+    const responses = {};
+    for (const o of (Array.isArray(sel.options) ? sel.options : [])) {
+      const val = String(o?.value || '').trim() || String(o?.label || '').trim();
+      if (!val || !Array.isArray(o?.response?.components) || !o.response.components.length) continue;
+      try { responses[val] = buildV2Message(o.response.components, '').components; } catch {}
+    }
+    if (!Object.keys(responses).length) continue;
+    await EmbedMenuResponse.updateOne(
+      { guildId: GUILD_ID, customId },
+      { $set: { guildId: GUILD_ID, customId, ephemeral: sel.ephemeral !== false, responses, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+      { upsert: true }
+    ).catch(() => null);
+  }
+}
 app.get('/api/admin/discord/bot-identity', requireRole(['ownership']), async (req, res) => {
   try {
     const me = await discordRest('GET', '/users/@me');
@@ -2184,6 +2217,7 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
         let v2payload;
         try { v2payload = buildV2Message(req.body.components, content); } catch (ve) { return res.status(400).json({ error: ve.message }); }
         sent = await discordRest('POST', `/channels/${channelId}/messages`, v2payload);
+        await saveEmbedMenuResponses(req.body.components).catch(() => null);
       } else if (isV2) {
         // Components V2 (legacy embed-form conversion): container with accent-colour sidebar bar.
         const td = (c) => ({ type: 10, content: c });
