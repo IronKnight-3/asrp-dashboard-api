@@ -7144,6 +7144,25 @@ app.get('/api/cad/flags', requireMember(), async (req, res) => {
     res.json({ warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, _id: String(w._id), createdAt: w.createdAt || null, expiresAt: w.expiresAt || null, hearingAt: w.hearingAt || null })), bolos: bolos.map((b) => ({ _id: String(b._id), name: b.subjectName, reason: b.reason, createdAt: b.createdAt || null, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Resolve Roblox usernames to Discord IDs via bot Verification
+// (username → robloxId → discordId, or web-linked robloxUsername) so
+// CAD record checks can find the duty/civilian characters belonging
+// to a Roblox account even when the character record itself has no
+// robloxUsername stored (typical for duty characters).
+async function cadOwnersToDiscordIds(ownerNames) {
+  const names = [...new Set((ownerNames || []).map((n) => String(n || '').trim()).filter(Boolean))];
+  if (!names.length) return [];
+  const ids = new Set();
+  try {
+    const byName = await robloxIdsForUsernames(names).catch(() => null);
+    const or = [{ robloxUsername: new RegExp(names.map((n) => escapeRegExp(n)).join('|'), 'i') }];
+    const robloxIds = names.map((n) => byName?.get(n.toLowerCase())).filter(Boolean);
+    if (robloxIds.length) or.push({ robloxId: { $in: robloxIds } });
+    const vers = await Verification.find({ $or: or }).select('discordId').lean().catch(() => []);
+    for (const v of vers) if (v.discordId) ids.add(String(v.discordId));
+  } catch {}
+  return [...ids];
+}
 app.get('/api/cad/check', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
@@ -7162,11 +7181,21 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       if (owners.length) {
         const ownerRx = new RegExp(owners.map((o) => `^${escapeRegExp(o)}$`).join('|'), 'i');
         const rows = await CadCharacter.find({ guildId: GUILD_ID, $or: [{ robloxUsername: ownerRx }, { name: ownerRx }] }).limit(10).lean().catch(() => []);
+        // Duty characters often have no robloxUsername stored — also match
+        // via bot Verification (Roblox username → discordId → that
+        // account's CAD characters, e.g. their John Smith duty character).
+        const ownerDiscordIds = await cadOwnersToDiscordIds(owners);
+        let linkedRows = [];
+        if (ownerDiscordIds.length) {
+          const seen = new Set(rows.map((r) => String(r._id)));
+          linkedRows = (await CadCharacter.find({ guildId: GUILD_ID, discordId: { $in: ownerDiscordIds } }).limit(10).lean().catch(() => [])).filter((r) => !seen.has(String(r._id)));
+        }
+        const allRows = [...rows, ...linkedRows].slice(0, 10);
         // If the ER:LC vehicle owner has a CAD character (civilian or duty),
         // attach that character's records: active warrants, LEO BOLOs,
         // court sentences and recent calls involving them. Staff
         // punishments (incl. staff BOLOs/bans) are never shown in CAD.
-        ownerCharacters = await Promise.all(rows.map(async (c) => {
+        ownerCharacters = await Promise.all(allRows.map(async (c) => {
           const names = [...new Set([c.name, c.robloxUsername].filter(Boolean))];
           const nameRx = names.length ? new RegExp(names.map((n) => escapeRegExp(n)).join('|'), 'i') : null;
           const empty = { warrants: [], bolos: [], bans: [], sentences: [], calls: [] };
@@ -7200,8 +7229,19 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: rx }, { description: rx }] }).sort({ createdAt: -1 }).limit(25).lean().catch(() => []),
       CadSentence.find({ guildId: GUILD_ID, subjectName: rx }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []),
     ]);
+    // Expand by Discord identity: a Roblox username query also finds
+    // that account's CAD characters via bot Verification.
+    let allChars = characters;
+    try {
+      const dids = await cadOwnersToDiscordIds([q]);
+      if (dids.length) {
+        const seen = new Set(characters.map((c) => String(c._id)));
+        const extra = (await CadCharacter.find({ guildId: GUILD_ID, discordId: { $in: dids } }).limit(10).lean().catch(() => [])).filter((c) => !seen.has(String(c._id)));
+        allChars = [...characters, ...extra].slice(0, 10);
+      }
+    } catch {}
     res.json({
-      characters: characters.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } })),
+      characters: allChars.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } })),
       bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
