@@ -1269,8 +1269,9 @@ app.get('/api/admin/session/status', requireRole(STAFF_ROLES), async (req, res) 
 app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const s = await fetchErlcStatus();
-    const players = await enrichPlayerIds(s.playerList).catch(() => s.playerList);
-    res.json({ players, queue: s.queueList, staff: s.staffList, staffInGame: s.staffInGame, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
+    const rawPlayers = await enrichPlayerIds(s.playerList).catch(() => s.playerList);
+    const [players, staff] = await Promise.all([withAvatarUrls(rawPlayers), withAvatarUrls(s.staffList)]);
+    res.json({ players, queue: s.queueList, staff, staffInGame: s.staffInGame, isOnline: s.isOnline, joinCode: s.joinCode, maxPlayers: s.maxPlayers });
   } catch (err) {
     console.error('[ERLC players]', err.message);
     res.json({ players: [], queue: [], staff: [], isOnline: false, error: err.message });
@@ -8458,6 +8459,46 @@ async function enrichPlayerIds(list) {
   if (!missing.length) return arr;
   const byName = await robloxIdsForUsernames(missing);
   return arr.map((p) => (!p?.robloxId && p?.username && byName.has(String(p.username).toLowerCase())) ? { ...p, robloxId: byName.get(String(p.username).toLowerCase()) } : p);
+}
+// Roblox headshot URLs (head + shoulders) for player/staff lists. Done
+// server-side because thumbnails.roblox.com sends no CORS headers — the
+// browser fetch the frontend used before always failed silently and the
+// UI fell back to letter placeholders forever. Cached 10 min per user id
+// (nulls cached too, for accounts whose headshot is still Pending).
+const _avatarUrlCache = new Map();
+async function robloxAvatarUrls(ids) {
+  const want = [...new Set((ids || []).map((s) => String(s ?? '')).filter((id) => /^\d+$/.test(id)))];
+  const map = new Map();
+  const now = Date.now();
+  const missing = [];
+  for (const id of want) {
+    const hit = _avatarUrlCache.get(id);
+    if (hit && now - hit.at < 600000) { if (hit.url) map.set(id, hit.url); }
+    else missing.push(id);
+  }
+  for (let i = 0; i < missing.length; i += 100) {
+    const chunk = missing.slice(i, i + 100);
+    try {
+      const r = await fetch(`https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${chunk.join(',')}&size=150x150&format=Png&isCircular=false`, { signal: AbortSignal.timeout(4000) });
+      if (!r.ok) continue;
+      const d = await r.json().catch(() => null);
+      const byId = new Map((d?.data || []).filter((it) => it?.targetId).map((it) => [String(it.targetId), it.imageUrl || null]));
+      for (const id of chunk) {
+        const url = byId.get(id) || null;
+        _avatarUrlCache.set(id, { url, at: now });
+        if (url) map.set(id, url);
+      }
+    } catch {}
+  }
+  if (_avatarUrlCache.size > 1000) _avatarUrlCache.clear();
+  return map;
+}
+async function withAvatarUrls(list) {
+  const arr = Array.isArray(list) ? list : [];
+  if (!arr.length) return arr;
+  const av = await robloxAvatarUrls(arr.map((p) => p?.robloxId)).catch(() => new Map());
+  if (!av.size) return arr;
+  return arr.map((p) => (p?.robloxId && av.has(String(p.robloxId))) ? { ...p, avatarUrl: av.get(String(p.robloxId)) } : p);
 }
 async function robloxNamesForIds(ids) {
   const want = [...new Set((ids || []).map(String))].filter((id) => /^\d+$/.test(id) && !_robloxNameCache.has(id));
