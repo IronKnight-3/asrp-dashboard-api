@@ -63,7 +63,7 @@ async function connectMongoWithRetry(uri, attempts = 10) {
   for (let i = 1; i <= attempts; i++) {
     try {
       await mongoose.connect(uri, { serverSelectionTimeoutMS: 15000 });
-      console.log('✅ Connected to MongoDB');
+      console.log('Connected to MongoDB');
       return;
     } catch (err) {
       console.error(`MongoDB attempt ${i}/${attempts}: ${err.message}`);
@@ -73,7 +73,7 @@ async function connectMongoWithRetry(uri, attempts = 10) {
   throw new Error('MongoDB unreachable');
 }
 connectMongoWithRetry(process.env.MONGO_URI).catch(err => {
-  console.error('❌ API cannot start:', err.message);
+  console.error('API cannot start:', err.message);
   process.exit(1);
 });
 
@@ -2414,8 +2414,8 @@ app.patch('/api/admin/marketplace/ads/:id', requireRole(['ownership']), async (r
         await editChannelMessage(MP_AD_LOG_CHANNEL, ad.logMessageId, { components: [C.container(C.text(body))] }).catch(() => null);
       }
       const dm = approved
-        ? `# ✅ Advertisement Approved\nYour ${tierName} advertisement was approved and added to the posting queue — it will post to the marketplace channel in turn.`
-        : `# ❌ Advertisement Denied\nYour ${tierName} advertisement was denied by staff.\n\n> **Reason:** ${fields.denyReason}\n\nYou can edit your ad and resubmit it.`;
+        ? `# <a:checkmark:1482036290022015014> Advertisement Approved\nYour ${tierName} advertisement was approved and added to the posting queue — it will post to the marketplace channel in turn.`
+        : `# <a:xmark:1482372774684000306> Advertisement Denied\nYour ${tierName} advertisement was denied by staff.\n\n> **Reason:** ${fields.denyReason}\n\nYou can edit your ad and resubmit it.`;
       await sendDM(ad.userId, { components: [C.container(C.text(dm))] }).catch(() => null);
     }
     await writeAudit(req.userId, 'marketplace.ad_update', 'marketplace_ad', ad._id.toString(), { priority: ad.priority, status: ad.status });
@@ -5961,7 +5961,7 @@ function buildInfractionLog(doc, announcementUrl, banners) {
   if (doc.triggeredByCase) lines.push(`Triggered by: Case #${doc.triggeredByCase}`);
   if (INFRACTION_STRIP_TYPES.includes(doc.type)) {
     if (doc.inGameStatus) lines.push(`In-game: ${INFRACTION_IN_GAME_TEXT[doc.inGameStatus] || doc.inGameStatus}`);
-    if (doc.skippedRoleIds?.length) lines.push(`⚠ Couldn't remove: ${doc.skippedRoleIds.map(id => `<@&${id}>`).join(' ')} (move the bot's role higher)`);
+    if (doc.skippedRoleIds?.length) lines.push(`<:hazard:1516053028258451456> Couldn't remove: ${doc.skippedRoleIds.map(id => `<@&${id}>`).join(' ')} (move the bot's role higher)`);
   }
   if (doc.dmDelivered === false) lines.push('DM: could not be delivered (their DMs are closed)');
   if (doc.status === 'voided') lines.push(`Voided by <@${doc.endedById}>${doc.endReason ? `: ${doc.endReason}` : ''}`);
@@ -9682,7 +9682,7 @@ app.patch('/api/cad/expungements/:id', requireMember(), async (req, res) => {
       }
     }
     await writeAudit(req.userId, 'cad.expunge', 'expungement_request', String(doc._id), { status, characterName: doc.characterName, ...removed }).catch(() => null);
-    await sendDM(doc.discordId, { components: [C.container(C.text(status === 'approved' ? `### ✅ Record expunged\nYour expungement request for **${doc.characterName}** was approved${removed.warrants || removed.sentences ? ` — ${removed.warrants} warrant(s) and ${removed.sentences} jail record(s) removed.` : '.'}` : `### ❌ Expungement denied\nYour expungement request for **${doc.characterName}** was denied.${denyReason ? `\n\n**Reason**\n> ${denyReason}` : ''}`))] }).catch(() => null);
+    await sendDM(doc.discordId, { components: [C.container(C.text(status === 'approved' ? `### <a:checkmark:1482036290022015014> Record expunged\nYour expungement request for **${doc.characterName}** was approved${removed.warrants || removed.sentences ? ` — ${removed.warrants} warrant(s) and ${removed.sentences} jail record(s) removed.` : '.'}` : `### <a:xmark:1482372774684000306> Expungement denied\nYour expungement request for **${doc.characterName}** was denied.${denyReason ? `\n\n**Reason**\n> ${denyReason}` : ''}`))] }).catch(() => null);
     res.json({ success: true, request: doc, removed });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -9979,7 +9979,7 @@ async function checkQueueBacklog() {
   const ageMin = (Date.now() - new Date(oldest.createdAt).getTime()) / 60000;
   if (ageMin >= 5 && Date.now() - lastQueueAlertAt > 3600000) {
     lastQueueAlertAt = Date.now();
-    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## ⚠️ ER:LC relay backlog\nThe bot command queue has a command waiting over **${Math.round(ageMin)} minutes**: \`${String(oldest.command || '').slice(0, 120)}\`. The bot may be offline or stuck — ER:LC commands (hints, bans, permissions) will fail until it recovers.`))] }).catch(() => null);
+    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## <:hazard:1516053028258451456> ER:LC relay backlog\nThe bot command queue has a command waiting over **${Math.round(ageMin)} minutes**: \`${String(oldest.command || '').slice(0, 120)}\`. The bot may be offline or stuck — ER:LC commands (hints, bans, permissions) will fail until it recovers.`))] }).catch(() => null);
   }
 }
 let _lastSweepAt = 0;
@@ -10144,4 +10144,4 @@ app.get('/api/management/funnel', requireRole(MGMT_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.listen(PORT, '0.0.0.0', () => console.log(`🚀 API running on port ${PORT}`));
+app.listen(PORT, '0.0.0.0', () => console.log(`API running on port ${PORT}`));
