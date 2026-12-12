@@ -10,10 +10,16 @@ require('dotenv').config();
 
 const app = express();
 app.set('trust proxy', 1);
-const _corsOrigins = String(process.env.FRONTEND_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
+app.disable('x-powered-by');
+// CORS allowlist: production frontend origin + FRONTEND_ORIGIN env extras
+// (comma list) + localhost. Unknown browser origins are rejected instead
+// of the old reflect-anything fallback; set FRONTEND_ORIGIN on Render to
+// add preview domains. Server-to-server calls (no Origin) always pass.
+const _corsOrigins = ['https://aksrp-dashboard-frontend.vercel.app', ...String(process.env.FRONTEND_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean)];
+if (!String(process.env.FRONTEND_ORIGIN || '').trim()) console.warn('[cors] FRONTEND_ORIGIN not set — allowing only the production frontend origin + localhost. Set FRONTEND_ORIGIN on Render to add preview domains.');
 app.use(cors({
   origin: (origin, cb) => {
-    if (!origin || !_corsOrigins.length) return cb(null, true);
+    if (!origin) return cb(null, true);
     if (_corsOrigins.includes(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return cb(null, true);
     return cb(new Error('CORS origin not allowed'));
   },
@@ -22,6 +28,10 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Cache-Control', 'no-store');
   next();
 });
 // In-memory rate limiting (single-instance API): buckets keyed by limiter
@@ -509,7 +519,7 @@ app.post('/api/auth/exchange', rateLimit('auth', 60000, 30), async (req, res) =>
     // Signed-in Discord users with no role/member status (e.g. banned
     // users filing an appeal at /appeals) still get a token — every
     // endpoint re-checks role/membership, so this only enables identity.
-    const token = require('jsonwebtoken').sign({ sub: me.id, role }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    const token = require('jsonwebtoken').sign({ sub: me.id, role }, process.env.JWT_SECRET, { expiresIn: '3d' });
     res.json({ token, role, discordId: me.id });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -529,7 +539,7 @@ app.post('/api/auth/refresh', rateLimit('refresh', 60000, 60), async (req, res) 
   if (!payload.iat || nowSec - payload.iat > 30 * 86400) return res.status(401).json({ error: 'Session expired — sign in again' });
   let role = await getUserRole(payload.sub);
   if (!role && (await getIsMember(payload.sub))) role = 'member';
-  const token = require('jsonwebtoken').sign({ sub: payload.sub, role }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  const token = require('jsonwebtoken').sign({ sub: payload.sub, role }, process.env.JWT_SECRET, { expiresIn: '3d' });
   res.json({ token, role, discordId: payload.sub });
 });
 
