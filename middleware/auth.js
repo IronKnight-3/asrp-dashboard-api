@@ -75,6 +75,7 @@ function requireRole(allowedTeams) {
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
     try {
       const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
+      if (decoded.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
       // Always re-resolve the role (cached 5 min) so promotions/demotions apply
       // immediately instead of trusting the 7-day JWT claim. Only fall back to
       // the JWT role when Discord itself was unreachable (undefined).
@@ -134,6 +135,7 @@ function requireMember() {
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
     try {
       const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET);
+      if (decoded.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
       const fresh = await getUserRole(decoded.sub);
       if (fresh) {
         req.userRole = fresh;

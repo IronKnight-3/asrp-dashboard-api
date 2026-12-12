@@ -9,7 +9,43 @@ const C = require('./utils/components');
 require('dotenv').config();
 
 const app = express();
-app.use(cors({ origin: process.env.FRONTEND_ORIGIN || '*' }));
+app.set('trust proxy', 1);
+const _corsOrigins = String(process.env.FRONTEND_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
+app.use(cors({
+  origin: (origin, cb) => {
+    if (!origin || !_corsOrigins.length) return cb(null, true);
+    if (_corsOrigins.includes(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return cb(null, true);
+    return cb(new Error('CORS origin not allowed'));
+  },
+}));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  next();
+});
+// In-memory rate limiting (single-instance API): buckets keyed by limiter
+// name + IP (or a custom key), swept periodically. Stops credential
+// stuffing, upload flooding and request floods cheaply.
+const _rlBuckets = new Map();
+setInterval(() => { const now = Date.now(); for (const [k, b] of _rlBuckets) if (now > b.resetAt) _rlBuckets.delete(k); }, 60000).unref?.();
+function rateLimit(name, windowMs, max, keyFn) {
+  return (req, res, next) => {
+    let key;
+    try { key = (keyFn ? keyFn(req) : null) || req.ip || 'unknown'; } catch { key = req.ip || 'unknown'; }
+    const bkey = `${name}:${key}`;
+    const now = Date.now();
+    let b = _rlBuckets.get(bkey);
+    if (!b || now > b.resetAt) { b = { count: 0, resetAt: now + windowMs }; _rlBuckets.set(bkey, b); }
+    b.count++;
+    if (b.count > max) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((b.resetAt - now) / 1000))));
+      return res.status(429).json({ error: 'Too many requests — please wait a moment and try again.' });
+    }
+    next();
+  };
+}
+app.use(rateLimit('global', 60000, 900));
 app.use(express.json({ limit: '30mb' }));
 
 async function connectMongoWithRetry(uri, attempts = 10) {
@@ -446,7 +482,7 @@ app.put('/api/me/preferences', async (req, res) => {
   res.json(pref);
 });
 
-app.post('/api/auth/exchange', async (req, res) => {
+app.post('/api/auth/exchange', rateLimit('auth', 60000, 30), async (req, res) => {
   const auth = req.headers.authorization;
   if (!auth?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
   const accessToken = auth.split(' ')[1];
@@ -2299,6 +2335,7 @@ async function requireDiscordStaff(req, res, next) {
   if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Not authenticated' });
   try {
     const payload = jwt.verify(header.slice(7), process.env.JWT_SECRET);
+    if (payload.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
     req.userId = payload.sub;
     req.userRole = payload.role;
     req.memberRoles = await getMemberRoleIds(payload.sub);
@@ -2319,7 +2356,8 @@ function getJwtDiscordId(req) {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return null;
   try {
-    return require('jsonwebtoken').verify(header.slice(7), process.env.JWT_SECRET).sub || null;
+    const p = require('jsonwebtoken').verify(header.slice(7), process.env.JWT_SECRET);
+    return p.type === 'cad' ? null : (p.sub || null);
   } catch {
     return null;
   }
@@ -2474,7 +2512,7 @@ app.get('/api/appeals/context', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/appeals', async (req, res) => {
+app.post('/api/appeals', rateLimit('appeal', 600000, 10, (req) => `${req.ip}|${String(req.body?.username || '').toLowerCase()}`), async (req, res) => {
   try {
     const discordId = getJwtDiscordId(req);
     if (!discordId) return res.status(401).json({ error: 'Sign in with Discord to file an appeal.' });
@@ -2648,7 +2686,7 @@ async function aiChatAnswer(message, history, appealsUrl) {
     clearTimeout(timer);
   }
 }
-app.post('/api/chat/support', async (req, res) => {
+app.post('/api/chat/support', rateLimit('chat', 60000, 30), async (req, res) => {
   try {
     const discordId = getJwtDiscordId(req);
     if (!discordId) return res.status(401).json({ error: 'Sign in first.' });
@@ -5218,7 +5256,7 @@ async function requireMemberOrAppealsJwt(req, res, next) {
   if (jwtId) { req.userId = jwtId; return next(); }
   return requireMember()(req, res, next);
 }
-app.post('/api/evidence/upload', requireMemberOrAppealsJwt, async (req, res) => {
+app.post('/api/evidence/upload', requireMemberOrAppealsJwt, rateLimit('evidence', 3600000, 20, (req) => req.userId || req.ip), async (req, res) => {
   try {
     const name = String(req.body?.name || 'evidence').replace(/[^\w.\-]+/g, '_').slice(0, 80) || 'evidence';
     const mime = String(req.body?.mime || '').toLowerCase().trim();
@@ -5614,30 +5652,39 @@ app.get('/api/management/quotas', requireRole(MGMT_ROLES), async (req, res) => {
     const period = req.query.period || 'weekly';
     const now = new Date();
     const periodStart = new Date(now);
-    if (period === 'weekly') {
-      periodStart.setDate(now.getDate() - now.getDay());
-      periodStart.setHours(0, 0, 0, 0);
-    } else if (period === 'monthly') {
-      periodStart.setDate(1); periodStart.setHours(0, 0, 0, 0);
-    } else {
-      periodStart.setHours(0, 0, 0, 0);
+    if (period === 'weekly') { periodStart.setDate(now.getDate() - now.getDay()); periodStart.setHours(0, 0, 0, 0); }
+    else if (period === 'monthly') { periodStart.setDate(1); periodStart.setHours(0, 0, 0, 0); }
+    else { periodStart.setHours(0, 0, 0, 0); }
+    const [staff, overrides, config] = await Promise.all([getAllStaffCached().catch(() => []), Quota.find({ guildId: GUILD_ID }).catch(() => []), getQuotaConfigDoc().catch(() => null)]);
+    const byOverride = Object.fromEntries(overrides.map(q => [q.discordId, q]));
+    const configTarget = config?.weeklyQuotaMs > 0 ? Math.round(config.weeklyQuotaMs / 60000) : 120;
+    const exempt = new Set((config?.exemptUserIds || []).map(String));
+    const ids = staff.map(s => s.discordId);
+    const shifts = ids.length ? await Shift.find({ guildId: GUILD_ID, discordId: { $in: ids }, startedAt: { $gte: periodStart }, status: { $in: ['ended', 'active', 'break'] } }).lean().catch(() => []) : [];
+    const byId = {};
+    for (const s of shifts) {
+      const row = (byId[s.discordId] = byId[s.discordId] || { minutes: 0, count: 0, lastShiftAt: null });
+      let ms = 0;
+      if (s.status === 'ended') ms = s.durationMs || ((s.endedAt && s.startedAt) ? new Date(s.endedAt) - new Date(s.startedAt) - (s.totalBreakMs || 0) : 0);
+      else if (s.startedAt) { let brk = s.totalBreakMs || 0; if (s.status === 'break' && s.breakStartedAt) brk += Math.max(0, now - new Date(s.breakStartedAt)); ms = Math.max(0, now - new Date(s.startedAt) - brk); }
+      row.minutes += Math.max(0, ms) / 60000;
+      row.count++;
+      if (!row.lastShiftAt || new Date(s.startedAt) > new Date(row.lastShiftAt)) row.lastShiftAt = s.startedAt;
     }
-    const agg = await Shift.aggregate([
-      { $match: { guildId: GUILD_ID, status: 'ended', startedAt: { $gte: periodStart } } },
-      { $group: { _id: '$discordId', totalMs: { $sum: '$durationMs' }, shifts: { $sum: 1 } } },
-    ]);
-    const overrides = await Quota.find({ guildId: GUILD_ID }).catch(() => []);
-    const byId = Object.fromEntries(overrides.map(q => [q.discordId, q]));
-    const result = agg.map(s => {
-      const q = byId[s._id];
-      const target = q?.targetMinutes ?? 120;
-      const completed = Math.floor((s.totalMs || 0) / 60000);
-      return {
-        discordId: s._id, shifts: s.shifts, completedMinutes: completed, targetMinutes: target,
-        percent: target > 0 ? Math.min(100, Math.round((completed / target) * 100)) : 0,
-      };
-    }).sort((a, b) => b.completedMinutes - a.completedMinutes);
-    res.json({ period, periodStart, quotas: result });
+    const daysElapsed = Math.max(0, (now - periodStart) / 86400000);
+    const periodDays = period === 'weekly' ? 7 : period === 'monthly' ? 30 : 1;
+    const result = staff.map(s => {
+      const r = byId[s.discordId] || { minutes: 0, count: 0, lastShiftAt: null };
+      const completed = Math.round(r.minutes);
+      const target = byOverride[s.discordId]?.targetMinutes ?? (period === 'weekly' ? configTarget : 120);
+      const percent = target > 0 ? Math.min(100, Math.round((completed / target) * 100)) : 0;
+      let flag = 'behind';
+      if (exempt.has(s.discordId)) flag = 'exempt';
+      else if (percent >= 100) flag = 'met';
+      else if (period === 'weekly' && daysElapsed >= 2 && percent < ((daysElapsed / periodDays) * 100) * 0.6) flag = 'at-risk';
+      return { discordId: s.discordId, username: s.username, role: s.role, shifts: r.count, completedMinutes: completed, targetMinutes: target, percent, lastShiftAt: r.lastShiftAt, flag, atRisk: flag === 'at-risk' };
+    }).sort((a, b) => a.percent - b.percent || b.completedMinutes - a.completedMinutes);
+    res.json({ period, periodStart, targetMinutes: configTarget, quotas: result });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -5775,7 +5822,7 @@ async function discordUsername(id, cache) {
 }
 
 // ─── SELF-SERVICE TRACKERS (status only, no content) ───
-app.get('/api/track/application', async (req, res) => {
+app.get('/api/track/application', rateLimit('track', 60000, 60), async (req, res) => {
   try {
     const id = String(req.query.discordId || '').trim();
     if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
@@ -5788,7 +5835,7 @@ app.get('/api/track/application', async (req, res) => {
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.get('/api/track/appeal', async (req, res) => {
+app.get('/api/track/appeal', rateLimit('track', 60000, 60), async (req, res) => {
   try {
     const id = String(req.query.discordId || '').trim();
     if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
@@ -7188,7 +7235,7 @@ async function handbookAuth(req, area) {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return { ok: false };
   let payload = null;
-  try { payload = require('jsonwebtoken').verify(header.slice(7), process.env.JWT_SECRET); } catch { return { ok: false }; }
+  try { payload = require('jsonwebtoken').verify(header.slice(7), process.env.JWT_SECRET); if (payload.type === 'cad') return { ok: false }; } catch { return { ok: false }; }
   req.userId = payload.sub;
   const fresh = await getUserRole(payload.sub).catch(() => undefined);
   const role = fresh === undefined ? payload.role : fresh;
@@ -7603,6 +7650,127 @@ app.get('/api/status', async (req, res) => {
   res.json(data);
 });
 
+// ─── Public ban-status lookup (rate-limited, minimal disclosure) ───
+app.get('/api/public/ban-check', rateLimit('bancheck', 60000, 10), async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 64);
+    if (!q) return res.status(400).json({ error: 'Enter a Discord username, Discord ID, or in-game (Roblox) name.' });
+    let discordId = /^\d{17,20}$/.test(q) ? q : null;
+    let displayName = q;
+    if (!discordId) {
+      try {
+        const found = await discordRest('GET', `/guilds/${GUILD_ID}/members/search?query=${encodeURIComponent(q)}&limit=1`);
+        const m = Array.isArray(found) ? found[0] : null;
+        if (m?.user?.id) { discordId = m.user.id; displayName = m.user.username; }
+      } catch {}
+    }
+    let discordBan = null;
+    if (discordId) {
+      const mc = await ModCase.findOne({ guildId: GUILD_ID, userId: discordId, action: 'ban' }).sort({ timestamp: -1 }).lean().catch(() => null);
+      if (mc) discordBan = { caseId: mc.caseId || null, date: mc.timestamp || mc.createdAt || null, reason: String(mc.reason || '').slice(0, 140) || null };
+    }
+    let erlcBan = null;
+    try {
+      const ep = await ErlcPunishment.findOne({ guildId: GUILD_ID, type: 'ban', status: 'approved', $or: [{ robloxName: new RegExp(`^${escapeRegExp(q)}$`, 'i') }, { username: new RegExp(`^${escapeRegExp(q)}$`, 'i') }] }).sort({ createdAt: -1 }).lean().catch(() => null);
+      if (ep) erlcBan = { date: ep.createdAt || ep.timestamp || null, reason: String(ep.reason || '').slice(0, 140) || null };
+    } catch {}
+    res.json({ query: q, displayName, banned: !!(discordBan || erlcBan), discordBan, erlcBan });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── User dossier (staff investigation view) ───
+const DOSSIER_ROLES = ['management', 'ownership', 'administration', 'internal_affairs'];
+app.get('/api/management/dossier/search', requireRole(DOSSIER_ROLES), async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 64);
+    if (!q) return res.json({ results: [] });
+    if (/^\d{17,20}$/.test(q)) { const u = await fetchDiscordUserById(q).catch(() => null); return res.json({ results: u ? [{ id: u.id, username: u.username, globalName: u.global_name || null }] : [] }); }
+    const found = await discordRest('GET', `/guilds/${GUILD_ID}/members/search?query=${encodeURIComponent(q)}&limit=10`).catch(() => []);
+    const results = (Array.isArray(found) ? found : []).map(m => ({ id: m.user?.id, username: m.user?.username, globalName: m.user?.global_name || null, nick: m.nick || null })).filter(r => r.id);
+    res.json({ results });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, res) => {
+  try {
+    const id = String(req.params.id || '');
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Invalid Discord ID.' });
+    const [user, role, staffInfr, dsInfr, modCases, tickets, appeals, loas, recentShifts] = await Promise.all([
+      fetchDiscordUserById(id).catch(() => null),
+      getUserRole(id).catch(() => null),
+      StaffInfraction.find({ guildId: GUILD_ID, userId: id }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []),
+      DiscordStaffInfraction.find({ guildId: GUILD_ID, userId: id }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []),
+      ModCase.find({ guildId: GUILD_ID, $or: [{ userId: id }, { discordId: id }] }).sort({ timestamp: -1 }).limit(50).lean().catch(() => []),
+      Ticket.find({ guildId: GUILD_ID, openerId: id }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []),
+      Appeal.find({ guildId: GUILD_ID, discordId: id }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []),
+      LeaveOfAbsence.find({ guildId: GUILD_ID, discordId: id }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, discordId: id }).sort({ startedAt: -1 }).limit(10).lean().catch(() => []),
+    ]);
+    const slimTicket = (t) => ({ _id: t._id, ticketNumber: t.ticketNumber ?? null, typeKey: t.typeKey || t.type || null, status: t.status, createdAt: t.createdAt, closedAt: t.closedAt || null, rating: t.rating ?? null });
+    const slimAppeal = (a) => ({ _id: a._id, type: a.type, status: a.status, reason: String(a.reason || '').slice(0, 200) || null, reportedUser: a.reportedUser || null, createdAt: a.createdAt, reviewedBy: a.reviewedBy || null });
+    res.json({
+      user: user ? { id: user.id, username: user.username, globalName: user.global_name || null, avatar: user.avatar || null } : { id },
+      role,
+      staffInfractions: staffInfr, discordStaffInfractions: dsInfr, modCases,
+      tickets: tickets.map(slimTicket), appeals: appeals.map(slimAppeal), loas,
+      recentShifts: recentShifts.map(s => ({ startedAt: s.startedAt, endedAt: s.endedAt || null, durationMs: s.durationMs || null, status: s.status })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── Giveaways: website connection to the bot's giveaway system ───
+// Shared `giveaways` collection (bot model Giveaway). The bot's 15s sweep
+// ends expired giveaways and announces winners; the website can list,
+// create (posts the start container + Enter button) and end early.
+const Giveaway = mongoose.model('Giveaway', new mongoose.Schema({}, { strict: false }));
+app.get('/api/giveaways', requireMember(), async (req, res) => {
+  try {
+    let rows = await Giveaway.find({ guildId: GUILD_ID }).sort({ createdAt: -1 }).limit(50).lean().catch(() => []);
+    if (!rows.length) rows = await Giveaway.find({}).sort({ createdAt: -1 }).limit(50).lean().catch(() => []);
+    res.json({ giveaways: rows.map(g => ({ _id: g._id, prize: g.prize, winnerCount: g.winnerCount, channelId: g.channelId, messageId: g.messageId || null, endTime: g.endTime || null, ended: !!g.ended, entries: Array.isArray(g.entries) ? g.entries.length : 0, hostId: g.hostId || g.hostedBy || null, createdAt: g.createdAt || null, winners: g.winners || null })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/giveaways/channels', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const channels = await discordRest('GET', `/guilds/${GUILD_ID}/channels`);
+    const list = (Array.isArray(channels) ? channels : []).filter(c => [0, 5].includes(c.type)).map(c => ({ id: c.id, name: c.name, type: c.type })).sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ channels: list });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/giveaways', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const channelId = String(req.body?.channelId || '');
+    if (!/^\d{17,20}$/.test(channelId)) return res.status(400).json({ error: 'Pick a channel first.' });
+    const prize = String(req.body?.prize || '').trim().slice(0, 200);
+    if (!prize) return res.status(400).json({ error: 'A prize is required.' });
+    const winnerCount = Math.min(10, Math.max(1, parseInt(req.body?.winnerCount, 10) || 1));
+    const minutes = Math.min(60 * 24 * 30, Math.max(1, parseInt(req.body?.durationMinutes, 10) || 60));
+    const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
+    if (!ch || ![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel cannot receive giveaways — pick a text or announcement channel the bot can post in.' });
+    const endTime = new Date(Date.now() + minutes * 60000);
+    const doc = await Giveaway.create({ guildId: GUILD_ID, channelId, prize, winnerCount, endTime, ended: false, entries: [], hostId: req.userId, createdAt: new Date() });
+    const container = C.container(
+      C.mediaGallery([{ url: 'https://i.postimg.cc/gkB0LRs6/image.png' }]),
+      C.text(`# <:cheers:1515840421727834214> Giveaway\n**<:robux:1515840439452696586> Prize:** **${prize}**\n\n**<:confetti:1515840427251597332> Winners:** ${winnerCount}\n**<:clock_var_2:1515840425628270653> Ends:** <t:${Math.floor(endTime.getTime() / 1000)}:R>\nHosted by <@${req.userId}> — hit **Enter** below to join!`),
+      C.mediaGallery([{ url: 'https://i.postimg.cc/rmcy29y6/image.png' }]),
+    );
+    const row = { type: 1, components: [{ type: 2, style: 3, label: 'Enter', emoji: { name: '🎉' }, custom_id: `giveaway_enter_${doc._id}` }] };
+    let sent;
+    try {
+      sent = await discordRest('POST', `/channels/${channelId}/messages`, { flags: 32768, components: [container, row], allowed_mentions: { parse: [] } });
+    } catch (e) { await Giveaway.deleteOne({ _id: doc._id }).catch(() => {}); return res.status(502).json({ error: `Discord rejected the giveaway post: ${e.message}` }); }
+    await Giveaway.updateOne({ _id: doc._id }, { $set: { messageId: sent.id } });
+    await writeAudit(req.userId, 'giveaway.create', 'giveaway', String(doc._id), { prize, winnerCount, channelId }).catch(() => {});
+    res.status(201).json({ success: true, giveawayId: String(doc._id), messageId: sent.id });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/giveaways/:id/end', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const g = await Giveaway.findById(req.params.id).lean().catch(() => null);
+    if (!g) return res.status(404).json({ error: 'Giveaway not found.' });
+    if (g.ended) return res.status(400).json({ error: 'That giveaway already ended.' });
+    await Giveaway.updateOne({ _id: g._id }, { $set: { endTime: new Date() } });
+    await writeAudit(req.userId, 'giveaway.end', 'giveaway', String(g._id), { prize: g.prize }).catch(() => {});
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 // ─── Judges sign warrants (civilian job) ───
 async function cadIsJudge(req, division) {
   if (await cadIsMgmt(req)) return true;
