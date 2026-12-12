@@ -5509,7 +5509,8 @@ app.get('/api/me/staff-summary', requireRole(STAFF_ROLES), async (req, res) => {
     const weekStart = new Date(now);
     weekStart.setDate(now.getDate() - now.getDay());
     weekStart.setHours(0, 0, 0, 0);
-    const [agg, quotaDoc, activeShift, loa, receivedActive, issuedCount, pendingApps] = await Promise.all([
+    const histStart = new Date(weekStart); histStart.setDate(weekStart.getDate() - 21);
+    const [agg, quotaDoc, activeShift, loa, receivedActive, issuedCount, pendingApps, recentShifts, recentIssued, histShifts] = await Promise.all([
       Shift.aggregate([
         { $match: { guildId: GUILD_ID, discordId: meId, status: 'ended', startedAt: { $gte: weekStart } } },
         { $group: { _id: '$discordId', totalMs: { $sum: '$durationMs' }, shifts: { $sum: 1 } } },
@@ -5520,7 +5521,23 @@ app.get('/api/me/staff-summary', requireRole(STAFF_ROLES), async (req, res) => {
       StaffInfraction.countDocuments({ guildId: GUILD_ID, userId: meId, status: 'active' }).catch(() => 0),
       StaffInfraction.countDocuments({ guildId: GUILD_ID, issuedById: meId }).catch(() => 0),
       userHighRankAccess(meId).then((ok) => (ok ? ApplicationSubmission.countDocuments({ guildId: GUILD_ID, status: 'submitted' }).catch(() => 0) : 0)).catch(() => 0),
+      Shift.find({ guildId: GUILD_ID, discordId: meId }).sort({ startedAt: -1 }).limit(8).select('startedAt endedAt durationMs status startTime endTime').lean().catch(() => []),
+      StaffInfraction.find({ guildId: GUILD_ID, issuedById: meId }).sort({ timestamp: -1 }).limit(6).select('caseNumber userId type reason status timestamp').lean().catch(() => []),
+      Shift.find({ guildId: GUILD_ID, discordId: meId, status: 'ended', startedAt: { $gte: histStart } }).select('startedAt durationMs').lean().catch(() => []),
     ]);
+    const weeklyHistory = [3, 2, 1, 0].map((weeksAgo) => {
+      const ws = new Date(weekStart); ws.setDate(weekStart.getDate() - 7 * weeksAgo);
+      const we = new Date(ws); we.setDate(ws.getDate() + 7);
+      const minutes = (histShifts || []).filter((s) => { const t = new Date(s.startedAt).getTime(); return t >= ws.getTime() && t < we.getTime(); }).reduce((a, s) => a + Math.floor((s.durationMs || 0) / 60000), 0);
+      return { weekStart: ws.toISOString(), minutes, current: weeksAgo === 0 };
+    });
+    const recentIssuedDetailed = await Promise.all((recentIssued || []).map(async (r) => ({
+      caseNumber: r.caseNumber || null,
+      targetId: String(r.userId || ''),
+      targetName: _discordNameCache.get(String(r.userId)) || await discordUsernameFor(String(r.userId)).catch(() => null) || String(r.userId || ''),
+      type: r.type, reason: String(r.reason || '').slice(0, 160), status: r.status,
+      timestamp: r.timestamp || r.createdAt || null,
+    })));
     const completedMinutes = agg[0] ? Math.floor((agg[0].totalMs || 0) / 60000) : 0;
     const targetMinutes = quotaDoc?.targetMinutes ?? 120;
     res.json({
@@ -5531,6 +5548,9 @@ app.get('/api/me/staff-summary', requireRole(STAFF_ROLES), async (req, res) => {
       activeShift: activeShift ? { status: activeShift.status, startedAt: activeShift.startedAt } : null,
       loa: loa ? { status: loa.status, startsAt: loa.startsAt, endsAt: loa.endsAt, days: loa.days } : null,
       activeInfractions: receivedActive, issuedCount, pendingApplications: pendingApps,
+      recentShifts: (recentShifts || []).map((s) => ({ startedAt: s.startedAt || null, endedAt: s.endedAt || null, durationMs: s.durationMs || 0, status: s.status, startTime: s.startTime || null, endTime: s.endTime || null })),
+      weeklyHistory,
+      recentIssued: recentIssuedDetailed,
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
