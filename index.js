@@ -7804,7 +7804,7 @@ app.get('/api/giveaways', requireMember(), async (req, res) => {
   try {
     let rows = await Giveaway.find({ guildId: GUILD_ID }).sort({ createdAt: -1 }).limit(50).lean().catch(() => []);
     if (!rows.length) rows = await Giveaway.find({}).sort({ createdAt: -1 }).limit(50).lean().catch(() => []);
-    res.json({ giveaways: rows.map(g => ({ _id: g._id, prize: g.prize, winnerCount: g.winnerCount, channelId: g.channelId, messageId: g.messageId || null, endTime: g.endTime || null, ended: !!g.ended, entries: Array.isArray(g.entries) ? g.entries.length : 0, hostId: g.hostId || g.hostedBy || null, createdAt: g.createdAt || null, winners: g.winners || null })) });
+    res.json({ giveaways: rows.map(g => ({ _id: g._id, prize: g.prize, winnerCount: g.winnerCount, channelId: g.channelId, messageId: g.messageId || null, endTime: g.endTime || null, ended: !!g.ended, entries: Array.isArray(g.entries) ? g.entries.length : 0, hostId: g.hostId || g.hostedBy || null, pingContent: g.pingContent || null, createdAt: g.createdAt || null, winners: g.winners || null })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/giveaways/channels', requireRole(MGMT_ROLES), async (req, res) => {
@@ -7824,11 +7824,32 @@ app.post('/api/giveaways', requireRole(MGMT_ROLES), async (req, res) => {
     const minutes = Math.min(60 * 24 * 30, Math.max(1, parseInt(req.body?.durationMinutes, 10) || 60));
     const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
     if (!ch || ![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel cannot receive giveaways — pick a text or announcement channel the bot can post in.' });
+    // Ping scope mirrors the bot's /giveaway create exactly: @everyone,
+    // @here, a role mention, or none. The ping is its own throwaway
+    // message (deleted right away); the container CC line is the record.
+    const pingChoice = ['everyone', 'here', 'role'].includes(req.body?.ping) ? req.body.ping : 'none';
+    let pingContent = '';
+    if (pingChoice === 'everyone') pingContent = '@everyone';
+    else if (pingChoice === 'here') pingContent = '@here';
+    else if (pingChoice === 'role') {
+      const roleId = String(req.body?.pingRoleId || '');
+      if (!/^\d{17,20}$/.test(roleId) || roleId === GUILD_ID) return res.status(400).json({ error: 'Pick a valid role to ping.' });
+      const roles = await discordRest('GET', `/guilds/${GUILD_ID}/roles`).catch(() => null);
+      if (!Array.isArray(roles) || !roles.some((r) => String(r.id) === roleId)) return res.status(400).json({ error: 'That role does not exist in this server.' });
+      pingContent = `<@&${roleId}>`;
+    }
+    if (pingContent) {
+      let pingMsg;
+      try {
+        pingMsg = await discordRest('POST', `/channels/${channelId}/messages`, { content: pingContent, allowed_mentions: { parse: pingChoice === 'role' ? ['roles'] : ['everyone'] } });
+      } catch (e) { return res.status(502).json({ error: `Discord rejected the ping: ${e.message}` }); }
+      if (pingMsg?.id) await discordRest('DELETE', `/channels/${channelId}/messages/${pingMsg.id}`).catch(() => null);
+    }
     const endTime = new Date(Date.now() + minutes * 60000);
-    const doc = await Giveaway.create({ guildId: GUILD_ID, channelId, prize, winnerCount, endTime, ended: false, entries: [], hostId: req.userId, createdAt: new Date() });
+    const doc = await Giveaway.create({ guildId: GUILD_ID, channelId, prize, winnerCount, endTime, ended: false, entries: [], hostId: req.userId, pingContent, createdAt: new Date() });
     const container = C.container(
       C.mediaGallery([{ url: 'https://i.postimg.cc/gkB0LRs6/image.png' }]),
-      C.text(`# <:cheers:1515840421727834214> Giveaway\n**<:robux:1515840439452696586> Prize:** **${prize}**\n\n**<:confetti:1515840427251597332> Winners:** ${winnerCount}\n**<:clock_var_2:1515840425628270653> Ends:** <t:${Math.floor(endTime.getTime() / 1000)}:R>\nHosted by <@${req.userId}> — hit **Enter** below to join!`),
+      C.text(`# <:cheers:1515840421727834214> Giveaway\n-# CC: ${pingContent || 'None Specified'}\n\n**<:robux:1515840439452696586> Prize:** **${prize}**\n\n**<:confetti:1515840427251597332> Winners:** ${winnerCount}\n**<:clock_var_2:1515840425628270653> Ends:** <t:${Math.floor(endTime.getTime() / 1000)}:R>\nHosted by <@${req.userId}> — hit **Enter** below to join!`),
       C.mediaGallery([{ url: 'https://i.postimg.cc/rmcy29y6/image.png' }]),
     );
     const row = { type: 1, components: [{ type: 2, style: 3, label: 'Enter', emoji: { name: '🎉' }, custom_id: `giveaway_enter_${doc._id}` }] };
@@ -7837,7 +7858,7 @@ app.post('/api/giveaways', requireRole(MGMT_ROLES), async (req, res) => {
       sent = await discordRest('POST', `/channels/${channelId}/messages`, { flags: 32768, components: [container, row], allowed_mentions: { parse: [] } });
     } catch (e) { await Giveaway.deleteOne({ _id: doc._id }).catch(() => {}); return res.status(502).json({ error: `Discord rejected the giveaway post: ${e.message}` }); }
     await Giveaway.updateOne({ _id: doc._id }, { $set: { messageId: sent.id } });
-    await writeAudit(req.userId, 'giveaway.create', 'giveaway', String(doc._id), { prize, winnerCount, channelId }).catch(() => {});
+    await writeAudit(req.userId, 'giveaway.create', 'giveaway', String(doc._id), { prize, winnerCount, channelId, ping: pingChoice, pingContent: pingContent || null }).catch(() => {});
     res.status(201).json({ success: true, giveawayId: String(doc._id), messageId: sent.id });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
