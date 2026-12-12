@@ -348,6 +348,9 @@ const BotSessionStore = mongoose.model('BotSessionStore', new mongoose.Schema({}
 // models/BotControl.js there — maintenance mode, disabled commands/
 // systems/ticket types and the raid flag all live in one document).
 const BotControl = mongoose.model('BotControl', new mongoose.Schema({}, { strict: false }));
+// One doc per bot boot (bot models/BotDeploy.js) — deploy history +
+// crash-loop detection on the Bot Control tab.
+const BotDeploy = mongoose.model('BotDeploy', new mongoose.Schema({}, { strict: false }));
 // ER:LC commands relayed through the bot (see runErlcCommand below). The
 // bot registers the same model name, so both sides share this collection.
 const ErlcCommandQueue = mongoose.model('ErlcCommandQueue', new mongoose.Schema({}, { strict: false }));
@@ -1828,6 +1831,20 @@ function sanitiseBotControl(body) {
 app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner, async (req, res) => {
   try {
     const doc = await getBotControlDoc();
+    const [watchdogPending, appealsPending, loaPending, ticketsUnclaimed, deploys] = await Promise.all([
+      WatchdogAlert.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      Appeal.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
+      Ticket.countDocuments({ guildId: GUILD_ID, status: 'open' }).catch(() => 0),
+      BotDeploy.find({ guildId: GUILD_ID }).sort({ startedAt: -1 }).limit(10).lean().catch(() => []),
+    ]);
+    const deployList = (deploys || []).map(d => ({ commit: d.commit || null, startedAt: d.startedAt || null }));
+    let crashLoop = false; let longestGapMs = null;
+    if (deployList.length >= 2) {
+      const times = deployList.map(d => new Date(d.startedAt).getTime()).filter(Boolean).sort((a, b) => b - a);
+      if (times.length >= 5) crashLoop = (times[0] - times[4]) < 30 * 60000;
+      longestGapMs = Math.max(...times.slice(0, -1).map((t, i) => t - times[i + 1]));
+    }
     res.json({
       control: {
         disabledCommands: doc?.disabledCommands || [],
@@ -1842,6 +1859,10 @@ app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
         startedAt: doc?.botStartedAt || null,
         heartbeatAt: doc?.botHeartbeatAt || null,
       },
+      backlog: { watchdogPending, appealsPending, loaPending, ticketsUnclaimed },
+      deploys: deployList,
+      crashLoop,
+      longestGapMs,
       systems: BOT_CONTROL_SYSTEMS,
       commands: BOT_COMMAND_NAMES,
       ticketTypes: TICKET_TYPE_KEYS,
@@ -8872,6 +8893,24 @@ app.get('/api/admin/export', requireRole(['ownership']), async (req, res) => {
 
 // ─── Public status widget data (ER:LC players + API health) ───
 let _statusCache = { at: 0, data: null };
+// Bot uptime accounting: every minute, record whether the bot heartbeat
+// was fresh, into a per-day bucket. /api/status turns the last 30 days
+// of buckets into a public uptime % (null until ~30 samples exist).
+const BotUptime = mongoose.model('BotUptime', new mongoose.Schema({}, { strict: false }));
+setInterval(async () => {
+  try {
+    if (mongoose.connection.readyState !== 1) return;
+    const bc = await BotControl.findOne({ guildId: GUILD_ID }).select('botHeartbeatAt').lean().catch(() => null);
+    const hb = bc?.botHeartbeatAt ? new Date(bc.botHeartbeatAt).getTime() : 0;
+    const fresh = hb > 0 && Date.now() - hb < 180000;
+    const day = new Date().toISOString().slice(0, 10);
+    await BotUptime.updateOne(
+      { guildId: GUILD_ID, date: day },
+      { $inc: { [fresh ? 'up' : 'down']: 1 }, $setOnInsert: { guildId: GUILD_ID, date: day } },
+      { upsert: true }
+    ).catch(() => null);
+  } catch {}
+}, 60000).unref?.();
 app.get('/api/status', async (req, res) => {
   if (Date.now() - _statusCache.at < 20000 && _statusCache.data) return res.json(_statusCache.data);
   const data = { ok: true, at: new Date(), apiUptimeSec: Math.round(process.uptime()), mongoConnected: mongoose.connection.readyState === 1, erlc: null, botOnline: false, botHeartbeatAt: null };
@@ -8890,6 +8929,13 @@ app.get('/api/status', async (req, res) => {
       const players = Array.isArray(j.Players) ? j.Players.length : (j.PlayerCount ?? j.playerCount ?? null);
       data.erlc = { name: j.Name || j.ServerName || null, players, maxPlayers: j.MaxPlayers ?? j.maxPlayers ?? null, queue: j.QueueCount ?? j.queueCount ?? (Array.isArray(j.Queue) ? j.Queue.length : null) };
     }
+  } catch {}
+  try {
+    const since = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+    const days = await BotUptime.find({ guildId: GUILD_ID, date: { $gte: since } }).select('up down').lean().catch(() => []);
+    const up = (days || []).reduce((a, d) => a + (d.up || 0), 0);
+    const down = (days || []).reduce((a, d) => a + (d.down || 0), 0);
+    data.botUptime30d = (up + down) >= 30 ? Math.round((up / (up + down)) * 1000) / 10 : null;
   } catch {}
   _statusCache = { at: Date.now(), data };
   res.json(data);
