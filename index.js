@@ -3619,6 +3619,7 @@ app.post('/api/discord-staff/ban-requests/:caseId/decide', requireDiscordStaff, 
 // /v2/server?EmergencyCalls=true (event webhook replaces this later).
 const CadCharacter = mongoose.model('CadCharacter', new mongoose.Schema({}, { strict: false }));
 const CadCall = mongoose.model('CadCall', new mongoose.Schema({}, { strict: false }));
+let _cadStaleSweepRunning = false;
 const CAD_DIVISIONS = ['le', 'fd', 'dot', 'civ'];
 const CAD_DIVISION_LABELS = { le: 'Law Enforcement', fd: 'Fire / EMS', dot: 'DOT', civ: 'Civilian' };
 const CAD_MGMT_TIERS = ['ownership', 'administration', 'management'];
@@ -4015,6 +4016,24 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
       if (req.query.includeClosed !== '1') filter.status = { $ne: 'closed' };
     } else if (!mgmt) {
       filter.division = { $in: [...new Set([...myDivs, ...headDivs, ...dispDivs])].filter((d) => d !== 'civ') };
+    }
+    // Stale-call sweep: non-closed calls with zero timeline activity for
+    // over 2 hours auto-close (old ER:LC-sync/dispatch calls otherwise sit
+    // on boards forever — e.g. 15h-old calls while the server is empty).
+    if (!_cadStaleSweepRunning) {
+      _cadStaleSweepRunning = true;
+      try {
+        const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+        const openCalls = await CadCall.find({ guildId: GUILD_ID, status: { $ne: 'closed' } }).select('_id createdAt timeline').lean().catch(() => []);
+        for (const c of openCalls || []) {
+          let last = new Date(c.createdAt || 0).getTime() || 0;
+          for (const t of c.timeline || []) { const ta = new Date(t.at || 0).getTime(); if (ta > last) last = ta; }
+          if (last && last < cutoff) {
+            await CadCall.updateOne({ _id: c._id }, { $set: { status: 'closed', closedAt: new Date(), closedReason: 'auto-stale' }, $push: { timeline: { text: 'Auto-closed \u2014 no activity for over 2 hours', by: 'System', at: new Date() } } }).catch(() => null);
+          }
+        }
+      } catch {}
+      _cadStaleSweepRunning = false;
     }
     const callsRaw = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
     const calls = callsRaw.map((c) => ({ ...c, location: cadCleanLocation(c.location) }));
