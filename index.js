@@ -11238,10 +11238,16 @@ app.post('/api/cad/jail', requireMember(), async (req, res) => {
     const durationMin = jailTarget ? jailCalls * 5 : requestedMin;
     const doc = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge: String(req.body?.charge || '').trim().slice(0, 200), durationMin, status: 'serving', arrestedById: req.userId, arrestedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, jailedById: req.userId, jailedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, expiresAt: new Date(Date.now() + durationMin * 60000), createdAt: new Date() });
     let jailQueued = 0;
-    if (jailTarget) { for (let i = 0; i < jailCalls; i++) { await ErlcCommandQueue.create({ guildId: GUILD_ID, command: `:jail ${jailTarget}`, source: 'dashboard', status: 'pending', createdAt: new Date() }).catch(() => null); jailQueued++; } }
-    await writeAudit(req.userId, 'cad.jail_create', 'cad_sentence', String(doc._id), { subjectName, durationMin, requestedMin, jailQueued, jailTarget }).catch(() => null);
+    let jailSkippedSelf = false;
+    if (jailTarget) {
+      const selfVer = await Verification.findOne({ discordId: req.userId }).select('robloxUsername').lean().catch(() => null);
+      const selfName = String(req.cadChar?.robloxUsername || selfVer?.robloxUsername || '').trim().toLowerCase();
+      if (selfName && jailTarget.trim().toLowerCase() === selfName) jailSkippedSelf = true;
+    }
+    if (jailTarget && !jailSkippedSelf) { for (let i = 0; i < jailCalls; i++) { await ErlcCommandQueue.create({ guildId: GUILD_ID, command: `:jail ${jailTarget}`, source: 'dashboard', status: 'pending', createdAt: new Date(), runAt: new Date(Date.now() + i * 5 * 60000), sentenceId: String(doc._id) }).catch(() => null); jailQueued++; } }
+    await writeAudit(req.userId, 'cad.jail_create', 'cad_sentence', String(doc._id), { subjectName, durationMin, requestedMin, jailQueued, jailTarget, jailSkippedSelf }).catch(() => null);
     const paidBounties = await payOpenBounties(subjectName, req.userId, req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null).catch(() => []);
-    res.status(201).json({ success: true, sentence: doc.toObject(), bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), jailQueued, jailTarget });
+    res.status(201).json({ success: true, sentence: doc.toObject(), bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), jailQueued, jailTarget, jailSkippedSelf });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // MDT "Log arrest": records an arrest against the checked subject.
@@ -11265,6 +11271,7 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
     let paidBounties = [];
     let jailQueued = 0;
     let jailTarget = null;
+    let jailSkippedSelf = false;
     if (minutes > 0) {
       // ER:LC's :jail adds 5 minutes per invocation, so jailing for the
       // requested time in-game means queueing ceil(minutes/5) :jail
@@ -11281,8 +11288,18 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
       if (sentence) await CadArrest.updateOne({ _id: arrest._id }, { $set: { sentenceId: String(sentence._id), minutes: sentenceMinutes } }).catch(() => null);
       paidBounties = await payOpenBounties(subjectName, req.userId, officerName).catch(() => []);
       if (jailTarget) {
+        // Never in-game jail the acting officer themselves.
+        const selfVer = await Verification.findOne({ discordId: req.userId }).select('robloxUsername').lean().catch(() => null);
+        const selfName = String(req.cadChar?.robloxUsername || selfVer?.robloxUsername || '').trim().toLowerCase();
+        if (selfName && jailTarget.trim().toLowerCase() === selfName) jailSkippedSelf = true;
+      }
+      if (jailTarget && !jailSkippedSelf) {
+        // ER:LC :jail only stacks when issued after the previous 5
+        // minutes elapse \u2014 schedule calls 5 minutes apart (the bot
+        // consumer honours runAt); pending calls are cancelled on
+        // release/expiry of the sentence.
         for (let i = 0; i < jailCalls; i++) {
-          await ErlcCommandQueue.create({ guildId: GUILD_ID, command: `:jail ${jailTarget}`, source: 'dashboard', status: 'pending', createdAt: new Date() }).catch(() => null);
+          await ErlcCommandQueue.create({ guildId: GUILD_ID, command: `:jail ${jailTarget}`, source: 'dashboard', status: 'pending', createdAt: new Date(), runAt: new Date(Date.now() + i * 5 * 60000), sentenceId: sentence ? String(sentence._id) : null }).catch(() => null);
           jailQueued++;
         }
       }
@@ -11299,8 +11316,8 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
     if (resolved?.discordId) {
       await sendDM(resolved.discordId, { components: [C.container(C.text(`### Arrest logged\nYou were arrested by **${officerName || 'an officer'}**.\n\n**Charge**\n> ${charge}${minutes > 0 ? `\n\n**Jail time**\n${sentence ? sentence.durationMin : minutes} minute(s) \u2014 you are on the jail board and will be released automatically when the time is up.` : '\n\nYou were booked and released \u2014 no jail time was added.'}`))] }).catch(() => null);
     }
-    await writeAudit(req.userId, 'cad.arrest', 'cad_arrest', String(arrest._id), { subjectName, charge, minutes, discordId: resolved?.discordId || null, sentenceId: sentence ? String(sentence._id) : null, warrantsCleared, jailQueued, jailTarget }).catch(() => null);
-    res.status(201).json({ success: true, arrest: arrest.toObject(), sentence: sentence ? sentence.toObject() : null, bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), warrantsCleared, jailQueued, jailTarget });
+    await writeAudit(req.userId, 'cad.arrest', 'cad_arrest', String(arrest._id), { subjectName, charge, minutes, discordId: resolved?.discordId || null, sentenceId: sentence ? String(sentence._id) : null, warrantsCleared, jailQueued, jailTarget, jailSkippedSelf }).catch(() => null);
+    res.status(201).json({ success: true, arrest: arrest.toObject(), sentence: sentence ? sentence.toObject() : null, bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), warrantsCleared, jailQueued, jailTarget, jailSkippedSelf });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/jail', requireMember(), async (req, res) => {
@@ -11309,7 +11326,12 @@ app.get('/api/cad/jail', requireMember(), async (req, res) => {
     // Hard cap: nobody serves more than 12 minutes \u2014 pull any longer
     // remaining time (sentences created before the cap) down to 12.
     await CadSentence.updateMany({ guildId: GUILD_ID, status: 'serving', expiresAt: { $gt: new Date(Date.now() + 12 * 60000) } }, { $set: { expiresAt: new Date(Date.now() + 12 * 60000) } }).catch(() => null);
-    await CadSentence.updateMany({ guildId: GUILD_ID, status: 'serving', expiresAt: { $lte: new Date() } }, { $set: { status: 'released', releasedAt: new Date(), releaseReason: 'Sentence completed' } }).catch(() => null);
+    const expiredSentences = await CadSentence.find({ guildId: GUILD_ID, status: 'serving', expiresAt: { $lte: new Date() } }).select('_id').lean().catch(() => []);
+    if (expiredSentences.length) {
+      // Cancel pending scheduled :jail commands for expired sentences.
+      await ErlcCommandQueue.deleteMany({ guildId: GUILD_ID, sentenceId: { $in: expiredSentences.map((e) => String(e._id)) }, status: 'pending' }).catch(() => null);
+      await CadSentence.updateMany({ _id: { $in: expiredSentences.map((e) => e._id) } }, { $set: { status: 'released', releasedAt: new Date(), releaseReason: 'Sentence completed' } }).catch(() => null);
+    }
     const [serving, recent] = await Promise.all([
       CadSentence.find({ guildId: GUILD_ID, status: 'serving' }).sort({ expiresAt: 1 }).limit(100).lean(),
       CadSentence.find({ guildId: GUILD_ID, status: 'released' }).sort({ releasedAt: -1 }).limit(20).lean(),
@@ -11368,6 +11390,8 @@ app.patch('/api/cad/jail/:id/release', requireMember(), async (req, res) => {
     if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'No access to the LEO board.' });
     const claimed = await CadSentence.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'serving' }, { $set: { status: 'released', releasedById: req.userId, releasedByName: req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : null, releasedAt: new Date(), releaseReason: String(req.body?.reason || 'Released by officer').trim().slice(0, 300) } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Sentence not found or already released.' });
+    // Cancel any pending scheduled :jail commands for this sentence.
+    await ErlcCommandQueue.deleteMany({ guildId: GUILD_ID, sentenceId: String(claimed._id), status: 'pending' }).catch(() => null);
     await writeAudit(req.userId, 'cad.jail_release', 'cad_sentence', String(claimed._id), { subjectName: claimed.subjectName }).catch(() => null);
     res.json({ success: true, sentence: claimed });
   } catch (err) { res.status(500).json({ error: err.message }); }
