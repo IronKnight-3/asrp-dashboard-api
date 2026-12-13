@@ -6935,10 +6935,18 @@ app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, 
     if (!elig.eligible) return res.status(400).json({ error: `Case #${doc.caseNumber} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} - appeals open ${minDays} day${minDays === 1 ? '' : 's'} after the infraction.` });
     const pending = await StaffInfractionAppeal.findOne({ guildId: GUILD_ID, infractionId: String(doc._id), status: 'pending' }).lean().catch(() => null);
     if (pending) return res.status(409).json({ error: `You already have a pending appeal for Case #${doc.caseNumber}. Management will review it.` });
-    const appeal = await StaffInfractionAppeal.create({
-      guildId: GUILD_ID, infractionId: String(doc._id), caseNumber: doc.caseNumber,
-      appellantId: req.userId, reason: appealReason, status: 'pending', createdAt: new Date(),
-    });
+    let appeal;
+    try {
+      appeal = await StaffInfractionAppeal.create({
+        guildId: GUILD_ID, infractionId: String(doc._id), caseNumber: doc.caseNumber,
+        appellantId: req.userId, reason: appealReason, status: 'pending', createdAt: new Date(),
+      });
+    } catch (e) {
+      // Unique pending index (below) rejects a second pending appeal for
+      // the same infraction even when two submits race past the check.
+      if (e && e.code === 11000) return res.status(409).json({ error: `You already have a pending appeal for Case #${doc.caseNumber}. Management will review it.` });
+      throw e;
+    }
     await writeAudit(req.userId, 'infraction_appeal.create', 'infraction_appeal', String(appeal._id), { caseNumber: doc.caseNumber }).catch(() => null);
     const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
     const issuedRaw = doc.timestamp || doc.createdAt;
@@ -6946,7 +6954,11 @@ app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, 
     const container = C.container(C.text(
       `## Staff Infraction Appeal\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**From:** <@${req.userId}>\n**Case:** #${doc.caseNumber} - ${label}${ageDays !== null ? ` (${ageDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it in the dashboard: Management → Infraction Appeals. Approving lifts the infraction; denying leaves it as-is.`,
     ));
-    await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch(() => null);
+    const postedAppeal = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch(() => null);
+    if (!postedAppeal) {
+      console.error('[infraction-appeal] management notification did not post to the appeal log channel - retrying in the infraction log channel.');
+      await sendChannelMessage(CH.INFRACTION_LOG, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch((e) => console.error('[infraction-appeal] fallback notification also failed:', e.message));
+    }
     res.status(201).json({ success: true, appeal });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -7369,6 +7381,10 @@ const StaffBlacklist = mongoose.model('StaffBlacklist', new mongoose.Schema({}, 
 const InfractionApproval = mongoose.model('InfractionApproval', new mongoose.Schema({}, { strict: false }));
 const StaffQuotaStreak = mongoose.model('StaffQuotaStreak', new mongoose.Schema({}, { strict: false }));
 const StaffInfractionAppeal = mongoose.model('StaffInfractionAppeal', new mongoose.Schema({}, { strict: false }));
+// One pending appeal per infraction, enforced by the database itself so
+// simultaneous submits cannot both create one. Partial on status so a
+// reviewed (approved/denied) appeal frees the slot again.
+StaffInfractionAppeal.collection.createIndex({ guildId: 1, infractionId: 1 }, { unique: true, partialFilterExpression: { status: 'pending' } }).catch((e) => console.warn('[infraction-appeal] pending-unique index not created:', e.message));
 const PremiumVC = mongoose.model('PremiumVC', new mongoose.Schema({}, { strict: false }));
 
 const HIGH_RANK_ROLE_ID_API = '1482033963781325002'; // bot utils/ranks.js High Rank badge (REVIEW_ROLE_ID in applicationWorkflow)
