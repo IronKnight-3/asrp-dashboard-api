@@ -8166,17 +8166,19 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
         ownerCharacters = await Promise.all(allRows.map(async (c) => {
           const names = [...new Set([c.name, c.robloxUsername].filter(Boolean))];
           const nameRx = names.length ? new RegExp(names.map((n) => escapeRegExp(n)).join('|'), 'i') : null;
-          const empty = { warrants: [], bolos: [], bans: [], sentences: [], calls: [] };
+          const empty = { warrants: [], bolos: [], bans: [], sentences: [], calls: [], arrests: [] };
           const rec = nameRx ? await Promise.all([
             CadWarrant.find({ guildId: GUILD_ID, status: 'active', subjectName: nameRx }).limit(10).lean().catch(() => []),
             CadBolo.find({ guildId: GUILD_ID, status: 'active', subjectName: nameRx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
             CadSentence.find({ guildId: GUILD_ID, subjectName: nameRx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
             CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: nameRx }, { description: nameRx }] }).sort({ createdAt: -1 }).limit(8).lean().catch(() => []),
-          ]).then(([warrants, bolos, sentences, calls]) => ({
+            CadArrest.find({ guildId: GUILD_ID, subjectName: nameRx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
+          ]).then(([warrants, bolos, sentences, calls, arrests]) => ({
             warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, division: w.division, issuedByName: w.issuedByName, createdAt: w.createdAt, expiresAt: w.expiresAt || null, hearingAt: w.hearingAt || null })),
             bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
             bans: [],
             sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt })),
+            arrests: arrests.map((a) => ({ subjectName: a.subjectName, charge: a.charge, minutes: a.minutes || 0, arrestedByName: a.arrestedByName || null, createdAt: a.createdAt })),
             calls: calls.map((call) => ({ _id: String(call._id), type: call.type, status: call.status, division: call.division, location: call.location, subjectName: call.subjectName || '', createdAt: call.createdAt })),
           })).catch(() => empty) : empty;
           return {
@@ -8191,12 +8193,13 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       return res.json({ plateQuery: plateQ, vehicles: matches, ownerCharacters, owners, ownerMatched: ownerCharacters.length > 0, vehiclesTotal: vehicles.length });
     }
     const rx = new RegExp(escapeRegExp(q), 'i');
-    const [characters, bolos, warrants, calls, sentences] = await Promise.all([
+    const [characters, bolos, warrants, calls, sentences, arrests] = await Promise.all([
       CadCharacter.find({ guildId: GUILD_ID, $or: [{ name: rx }, { callsign: rx }, { robloxUsername: rx }, { discordName: rx }] }).limit(10).lean().catch(() => []),
       CadBolo.find({ guildId: GUILD_ID, status: 'active', subjectName: rx }).sort({ createdAt: -1 }).limit(10).lean().catch(() => []),
       CadWarrant.find({ guildId: GUILD_ID, division, status: 'active', subjectName: rx }).limit(10).lean().catch(() => []),
       CadCall.find({ guildId: GUILD_ID, $or: [{ subjectName: rx }, { description: rx }] }).sort({ createdAt: -1 }).limit(25).lean().catch(() => []),
       CadSentence.find({ guildId: GUILD_ID, subjectName: rx }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []),
+      CadArrest.find({ guildId: GUILD_ID, subjectName: rx }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []),
     ]);
     // Expand by Discord identity: a Roblox username query also finds
     // that account's CAD characters via bot Verification.
@@ -8209,12 +8212,22 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
         allChars = [...characters, ...extra].slice(0, 10);
       }
     } catch {}
+    let arrestRows = arrests;
+    try {
+      const charDiscordIds = [...new Set(allChars.map((c) => c.discordId).filter(Boolean).map(String))];
+      if (charDiscordIds.length) {
+        const byDiscord = await CadArrest.find({ guildId: GUILD_ID, discordId: { $in: charDiscordIds } }).sort({ createdAt: -1 }).limit(15).lean().catch(() => []);
+        const seenArrests = new Set(arrestRows.map((a) => String(a._id)));
+        arrestRows = [...arrestRows, ...byDiscord.filter((a) => !seenArrests.has(String(a._id)))].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)).slice(0, 15);
+      }
+    } catch {}
     res.json({
       characters: cadGroupCheckCharacters(allChars.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, discordId: c.discordId, isMirror: !!c.isMirror, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } }))),
       bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
       sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt, releasedAt: s.releasedAt || null })),
+      arrests: arrestRows.map((a) => ({ subjectName: a.subjectName, charge: a.charge, minutes: a.minutes || 0, arrestedByName: a.arrestedByName || null, createdAt: a.createdAt })),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -11109,6 +11122,7 @@ app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
 
 // ─── Jail / prison sentences (CAD) ───
 const CadSentence = mongoose.model('CadSentence', new mongoose.Schema({}, { strict: false }));
+const CadArrest = mongoose.model('CadArrest', new mongoose.Schema({}, { strict: false }));
 // ─── Civilian bounty board ───
 // Civilians escrow bank money against a wanted player's Roblox name;
 // whoever jails them in CAD (direct jail or court sentence) collects.
@@ -11177,6 +11191,46 @@ app.post('/api/cad/jail', requireMember(), async (req, res) => {
     await writeAudit(req.userId, 'cad.jail_create', 'cad_sentence', String(doc._id), { subjectName, durationMin }).catch(() => null);
     const paidBounties = await payOpenBounties(subjectName, req.userId, req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null).catch(() => []);
     res.status(201).json({ success: true, sentence: doc.toObject(), bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// MDT "Log arrest": records an arrest against the checked subject.
+// With jail minutes > 0 the subject is jailed immediately (same
+// CadSentence flow as POST /api/cad/jail, incl. bounty payout);
+// with 0 minutes it's a log-only arrest (booked & released / pending
+// court). Active LEO warrants for the subject are cleared. Arrest
+// history shows in future record checks.
+app.post('/api/cad/arrest', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'Only LEO board members can log arrests.' });
+    const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
+    const charge = String(req.body?.charge || '').trim().slice(0, 200);
+    if (!subjectName) return res.status(400).json({ error: 'Run a record check first — the arrest uses that subject.' });
+    if (!charge) return res.status(400).json({ error: 'Enter the charge for this arrest.' });
+    const minutes = Math.min(10080, Math.max(0, Math.round(Number(req.body?.minutes || 0)) || 0));
+    const officerName = req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : null;
+    const resolved = await resolveMoneyTargetId({ discordId: req.body?.targetDiscordId, robloxName: subjectName }).catch(() => null);
+    const arrest = await CadArrest.create({ guildId: GUILD_ID, division: 'le', subjectName, robloxUsername: resolved?.robloxName || '', discordId: resolved?.discordId || null, charge, minutes, sentenceId: null, arrestedById: req.userId, arrestedByName: officerName, createdAt: new Date() });
+    let sentence = null;
+    let paidBounties = [];
+    if (minutes > 0) {
+      sentence = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge, durationMin: minutes, status: 'serving', arrestedById: req.userId, arrestedByName: officerName, jailedById: req.userId, jailedByName: officerName, expiresAt: new Date(Date.now() + minutes * 60000), createdAt: new Date() }).catch(() => null);
+      if (sentence) await CadArrest.updateOne({ _id: arrest._id }, { $set: { sentenceId: String(sentence._id) } }).catch(() => null);
+      paidBounties = await payOpenBounties(subjectName, req.userId, officerName).catch(() => []);
+    }
+    let warrantsCleared = 0;
+    try {
+      const nameVariants = [...new Set([subjectName, resolved?.robloxName].filter(Boolean))];
+      if (nameVariants.length) {
+        const nameRx = new RegExp(`^(${nameVariants.map(escapeRegExp).join('|')})$`, 'i');
+        const r = await CadWarrant.updateMany({ guildId: GUILD_ID, division: 'le', status: 'active', subjectName: nameRx }, { $set: { status: 'cleared', clearedById: req.userId, clearedAt: new Date() } }).catch(() => null);
+        warrantsCleared = r?.modifiedCount || 0;
+      }
+    } catch {}
+    if (resolved?.discordId) {
+      await sendDM(resolved.discordId, { components: [C.container(C.text(`### Arrest logged\nYou were arrested by **${officerName || 'an officer'}**.\n\n**Charge**\n> ${charge}${minutes > 0 ? `\n\n**Jail time**\n${minutes} minute(s) \u2014 you are on the jail board and will be released automatically when the time is up.` : '\n\nYou were booked and released \u2014 no jail time was added.'}`))] }).catch(() => null);
+    }
+    await writeAudit(req.userId, 'cad.arrest', 'cad_arrest', String(arrest._id), { subjectName, charge, minutes, discordId: resolved?.discordId || null, sentenceId: sentence ? String(sentence._id) : null, warrantsCleared }).catch(() => null);
+    res.status(201).json({ success: true, arrest: arrest.toObject(), sentence: sentence ? sentence.toObject() : null, bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), warrantsCleared });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/jail', requireMember(), async (req, res) => {
