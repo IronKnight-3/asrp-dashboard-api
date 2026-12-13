@@ -10516,6 +10516,34 @@ app.patch('/api/civ-ledger/:id/pay', requireMember(), async (req, res) => {
     res.json({ success: true, balance: after.balance, unpaidTotal: after.unpaidTotal });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.post('/api/civ-ledger/transfer', requireMember(), async (req, res) => {
+  try {
+    const amount = Math.round(Number(req.body?.amount || 0));
+    if (!(amount >= 1 && amount <= 10000000)) return res.status(400).json({ error: 'Amount must be a whole number between 1 and 10,000,000.' });
+    let targetId = String(req.body?.targetDiscordId || '').trim();
+    const targetName = String(req.body?.robloxName || '').trim();
+    if (!/^\d{17,20}$/.test(targetId) && targetName) {
+      const ch = await CadCharacter.findOne({ guildId: GUILD_ID, division: 'civ', robloxUsername: new RegExp(`^${escapeRegExp(targetName)}$`, 'i') }).lean().catch(() => null);
+      targetId = ch?.discordId ? String(ch.discordId) : '';
+    }
+    if (!/^\d{17,20}$/.test(targetId)) return res.status(400).json({ error: "Enter the recipient's Discord ID, or their Roblox username (they need a CAD character)." });
+    if (String(targetId) === String(req.userId)) return res.status(400).json({ error: "You can't send money to yourself." });
+    const rows = await civLedgerFor(req.userId);
+    const { balance } = ledgerBalance(rows);
+    if (balance < amount) return res.status(400).json({ error: `Not enough money — balance $${balance.toLocaleString()} vs $${amount.toLocaleString()}.` });
+    const note = String(req.body?.note || '').trim().slice(0, 200);
+    const senderDisplay = (await cadResolveName(req.userId).catch(() => null)) || req.userId;
+    const targetDisplay = targetName || (await cadResolveName(targetId).catch(() => null)) || targetId;
+    const [outEntry, inEntry] = await Promise.all([
+      CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: req.cadChar?.robloxUsername || '', kind: 'expense', amount, reason: `Transfer to ${targetDisplay}${note ? ` — ${note}` : ''}`, byId: req.userId, counterpartyDiscordId: targetId, transferNote: note || null, createdAt: new Date() }),
+      CivLedger.create({ guildId: GUILD_ID, discordId: targetId, robloxName: targetName || '', kind: 'income', amount, reason: `Transfer from ${senderDisplay}${note ? ` — ${note}` : ''}`, byId: req.userId, counterpartyDiscordId: req.userId, transferNote: note || null, createdAt: new Date() }),
+    ]);
+    await sendDM(targetId, { components: [C.container(C.text(`### Money received\nYou received **$${amount.toLocaleString()}** from **${senderDisplay}**.${note ? `\n\n**Note**\n> ${note}` : ''}\n\nIt is in your ledger on the Bank page.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'ledger.transfer', 'civ_ledger', String(outEntry._id), { amount, targetId, inEntryId: String(inEntry._id) });
+    const after = ledgerBalance(await civLedgerFor(req.userId).catch(() => []));
+    res.status(201).json({ success: true, balance: after.balance, outEntry: outEntry.toObject(), inEntry: inEntry.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/civ-ledger', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const filter = { guildId: GUILD_ID };
@@ -10705,7 +10733,7 @@ app.patch('/api/businesses/:id', requireMember(), async (req, res) => {
           item.stock -= qty;
           const total = (item.price || 0) * qty;
           if (total > 0) {
-            await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: doc.ownerRobloxName || '', kind: 'income', amount: total, reason: `Sale: ${qty}x ${item.name} @ ${doc.businessName}`, byId: req.userId, createdAt: new Date() }).catch(() => null);
+            await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: doc.ownerRobloxName || '', kind: 'income', amount: total, reason: `Sale: ${qty}x ${item.name} @ ${doc.businessName}`, byId: req.userId, businessId: String(doc._id), createdAt: new Date() }).catch(() => null);
           }
         }
       } else {
