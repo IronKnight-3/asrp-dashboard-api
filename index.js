@@ -8679,6 +8679,28 @@ app.delete('/api/admin/member/:discordId/notes/:noteId', requireRole(['administr
 // Administration members create/edit/delete in every area; viewing uses
 // the same gate as the page that embeds the section.
 const Handbook = mongoose.model('Handbook', new mongoose.Schema({}, { strict: false }));
+// Pending staff-channel change posts written on handbook edits; the bot
+// relays them (utils/handbookRelay.js) to the staff changelog channel.
+const HandbookChangePost = mongoose.model('HandbookChangePost', new mongoose.Schema({}, { strict: false }));
+function handbookChangeLines(oldTitle, oldSections, newTitle, newSections) {
+  const lines = [];
+  if (String(oldTitle || '') !== String(newTitle || '')) lines.push(`Title changed: “${String(oldTitle || '').slice(0, 80)}” → “${String(newTitle || '').slice(0, 80)}”`);
+  const oldById = new Map((Array.isArray(oldSections) ? oldSections : []).map((s) => [String(s?.id || ''), s]));
+  const newIds = new Set((Array.isArray(newSections) ? newSections : []).map((s) => String(s?.id || '')));
+  for (const s of newSections || []) {
+    const old = oldById.get(String(s?.id || ''));
+    if (!old) lines.push(`+ Section added: “${String(s.heading || 'Untitled').slice(0, 80)}”`);
+    else if (String(old.heading || '') !== String(s.heading || '') || String(old.body || '') !== String(s.body || '')) lines.push(`~ Section edited: “${String(s.heading || old.heading || 'Untitled').slice(0, 80)}”`);
+  }
+  for (const s of oldSections || []) {
+    if (!newIds.has(String(s?.id || ''))) lines.push(`- Section removed: “${String(s.heading || 'Untitled').slice(0, 80)}”`);
+  }
+  return lines.slice(0, 12);
+}
+async function queueHandbookChangePost({ handbookId, title, area, editorId, lines }) {
+  if (!lines?.length) return;
+  await HandbookChangePost.create({ guildId: GUILD_ID, handbookId: String(handbookId || ''), title: String(title || 'Handbook').slice(0, 200), area: String(area || ''), editorId: String(editorId || ''), lines: lines.slice(0, 12), posted: false, attempts: 0, createdAt: new Date() }).catch(() => null);
+}
 const HANDBOOK_AREAS = ['staff', 'management', 'highranks', 'discordstaff', 'administration', 'trainings'];
 function cleanHandbookSections(arr) {
   return (Array.isArray(arr) ? arr : []).slice(0, 60).map((s, i) => ({
@@ -8745,6 +8767,7 @@ app.post('/api/handbooks', async (req, res) => {
     const title = String(req.body?.title || '').trim().slice(0, 120) || 'Untitled handbook';
     const now = new Date();
     const doc = await Handbook.create({ guildId: GUILD_ID, area, title, sections: [{ id: `s-${Date.now().toString(36)}`, heading: 'Introduction', body: '' }], createdBy: req.userId, updatedBy: req.userId, createdAt: now, updatedAt: now });
+    await queueHandbookChangePost({ handbookId: doc._id, title, area, editorId: req.userId, lines: ['Handbook created.'] });
     await writeAudit(req.userId, 'handbook.create', 'handbook', String(doc._id), { area, title });
     res.status(201).json({ success: true, canEdit: true, handbook: doc.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -8757,8 +8780,10 @@ app.patch('/api/handbooks/:id', async (req, res) => {
     if (!auth.canEdit) return res.status(403).json({ error: 'Only Administration can edit handbooks.' });
     const title = String(req.body?.title || '').trim().slice(0, 120) || doc.title;
     const sections = cleanHandbookSections(req.body?.sections);
+    const changeLines = handbookChangeLines(doc.title, doc.sections, title, sections);
     const now = new Date();
     await persistFields(Handbook, doc, { title, sections, updatedBy: req.userId, updatedAt: now });
+    await queueHandbookChangePost({ handbookId: doc._id, title, area: doc.area, editorId: req.userId, lines: changeLines });
     await writeAudit(req.userId, 'handbook.update', 'handbook', String(doc._id), { area: doc.area, title, sections: sections.length });
     res.json({ success: true, canEdit: true, handbook: { guildId: GUILD_ID, _id: doc._id, area: doc.area, title, sections, createdBy: doc.createdBy || null, updatedBy: req.userId, createdAt: doc.createdAt || null, updatedAt: now } });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -8770,6 +8795,7 @@ app.delete('/api/handbooks/:id', async (req, res) => {
     const auth = await handbookAuth(req, doc.area).catch(() => ({ ok: false }));
     if (!auth.canEdit) return res.status(403).json({ error: 'Only Administration can delete handbooks.' });
     await Handbook.deleteOne({ _id: doc._id });
+    await queueHandbookChangePost({ handbookId: doc._id, title: doc.title, area: doc.area, editorId: req.userId, lines: [`Handbook deleted (${(doc.sections || []).length} sections).`] });
     await writeAudit(req.userId, 'handbook.delete', 'handbook', String(doc._id), { area: doc.area, title: doc.title });
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -9327,6 +9353,48 @@ app.put('/api/admin/training-settings', requireRole(['administration', 'ownershi
     await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.trainingMinPlayers': minPlayers, 'settings.trainingQuizPassScore': quizPassScore } }, { upsert: true }).catch(() => null);
     await writeAudit(req.userId, 'training_requirements.update', 'guild_config', GUILD_ID, { minPlayers, quizPassScore });
     res.json({ success: true, minPlayers, quizPassScore });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Watchdog tuning (Administration → Watchdog) ───
+// Stored loose in GuildConfig.settings.watchdog; the bot (utils/
+// watchdog.js loadWatchdogSettings) reads it live — poll cadence and
+// thresholds apply without a redeploy. Bot env off-switches
+// (WATCHDOG_AVATAR_SCAN=off etc.) still win over the panel toggles.
+const WATCHDOG_SETTING_DEFAULTS = { pollSeconds: 20, heuristicMinKills: 2, massMinKills: 3, heuristicWindowMinutes: 10, aiKills: true, avatarScan: true, avatarVision: true, nameScan: true };
+async function readWatchdogSettings() {
+  const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.watchdog').lean().catch(() => null);
+  const saved = (cfg?.settings?.watchdog && typeof cfg.settings.watchdog === 'object' && !Array.isArray(cfg.settings.watchdog)) ? cfg.settings.watchdog : {};
+  return { ...WATCHDOG_SETTING_DEFAULTS, ...saved };
+}
+app.get('/api/admin/watchdog-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    res.json({ settings: await readWatchdogSettings(), defaults: WATCHDOG_SETTING_DEFAULTS });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.put('/api/admin/watchdog-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const num = (v, lo, hi) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
+    const pollSeconds = num(body.pollSeconds, 10, 300);
+    const heuristicMinKills = num(body.heuristicMinKills, 2, 20);
+    const massMinKills = num(body.massMinKills, 3, 50);
+    const heuristicWindowMinutes = num(body.heuristicWindowMinutes, 1, 60);
+    if (pollSeconds === null || heuristicMinKills === null || massMinKills === null || heuristicWindowMinutes === null) {
+      return res.status(400).json({ error: 'Poll interval 10–300s, heuristic kills 2–20, mass kills 3–50, window 1–60 minutes.' });
+    }
+    if (massMinKills < heuristicMinKills) return res.status(400).json({ error: 'Mass-RDM kills must be at least the heuristic kills threshold.' });
+    const bool = (v, d) => (v === undefined || v === null) ? d : !!v;
+    const settings = {
+      pollSeconds, heuristicMinKills, massMinKills, heuristicWindowMinutes,
+      aiKills: bool(body.aiKills, true),
+      avatarScan: bool(body.avatarScan, true),
+      avatarVision: bool(body.avatarVision, true),
+      nameScan: bool(body.nameScan, true),
+    };
+    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.watchdog': settings } }, { upsert: true }).catch(() => null);
+    await writeAudit(req.userId, 'watchdog_settings.update', 'guild_config', GUILD_ID, settings);
+    res.json({ success: true, settings });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
