@@ -33,6 +33,10 @@ function topicAllowed(client, topic) {
   if (topic === 'status') return true;
   if (!client.authed) return false;
   if (topic.startsWith('cad:')) return true;
+  // Infraction/appeal invalidations carry no data - clients refetch via
+  // their normal access-checked REST endpoints. Any signed-in user may
+  // subscribe (Discord Staff roster members often hold no staff tier).
+  if (topic === 'infractions') return true;
   if (topic === 'tickets') return STAFF_TIERS.includes(client.role || '');
   return false;
 }
@@ -62,6 +66,7 @@ async function fingerprintWatcher(deps) {
       }
       await check('tickets', await deps.ticketFingerprint().catch(() => null));
       await check('status', await deps.statusFingerprint().catch(() => null));
+      if (deps.infractionFingerprint) await check('infractions', await deps.infractionFingerprint().catch(() => null));
     } catch {}
     await new Promise((r) => setTimeout(r, 3000));
   }

@@ -3672,6 +3672,23 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
       const existing = await DiscordStaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'suspension', status: 'active' }).lean().catch(() => null);
       if (existing) return res.status(400).json({ error: `They're already suspended (Case ${dsCaseLabel(existing.caseNumber)}).` });
     }
+    // Demotion parity with normal staff infractions, on the Discord
+    // Staff ladder: a real ladder rank below their current one, and no
+    // demotions while suspended/under investigation.
+    let demotionInfo = null;
+    if (type === 'demotion') {
+      const newRankId = String(req.body?.newRankId || '');
+      const newIndex = DS_RANK_LADDER.findIndex((x) => x.id === newRankId);
+      const newEntry = newIndex >= 0 ? DS_RANK_LADDER[newIndex] : null;
+      if (!newEntry) return res.status(400).json({ error: 'Choose a valid Discord Staff rank for the demotion.' });
+      const activeStrip = await DiscordStaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: { $in: INFRACTION_STRIP_TYPES }, status: 'active' }).lean().catch(() => null);
+      if (activeStrip) return res.status(400).json({ error: 'They have an active suspension or investigation. End it before changing their rank.' });
+      const oldEntry = dsLadderRankForRoles(targetRoleIds);
+      if (!oldEntry) return res.status(400).json({ error: 'That Discord Staff member has no current rank to demote.' });
+      const oldIndex = DS_RANK_LADDER.findIndex((x) => x.id === oldEntry.id);
+      if (newIndex <= oldIndex) return res.status(400).json({ error: `The new rank must be below their current rank (${oldEntry.name}).` });
+      demotionInfo = { oldEntry, newEntry };
+    }
     const evUrls = Array.isArray(evidenceUrls) ? evidenceUrls.filter((u) => typeof u === 'string' && u.trim()).slice(0, 5) : [];
     if (evUrls.reduce((a, u) => a + u.length, 0) > 12 * 1024 * 1024) return res.status(400).json({ error: 'Those evidence files are too large to store on the dashboard (Discord Staff evidence is never uploaded to Discord). Use smaller screenshots (2MB each) or paste external links.' });
     const caseNumber = await nextDsInfractionCaseNumber();
@@ -3683,6 +3700,10 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
       guildId: GUILD_ID, division: 'discordstaff', caseNumber,
       userId: String(staffId), issuedById: req.userId, type, typeNumber, status: 'active',
       reason: String(reason).trim().slice(0, 2000), durationMs, endsAt, blacklisted: false,
+      oldRankId: demotionInfo ? demotionInfo.oldEntry.id : null,
+      oldRankName: demotionInfo ? demotionInfo.oldEntry.name : null,
+      newRankId: demotionInfo ? demotionInfo.newEntry.id : null,
+      newRankName: demotionInfo ? demotionInfo.newEntry.name : null,
       evidenceUrls: evUrls,
       evidenceRef: evUrls[0] || null,
       source: 'dashboard', timestamp: now, createdAt: now,
@@ -3690,6 +3711,16 @@ app.post('/api/discord-staff/infractions', requireDiscordStaff, requireDiscordSt
     const delivered = { announcement: false, dm: false };
     const deliveryErrors = [];
     const updates = {};
+    // Demotion: swap their Discord Staff ladder rank (team role stays).
+    // If Discord rejects it, delete the case like the bot does.
+    if (type === 'demotion' && demotionInfo) {
+      try {
+        await applyDsRankApi(doc.userId, demotionInfo.newEntry, `Discord Staff demotion - Case ${dsCaseLabel(caseNumber)}`);
+      } catch (e) {
+        await DiscordStaffInfraction.deleteOne({ _id: doc._id }).catch(() => null);
+        return res.status(502).json({ error: `Discord rejected the rank change: ${e.message}` });
+      }
+    }
     // Strip-type parity (suspension/investigation/termination): remove
     // Discord Staff division roles (saved for restore when the case ends).
     if (INFRACTION_STRIP_TYPES.includes(type)) {
@@ -3736,6 +3767,12 @@ app.patch('/api/discord-staff/infractions/:id', requireDiscordStaff, requireDisc
     await persistFields(DiscordStaffInfraction, doc, { status, endedAt: new Date(), endedById: req.userId, endReason: reason || null });
     let rolesRestored = false;
     if (wasActive && INFRACTION_STRIP_TYPES.includes(doc.type)) rolesRestored = await dsRestoreStrippedRoles(doc).catch(() => false);
+    // Voiding a demotion puts their old Discord Staff rank back (bot
+    // releaseDemotion parity); lifting leaves the demotion in place.
+    if (wasActive && status === 'voided' && doc.type === 'demotion' && doc.oldRankId) {
+      const oldEntry = DS_RANK_LADDER.find((x) => x.id === doc.oldRankId);
+      if (oldEntry) rolesRestored = await applyDsRankApi(doc.userId, oldEntry, `Discord Staff demotion Case ${dsCaseLabel(doc.caseNumber)} voided by ${req.userId}`).then(() => true).catch(() => false);
+    }
     const fresh = await DiscordStaffInfraction.findById(doc._id).lean().catch(() => null);
     await refreshDsInfractionEmbed(fresh || doc).catch(() => {});
     await writeAudit(req.userId, 'discordstaff.infraction.end', 'infraction', doc._id.toString(), { status, caseNumber: doc.caseNumber }).catch(() => {});
@@ -5925,9 +5962,9 @@ app.get('/api/management/staff', requireRole(STAFF_ROLES), requireMgmtOrHighRank
 // Mirrors the Discord bot's utils/infractions.js: case numbers from
 // InfractionCounter, typeNumber = nth non-voided infractions of that type
 // for the user, announcement + log containers in the bot's infraction
-// channels, and a DM to the staff member. Demotions/terminations stay in
-// Discord because the bot gates them behind rank changes and a Management
-// approval flow the dashboard can't replicate.
+// channels, and a DM to the staff member. Terminations keep the bot's
+// Management approval flow for High Rank issuers; demotions apply the
+// bot's rank-swap logic directly (see applyStaffRankApi below).
 const INFRACTION_TYPES = {
   verbal_warning: 'Verbal Warning',
   warning: 'Warning',
@@ -5935,6 +5972,7 @@ const INFRACTION_TYPES = {
   suspension: 'Suspension',
   investigation: 'Investigation',
   termination: 'Termination',
+  demotion: 'Demotion',
 };
 const INFRACTION_END_STATUSES = ['completed', 'lifted', 'voided'];
 // Bot utils/ranks.js ladder (id+name, senior first) - captures
@@ -5952,6 +5990,85 @@ const INFRACTION_RANK_LADDER = [
   ['1459609014475166025', 'Moderation Team'], ['1482029423518552095', 'Head Moderator'], ['1482029280077676595', 'Senior Moderator'],
   ['1482028849582706769', 'Moderator'], ['1482028541037252692', 'Junior Moderator'],
 ].map(([id, name]) => ({ id, name }));
+// Demotion support (bot utils/ranks.js parity): team tags, the High Rank
+// badge threshold (Trial Internal Affairs and more senior), and the
+// role-set a member should hold at a given rank. Ladder order above is
+// senior-first, matching the bot's RANKS indexes exactly.
+const INFRACTION_TEAM_TAGS_API = {
+  ownership: '1482023429719724225',
+  management: '1482035269480747250',
+  internal_affairs: '1482033864108150935',
+  administration: '1482029595703378031',
+  moderation: '1459609014475166025',
+};
+const INFRACTION_RANK_TEAM_API = new Map([
+  ['1482145804440305785', 'ownership'],
+  ['1482023429719724225', 'ownership'],
+  ['1459609014886338682', 'ownership'], ['1459609014873620799', 'ownership'], ['1459609014873620800', 'ownership'],
+  ['1482035269480747250', 'management'],
+  ['1482128498716966972', 'management'], ['1482128426579132536', 'management'], ['1482128358811631656', 'management'], ['1482128299479142492', 'management'], ['1482128227760869397', 'management'],
+  ['1482033864108150935', 'internal_affairs'],
+  ['1482127770359169045', 'internal_affairs'], ['1482127446110109788', 'internal_affairs'], ['1482045796483469444', 'internal_affairs'], ['1482127069281521815', 'internal_affairs'],
+  ['1482029595703378031', 'administration'],
+  ['1482030104774184990', 'administration'], ['1482030032187818126', 'administration'], ['1482029919318970570', 'administration'], ['1482029777165619401', 'administration'],
+  ['1459609014475166025', 'moderation'],
+  ['1482029423518552095', 'moderation'], ['1482029280077676595', 'moderation'], ['1482028849582706769', 'moderation'], ['1482028541037252692', 'moderation'],
+]);
+const INFRACTION_TAG_IDS_API = new Set(Object.values(INFRACTION_TEAM_TAGS_API));
+const HIGH_RANK_BADGE_ROLE_ID_API = '1482033963781325002';
+const INFRACTION_HIGH_RANK_THRESHOLD_API = INFRACTION_RANK_LADDER.findIndex((r) => r.name === 'Trial Internal Affairs');
+const INFRACTION_MANAGED_ROLE_IDS_API = new Set([...INFRACTION_RANK_LADDER.map((r) => r.id), HIGH_RANK_BADGE_ROLE_ID_API]);
+// The member's current specific title (most senior non-tag rank held,
+// falling back to the most senior bare team tag) - bot getMemberRank.
+function staffRankEntryForRolesApi(roleIds) {
+  const held = new Set(roleIds || []);
+  let bestTag = null;
+  for (let i = 0; i < INFRACTION_RANK_LADDER.length; i++) {
+    const entry = INFRACTION_RANK_LADDER[i];
+    if (!held.has(entry.id)) continue;
+    if (!INFRACTION_TAG_IDS_API.has(entry.id)) return { entry, index: i };
+    if (!bestTag) bestTag = { entry, index: i };
+  }
+  return bestTag;
+}
+// Role set for a rank (bot computeRevertedRoleIds): the rank itself, its
+// team tag, and the High Rank badge when the rank qualifies.
+function staffRankRoleSetApi(entry, index) {
+  const ids = new Set([entry.id]);
+  const tagId = INFRACTION_TEAM_TAGS_API[INFRACTION_RANK_TEAM_API.get(entry.id)];
+  if (tagId && tagId !== entry.id) ids.add(tagId);
+  if (index >= 0 && index <= INFRACTION_HIGH_RANK_THRESHOLD_API) ids.add(HIGH_RANK_BADGE_ROLE_ID_API);
+  return ids;
+}
+// Move a member to a ladder rank: drop every managed role they hold that
+// the new rank doesn't call for, add what it does (bot roles.set parity,
+// done as adds-then-removes). Throws before touching anything when the
+// bot can't remove a held managed role.
+async function applyStaffRankApi(userId, entry, index, reason) {
+  const target = staffRankRoleSetApi(entry, index);
+  const current = await memberRoleIdsApi(userId);
+  const held = new Set(current);
+  const rolesMap = await guildRolesMap();
+  const botId = await botDiscordId();
+  const botTop = await memberHighestPositionApi(botId, rolesMap);
+  for (const id of held) {
+    if (!INFRACTION_MANAGED_ROLE_IDS_API.has(id) || target.has(id)) continue;
+    const role = rolesMap.get(id);
+    if (!role || role.managed || (role.position || 0) >= botTop) throw new Error("the bot can't remove one of their current rank roles - move the bot's role above it in Server Settings");
+  }
+  for (const id of target) if (!held.has(id)) await addRole(userId, id, reason);
+  for (const id of held) if (INFRACTION_MANAGED_ROLE_IDS_API.has(id) && !target.has(id)) await removeRole(userId, id, reason);
+}
+// Discord Staff equivalent: swap ladder roles only (the Discord Staff
+// team role and everything else stay put), no banners anywhere.
+async function applyDsRankApi(userId, entry, reason) {
+  const current = await fetchMemberRoleIds(userId).catch(() => []);
+  const held = new Set(current);
+  if (!held.has(entry.id)) await addRole(userId, entry.id, reason);
+  for (const id of DS_LADDER_ROLE_IDS) {
+    if (id !== entry.id && held.has(id)) await removeRole(userId, id, reason);
+  }
+}
 const BLACKLIST_ROLE_ID_API = '1459609014840328384'; // bot utils/infractions.js
 const MANAGEMENT_TEAM_ROLE_ID_API = '1482035269480747250';
 const TERMINATION_APPROVAL_CHANNEL_ID_API = '1573316759014871131';
@@ -6568,6 +6685,11 @@ app.post('/api/evidence/upload', requireMemberOrAppealsJwt, rateLimit('evidence'
     res.status(201).json({ success: true, url: att.url, proxyUrl: att.proxy_url || null, filename: att.filename || name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Non-tag ladder ranks for the demotion pickers (Management + High
+// Ranks infraction forms). Mirrors INFRACTION_RANK_LADDER above.
+app.get('/api/management/infraction-ranks', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
+  res.json(INFRACTION_RANK_LADDER.filter((r) => !INFRACTION_TAG_IDS_API.has(r.id)).map((r) => ({ id: r.id, name: r.name })));
+});
 app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
   try {
     const { staffId, type, reason, durationDays, evidenceUrls } = req.body || {};
@@ -6591,6 +6713,23 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     if (type === 'suspension') {
       const existing = await StaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'suspension', status: 'active' }).lean().catch(() => null);
       if (existing) return res.status(400).json({ error: `They're already suspended (Case #${existing.caseNumber}, ends <t:${Math.floor(new Date(existing.endsAt).getTime() / 1000)}:R>).` });
+    }
+    // Demotion parity with the bot /infraction flow: pick a real ladder
+    // rank below their current one, no demotions while suspended or
+    // under investigation, then swap to the bot's computed role set.
+    let demotionInfo = null;
+    if (type === 'demotion') {
+      const newRankId = String(req.body?.newRankId || '');
+      const newIndex = INFRACTION_RANK_LADDER.findIndex((x) => x.id === newRankId);
+      const newEntry = newIndex >= 0 ? INFRACTION_RANK_LADDER[newIndex] : null;
+      if (!newEntry || INFRACTION_TAG_IDS_API.has(newEntry.id)) return res.status(400).json({ error: 'Choose a valid staff rank for the demotion.' });
+      const activeStrip = await StaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: { $in: INFRACTION_STRIP_TYPES }, status: 'active' }).lean().catch(() => null);
+      if (activeStrip) return res.status(400).json({ error: 'They have an active suspension or investigation. End it before changing their rank.' });
+      const curIds = await memberRoleIdsApi(String(staffId)).catch(() => []);
+      const cur = staffRankEntryForRolesApi(curIds);
+      if (!cur) return res.status(400).json({ error: 'That staff member has no current rank to demote.' });
+      if (newIndex <= cur.index) return res.status(400).json({ error: `The new rank must be below their current rank (${cur.entry.name}).` });
+      demotionInfo = { oldEntry: cur.entry, oldIndex: cur.index, newEntry, newIndex };
     }
 
     // Termination parity with the bot /infract flow: the issuer must
@@ -6653,6 +6792,10 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       durationMs,
       endsAt,
       blacklisted: type === 'termination' ? blacklisted : false,
+      oldRankId: demotionInfo ? demotionInfo.oldEntry.id : null,
+      oldRankName: demotionInfo ? demotionInfo.oldEntry.name : null,
+      newRankId: demotionInfo ? demotionInfo.newEntry.id : null,
+      newRankName: demotionInfo ? demotionInfo.newEntry.name : null,
       evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls.filter(u => typeof u === 'string' && u.trim()).slice(0, 5) : [],
       evidenceRef: (Array.isArray(evidenceUrls) && evidenceUrls.find(u => typeof u === 'string' && u.trim())) || null,
       source: 'dashboard',
@@ -6667,6 +6810,17 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     const delivered = { announcement: false, log: false, dm: false };
     const deliveryErrors = [];
     const updates = {};
+    // Demotion: swap their rank roles to the bot's computed set. If
+    // Discord rejects it, the bot deletes the case - mirror that.
+    if (type === 'demotion' && demotionInfo) {
+      try {
+        await applyStaffRankApi(doc.userId, demotionInfo.newEntry, demotionInfo.newIndex, `Staff demotion - Case #${caseNumber}`);
+        updates.inGameStatus = await syncInGameAfterStripApi(doc.userId).catch(() => 'error');
+      } catch (e) {
+        await StaffInfraction.deleteOne({ _id: doc._id }).catch(() => null);
+        return res.status(502).json({ error: `Discord rejected the rank change: ${e.message}` });
+      }
+    }
     // Strip-type parity (bot issueInfraction): end any active shift,
     // strip staff roles (saved for restore on end), sync ER:LC perms,
     // and for investigations open the restricted management ticket
@@ -6771,7 +6925,7 @@ async function endInfraction(req, res, status) {
 // restore + audit + embed re-render + log note + DM. Guards (valid
 // status, already-voided, self-void, active-only lift) live in the
 // callers before invoking this.
-async function endInfractionCore(doc, { status, actorId, reason = '' }) {
+async function endInfractionCore(doc, { status, actorId, reason = '', restoreDemotion = false }) {
   const from = doc.status;
   const wasActive = doc.status === 'active';
   await persistFields(StaffInfraction, doc, { status, endedAt: new Date(), endedById: actorId, endReason: reason || null });
@@ -6800,6 +6954,21 @@ async function endInfractionCore(doc, { status, actorId, reason = '' }) {
         }
         rolesRestored = true;
         await syncInGameAfterRestoreApi(doc.userId).catch(() => {});
+      }
+    }
+    // Demotion parity (bot releaseDemotion): voiding puts their old
+    // rank back; a plain lift leaves the demotion in place. Approved
+    // appeals pass restoreDemotion because the case never should have
+    // stood.
+    if (wasActive && doc.type === 'demotion' && doc.oldRankId && (status === 'voided' || restoreDemotion)) {
+      const oldIndex = INFRACTION_RANK_LADDER.findIndex((x) => x.id === doc.oldRankId);
+      const oldEntry = oldIndex >= 0 ? INFRACTION_RANK_LADDER[oldIndex] : null;
+      if (oldEntry) {
+        try {
+          await applyStaffRankApi(doc.userId, oldEntry, oldIndex, `Demotion Case #${doc.caseNumber} ${status === 'voided' ? 'voided' : 'appeal approved'} by ${actorId}`);
+          rolesRestored = true;
+          await syncInGameAfterRestoreApi(doc.userId).catch(() => {});
+        } catch (e) { console.error('[Infractions] demotion rank restore failed:', e.message); }
       }
     }
 
@@ -7002,13 +7171,13 @@ app.post('/api/management/infraction-appeals/:id/review', requireRole(MGMT_ROLES
     }
     const claimed = await StaffInfractionAppeal.findOneAndUpdate(
       { _id: appeal._id, guildId: GUILD_ID, status: 'pending' },
-      { $set: { status: decision === 'approve' ? 'approved' : 'denied', reviewedById: req.userId, reviewedAt: new Date(), reviewReason: reviewReason || null } },
+      { $set: { status: decision === 'approve' ? 'approved' : 'denied', reviewedById: req.userId, reviewedAt: new Date(), updatedAt: new Date(), reviewReason: reviewReason || null } },
       { new: true },
     ).lean().catch(() => null);
     if (!claimed) return res.status(409).json({ error: 'This appeal was just reviewed by someone else.' });
     await writeAudit(req.userId, 'infraction_appeal.review', 'infraction_appeal', String(claimed._id), { decision, caseNumber: appeal.caseNumber }).catch(() => null);
     if (decision === 'approve') {
-      await endInfractionCore(doc, { status: 'lifted', actorId: req.userId, reason: reviewReason || 'Infraction appeal approved' });
+      await endInfractionCore(doc, { status: 'lifted', actorId: req.userId, reason: reviewReason || 'Infraction appeal approved', restoreDemotion: true });
     } else {
       const label = (doc && INFRACTION_TYPE_LABELS[doc.type]) || doc?.type || 'infraction';
       const dm = `### Infraction appeal denied\nYour appeal of Case #${appeal.caseNumber} (${label}) was denied by management.${reviewReason ? `\n\nReason: ${reviewReason}` : ''}\n\nThe infraction stays on your record as-is.`;
@@ -7018,8 +7187,9 @@ app.post('/api/management/infraction-appeals/:id/review', requireRole(MGMT_ROLES
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── DISCORD STAFF INFRACTION APPEALS (web-only: nothing here posts to
-// Discord - submissions and reviews live solely in the dashboard) ───
+// ─── DISCORD STAFF INFRACTION APPEALS (submissions post a notification
+// pinging the Discord Staff high ranks in the Discord Staff log channel;
+// the appeal and review workflow itself lives in the dashboard) ───
 // These endpoints are used from both the staff page and the Discord
 // Staff page, so access accepts either the normal dashboard tier or
 // the matching Discord Staff roster flag. The handlers still restrict
@@ -7102,7 +7272,20 @@ app.post('/api/staff/discord-infraction-appeals', requireStaffOrDs, async (req, 
       throw e;
     }
     await writeAudit(req.userId, 'ds_infraction_appeal.create', 'infraction_appeal', String(appeal._id), { caseNumber: doc.caseNumber }).catch(() => null);
-    // Web-only by design: no Discord post or DM for Discord Staff appeals.
+    // Notify the Discord Staff high ranks in the Discord Staff log
+    // channel so the appeal gets reviewed promptly - the appeal itself
+    // is still submitted and decided on the dashboard only.
+    const dsLabel = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
+    const dsIssuedRaw = doc.timestamp || doc.createdAt;
+    const dsAgeDays = dsIssuedRaw ? Math.floor((Date.now() - new Date(dsIssuedRaw).getTime()) / 86400000) : null;
+    const dsContainer = C.container(C.text(
+      `## Discord Staff Infraction Appeal\n${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')}\n\n**From:** <@${req.userId}>\n**Case:** ${dsCaseLabel(doc.caseNumber)} - ${dsLabel}${dsAgeDays !== null ? ` (${dsAgeDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it on the dashboard Discord Staff page, Appeals & user reports tab. Approving lifts the infraction; denying leaves it as-is.`,
+    ));
+    const postedDsAppeal = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [dsContainer], mentionRoles: APPEAL_REVIEWER_ROLE_IDS, mentionUsers: [req.userId] }).catch(() => null);
+    if (!postedDsAppeal) {
+      console.error('[ds-infraction-appeal] notification did not post to the Discord Staff log channel - retrying in the appeal log channel.');
+      await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [dsContainer], mentionRoles: APPEAL_REVIEWER_ROLE_IDS, mentionUsers: [req.userId] }).catch((e) => console.error('[ds-infraction-appeal] fallback notification also failed:', e.message));
+    }
     res.status(201).json({ success: true, appeal });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -7150,16 +7333,22 @@ app.post('/api/management/discord-infraction-appeals/:id/review', requireMgmtOrD
     }
     const claimed = await DiscordStaffInfractionAppeal.findOneAndUpdate(
       { _id: appeal._id, guildId: GUILD_ID, status: 'pending' },
-      { $set: { status: decision === 'approve' ? 'approved' : 'denied', reviewedById: req.userId, reviewedAt: new Date(), reviewReason: reviewReason || null } },
+      { $set: { status: decision === 'approve' ? 'approved' : 'denied', reviewedById: req.userId, reviewedAt: new Date(), updatedAt: new Date(), reviewReason: reviewReason || null } },
       { new: true },
     ).lean().catch(() => null);
     if (!claimed) return res.status(409).json({ error: 'This appeal was just reviewed by someone else.' });
     await writeAudit(req.userId, 'ds_infraction_appeal.review', 'infraction_appeal', String(claimed._id), { decision, caseNumber: appeal.caseNumber }).catch(() => null);
     if (decision === 'approve') {
       // Same ending flow as a manual lift (roles restored, announcement
-      // embed edited in place) - but the appeal itself posts nothing.
+      // embed edited in place). The review itself posts nothing new.
       await persistFields(DiscordStaffInfraction, doc, { status: 'lifted', endedAt: new Date(), endedById: req.userId, endReason: reviewReason || 'Discord Staff infraction appeal approved' });
       if (INFRACTION_STRIP_TYPES.includes(doc.type)) await dsRestoreStrippedRoles(doc).catch(() => false);
+      // An approved appeal means the demotion never should have stood -
+      // put their old Discord Staff rank back.
+      if (doc.type === 'demotion' && doc.oldRankId) {
+        const oldEntry = DS_RANK_LADDER.find((x) => x.id === doc.oldRankId);
+        if (oldEntry) await applyDsRankApi(doc.userId, oldEntry, `Discord Staff demotion Case ${dsCaseLabel(doc.caseNumber)} appeal approved by ${req.userId}`).catch(() => null);
+      }
       const fresh = await DiscordStaffInfraction.findById(doc._id).lean().catch(() => null);
       await refreshDsInfractionEmbed(fresh || doc).catch(() => {});
     }
@@ -12513,4 +12702,24 @@ attachRealtime(_httpServer, {
   },
   ticketFingerprint: () => _fp(Ticket, { guildId: GUILD_ID }),
   statusFingerprint: async () => { const s = await StatusSample.findOne({}).sort({ at: -1 }).select('at').lean().catch(() => null); return s?.at ? String(new Date(s.at).getTime()) : null; },
+  // Staff + Discord Staff infractions and both appeal queues in one
+  // topic: any create/review/status change invalidates every open
+  // infraction/appeal page (management lists, Discord Staff lists and
+  // review queues, staff appeal modals) within one watcher tick.
+  infractionFingerprint: async () => {
+    const reviewedMax = async (Model) => {
+      const d = await Model.findOne({ guildId: GUILD_ID }).sort({ reviewedAt: -1 }).select('reviewedAt').lean().catch(() => null);
+      return d?.reviewedAt ? new Date(d.reviewedAt).getTime() : 0;
+    };
+    const parts = await Promise.all([
+      _fp(StaffInfraction, { guildId: GUILD_ID }).catch(() => null),
+      _fp(DiscordStaffInfraction, { guildId: GUILD_ID }).catch(() => null),
+      _fp(StaffInfractionAppeal, { guildId: GUILD_ID }).catch(() => null),
+      _fp(DiscordStaffInfractionAppeal, { guildId: GUILD_ID }).catch(() => null),
+      reviewedMax(StaffInfractionAppeal).catch(() => 0),
+      reviewedMax(DiscordStaffInfractionAppeal).catch(() => 0),
+    ]);
+    if (parts.slice(0, 4).every((p) => p == null)) return null;
+    return parts.map((p) => (p == null ? '0:0' : String(p))).join('|');
+  },
 });
