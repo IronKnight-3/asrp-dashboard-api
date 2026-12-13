@@ -7080,6 +7080,25 @@ async function endInfractionCore(doc, { status, actorId, reason = '', restoreDem
       }
     }
 
+    // Blacklist parity (bot removeBlacklist in voidInfraction): voiding
+    // or an approved appeal removes a blacklist termination entirely -
+    // record deactivated + blacklist role removed. A plain lift keeps
+    // the blacklist, like the bot. Approved appeals pass
+    // restoreDemotion because the case never should have stood, so an
+    // accepted appeal reverses every change the infraction made.
+    let blacklistRemoved = false;
+    if (wasActive && doc.type === 'termination' && doc.blacklisted && (status === 'voided' || restoreDemotion)) {
+      try {
+        await StaffBlacklist.updateMany(
+          { guildId: GUILD_ID, discordId: doc.userId, active: true },
+          { $set: { active: false, removedAt: new Date(), removedById: actorId } }
+        ).catch(() => null);
+        await removeRole(doc.userId, BLACKLIST_ROLE_ID_API, `Staff blacklist removed - Case #${doc.caseNumber}`).catch(() => null);
+        blacklistRemoved = true;
+        rolesRestored = true;
+      } catch (e) { console.error('[Infractions] blacklist removal failed:', e.message); }
+    }
+
     await writeAudit(actorId, 'infraction.end', 'infraction', doc._id.toString(), { from, to: status, caseNumber: doc.caseNumber });
 
     // Mirror the bot's ending flow: re-render the announcement + log
@@ -7105,7 +7124,7 @@ Your ${labelLower} (Case #${doc.caseNumber}) was voided and removed from your re
       noteText = `### Case #${doc.caseNumber} lifted
 The ${labelLower} for <@${doc.userId}> was lifted by <@${actorId}> - ${reason || 'no reason given'}`;
       dmText = `### Your infraction has been lifted
-Your ${labelLower} (Case #${doc.caseNumber}) was lifted by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '');
+Your ${labelLower} (Case #${doc.caseNumber}) was lifted by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '') + (blacklistRemoved ? ' You have also been removed from the staff blacklist.' : '');
     } else {
       noteText = `### Case #${doc.caseNumber} completed
 The ${labelLower} for <@${doc.userId}> was completed by <@${actorId}> - ${reason || 'no reason given'}`;
