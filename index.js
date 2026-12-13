@@ -8285,7 +8285,7 @@ app.post('/api/cad/bodycam/live/start', requireMember(), cadAuth, async (req, re
     if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not broadcast bodycam.' });
     await CadLiveSession.updateMany({ guildId: GUILD_ID, characterId: String(ch._id), status: 'live' }, { $set: { status: 'ended', updatedAt: new Date() } }).catch(() => null);
     const s = await CadLiveSession.create({ guildId: GUILD_ID, division: ch.division, characterId: String(ch._id), callsign: ch.callsign, name: ch.name, status: 'live', viewers: [], signals: [], startedAt: new Date(), updatedAt: new Date() });
-    res.status(201).json({ success: true, sessionId: String(s._id) });
+    res.status(201).json({ success: true, sessionId: String(s._id), serverNow: Date.now() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/cad/bodycam/live/:id/heartbeat', requireMember(), cadAuth, async (req, res) => {
@@ -8318,7 +8318,7 @@ app.post('/api/cad/bodycam/live/:id/join', requireMember(), async (req, res) => 
     const peerId = `v-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
     const viewers = [...(s.viewers || []), { peerId, at: new Date() }].slice(-50);
     await CadLiveSession.updateOne({ _id: s._id }, { $set: { viewers, updatedAt: new Date() } });
-    res.json({ success: true, peerId, callsign: s.callsign });
+    res.json({ success: true, peerId, callsign: s.callsign, serverNow: Date.now() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/cad/bodycam/live/:id/signal', requireMember(), async (req, res) => {
@@ -8338,7 +8338,7 @@ app.get('/api/cad/bodycam/live/:id/signals', requireMember(), async (req, res) =
     const since = Number(req.query.since || 0);
     const peerId = String(req.query.peerId || '');
     const signals = (s.signals || []).filter((x) => new Date(x.at).getTime() > since && (!peerId || !x.target || x.target === peerId || x.from === peerId));
-    res.json({ status: s.status, signals });
+    res.json({ status: s.status, signals, serverNow: Date.now() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
