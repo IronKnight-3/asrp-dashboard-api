@@ -1992,8 +1992,10 @@ app.put('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
 // Starts all staff/moderation history from 0: infractions (+ appeals,
 // blacklist, counters), ER:LC punishment logs, ban appeals, player
 // reports, promotions, sessions/shifts + quota, LOA, watchdog alerts,
-// dossier notes, CAD duty spans. Tickets, applications, CAD
-// characters/economy, settings/config and the audit log are kept (the
+// dossier notes, moderation cases, and ALL CAD data (characters,
+// money ledger, businesses, bounties, warrants, court, calls, bodycam,
+// duty spans). Tickets, applications, CAD structure/settings, server
+// settings/config and the audit log are kept (the
 // wipe itself is audit-logged). Same owner password as emergency
 // unlock / Web Developers - SHA-256 hash compare, never plaintext.
 app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), requirePhysicalOwner, async (req, res) => {
@@ -2027,6 +2029,23 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       ['Watchdog alerts', WatchdogAlert],
       ['Dossier notes', StaffNote],
       ['CAD duty spans', CadDutySpan],
+      ['CAD characters', CadCharacter],
+      ['CAD money ledger', CivLedger],
+      ['CAD businesses', CadBusiness],
+      ['CAD warrants', CadWarrant],
+      ['CAD court cases', CourtCase],
+      ['Court sentences', CadSentence],
+      ['CAD arrests', CadArrest],
+      ['CAD BOLOs', CadBolo],
+      ['CAD calls', CadCall],
+      ['CAD call reports', CadCallReport],
+      ['CAD bounties', Bounty],
+      ['CAD bodycam recordings', CadBodycam],
+      ['CAD live sessions', CadLiveSession],
+      ['CAD panics', CadPanic],
+      ['CAD deployments', CadDeployment],
+      ['Expungement requests', ExpungementRequest],
+      ['Moderation cases', ModCase],
       ['Infraction case counters', InfractionCounter],
       ['Discord Staff case counters', DsInfractionCounter],
     ];
