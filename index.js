@@ -8228,7 +8228,10 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
     }
     const nameMap = await trainingNameMap(rows.flatMap((r) => [r.trainerId, ...((r.attendees || []).map((a) => a.traineeId))]));
     const nm = (id) => nameMap.get(String(id)) || null;
-    res.json({ viewer: v, trainingSettings: await trainingSettings(), quizHosted: await quizHostedNow(), trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
+    const reqRoles = v.isTrainee ? [TRAINEE_ROLE_ID] : await memberRoleIdsApi(req.userId).catch(() => []);
+    const cooldownDoc = await TrainingRequestCooldown.findOne({ guildId: GUILD_ID, userId: req.userId }).select('lastRequestedAt').lean().catch(() => null);
+    const nextReqAt = cooldownDoc?.lastRequestedAt && Date.now() - new Date(cooldownDoc.lastRequestedAt).getTime() < TRAINING_REQUEST_COOLDOWN_MS ? new Date(new Date(cooldownDoc.lastRequestedAt).getTime() + TRAINING_REQUEST_COOLDOWN_MS).toISOString() : null;
+    res.json({ viewer: v, trainingSettings: await trainingSettings(), quizHosted: await quizHostedNow(), trainingRequest: { isTraineeRole: reqRoles.includes(TRAINEE_ROLE_ID), sessionActive: await sessionStartupActiveApi(), nextAvailableAt: nextReqAt }, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings', requireMember(), async (req, res) => {
@@ -8250,6 +8253,79 @@ app.post('/api/trainings', requireMember(), async (req, res) => {
     const nameMap = await trainingNameMap([req.userId]);
     const obj = doc.toObject ? doc.toObject() : doc;
     res.status(201).json({ training: trainingRow(obj, (id) => nameMap.get(String(id)) || null, req.userId, await cadIsMgmt(req).catch(() => false)) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── Training requests (web mirror of the bot's /training request) ───
+// Trainee-role members only, only while a Session Management startup
+// is active, one request per hour (shared TrainingRequestCooldown
+// collection with the bot), posted with the bot's request embed to
+// the training requests channel.
+const TrainingRequestCooldown = mongoose.model('TrainingRequestCooldown', new mongoose.Schema({}, { strict: false, timestamps: true }), 'trainingrequestcooldowns');
+const TRAINING_REQUEST_CHANNEL_ID = '1482139710846402571'; // bot utils/training.js
+const TRAINING_REQUEST_COOLDOWN_MS = 60 * 60 * 1000;
+const TRAINING_TOP_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574950960144384/Arkansas-training.png?ex=6b0d6b57&is=6b0c19d7&hm=4a65ac31d13ae3576e2df1e95d2597343f8277f4972c10a47253a4e32792897f&';
+const TRAINING_BOTTOM_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
+const TRAINING_QUICK_JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
+async function sessionStartupActiveApi() {
+  const panel = await SessionPanel.findOne({ guildId: GUILD_ID }).select('statusOverride').lean().catch(() => null);
+  return panel?.statusOverride === 'online';
+}
+function trainingRequestContainerApi(requesterId, requestedAt) {
+  const rel = `<t:${Math.floor(new Date(requestedAt).getTime() / 1000)}:R>`;
+  return C.container(
+    C.mediaGallery([TRAINING_TOP_BANNER_URL]),
+    C.section(
+      `## Staff training request\n-# CC: <@&${TRAINER_ROLE_ID}> | <@${requesterId}>\nRequested ${rel}\n\n<@${requesterId}> has requested staff training. If you are available to host one, use \`/training announce\`.`,
+      C.button({ label: 'Join in-game', style: C.BTN_STYLE.LINK, url: TRAINING_QUICK_JOIN_URL })
+    ),
+    C.separator(true),
+    C.mediaGallery([TRAINING_BOTTOM_BANNER_URL])
+  );
+}
+app.post('/api/trainings/request', requireMember(), async (req, res) => {
+  try {
+    const roles = await memberRoleIdsApi(req.userId).catch(() => []);
+    if (!roles.includes(TRAINEE_ROLE_ID)) return res.status(403).json({ error: 'Only members with the Trainee role may request staff training.' });
+    if (!(await sessionStartupActiveApi())) return res.status(403).json({ error: 'Training requests are available only while a Session Management startup is active.' });
+    const now = new Date();
+    const cooldownError = (nextAt) => res.status(429).json({ error: `You can request another training at ${new Date(nextAt).toLocaleString()}.`, nextAvailableAt: new Date(nextAt).toISOString() });
+    let cooldown = await TrainingRequestCooldown.findOne({ guildId: GUILD_ID, userId: req.userId }).lean().catch(() => null);
+    if (cooldown && now.getTime() - new Date(cooldown.lastRequestedAt).getTime() < TRAINING_REQUEST_COOLDOWN_MS) {
+      return cooldownError(new Date(cooldown.lastRequestedAt).getTime() + TRAINING_REQUEST_COOLDOWN_MS);
+    }
+    const previousRequestAt = cooldown?.lastRequestedAt || null;
+    if (cooldown) {
+      const updated = await TrainingRequestCooldown.findOneAndUpdate({ _id: cooldown._id, lastRequestedAt: previousRequestAt }, { $set: { lastRequestedAt: now } }, { new: true }).lean().catch(() => null);
+      if (!updated) {
+        cooldown = await TrainingRequestCooldown.findOne({ guildId: GUILD_ID, userId: req.userId }).lean().catch(() => null);
+        return cooldownError(cooldown ? new Date(cooldown.lastRequestedAt).getTime() + TRAINING_REQUEST_COOLDOWN_MS : now.getTime() + TRAINING_REQUEST_COOLDOWN_MS);
+      }
+    } else {
+      try {
+        await TrainingRequestCooldown.create({ guildId: GUILD_ID, userId: req.userId, lastRequestedAt: now });
+      } catch (error) {
+        if (error.code === 11000) return cooldownError(now.getTime() + TRAINING_REQUEST_COOLDOWN_MS);
+        throw error;
+      }
+    }
+    const rollback = async () => {
+      if (previousRequestAt) await TrainingRequestCooldown.updateOne({ guildId: GUILD_ID, userId: req.userId, lastRequestedAt: now }, { $set: { lastRequestedAt: previousRequestAt } }).catch(() => null);
+      else await TrainingRequestCooldown.deleteOne({ guildId: GUILD_ID, userId: req.userId, lastRequestedAt: now }).catch(() => null);
+    };
+    let sent = null;
+    try {
+      sent = await discordRest('POST', `/channels/${TRAINING_REQUEST_CHANNEL_ID}/messages`, {
+        components: [trainingRequestContainerApi(req.userId, now)],
+        flags: C.FLAGS_COMPONENTS_V2,
+        allowed_mentions: { roles: [TRAINER_ROLE_ID], users: [req.userId], parse: [] },
+      });
+    } catch (err) {
+      await rollback();
+      console.error('[training-request] could not post:', err.message);
+      return res.status(502).json({ error: 'The training request could not be posted. Please try again in a moment.' });
+    }
+    await writeAudit(req.userId, 'training_request.create', 'training_request', String(sent?.id || ''), { channelId: TRAINING_REQUEST_CHANNEL_ID }).catch(() => null);
+    res.json({ success: true, channelId: TRAINING_REQUEST_CHANNEL_ID, messageId: sent?.id || null, nextAvailableAt: new Date(now.getTime() + TRAINING_REQUEST_COOLDOWN_MS).toISOString() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings/:id/enroll', requireMember(), async (req, res) => {
