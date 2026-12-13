@@ -7018,6 +7018,120 @@ app.post('/api/management/infraction-appeals/:id/review', requireRole(MGMT_ROLES
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── DISCORD STAFF INFRACTION APPEALS (web-only: nothing here posts to
+// Discord - submissions and reviews live solely in the dashboard) ───
+app.get('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    await completeExpiredDsSuspensions().catch(() => {});
+    const now = new Date();
+    const minDays = await infractionAppealMinDays();
+    const [docs, appeals] = await Promise.all([
+      DiscordStaffInfraction.find({ guildId: GUILD_ID, userId: req.userId, status: 'active' }).sort({ caseNumber: -1 }).limit(50).lean(),
+      DiscordStaffInfractionAppeal.find({ guildId: GUILD_ID, appellantId: req.userId }).sort({ createdAt: -1 }).limit(20).lean(),
+    ]);
+    res.json({
+      appealMinDays: minDays,
+      infractions: docs.map((d) => {
+        const e = infractionAppealEligibility(d, minDays * 86400000, now);
+        return { _id: String(d._id), caseNumber: d.caseNumber, caseLabel: dsCaseLabel(d.caseNumber), type: d.type, typeLabel: INFRACTION_TYPE_LABELS[d.type] || d.type, reason: d.reason, timestamp: d.timestamp || d.createdAt, eligible: e.eligible, eligibleAt: e.eligibleAt ? e.eligibleAt.toISOString() : null };
+      }),
+      appeals: appeals.map((a) => ({ ...a, _id: String(a._id) })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const infractionId = String((req.body || {}).infractionId || '');
+    const appealReason = String((req.body || {}).reason || '').trim().slice(0, 2000);
+    if (!/^[a-f\d]{24}$/i.test(infractionId)) return res.status(400).json({ error: 'Choose which infraction you are appealing.' });
+    if (appealReason.length < 10) return res.status(400).json({ error: 'Explain why this infraction should be appealed (at least a sentence or two).' });
+    await completeExpiredDsSuspensions().catch(() => {});
+    const doc = await DiscordStaffInfraction.findOne({ _id: infractionId, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Infraction not found.' });
+    if (String(doc.userId) !== String(req.userId)) return res.status(403).json({ error: 'You can only appeal infractions issued to you.' });
+    if (doc.status !== 'active') return res.status(400).json({ error: `${dsCaseLabel(doc.caseNumber)} is no longer active (${doc.status}), so it cannot be appealed.` });
+    const minDays = await infractionAppealMinDays();
+    const elig = infractionAppealEligibility(doc, minDays * 86400000);
+    if (!elig.eligible) return res.status(400).json({ error: `${dsCaseLabel(doc.caseNumber)} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} - appeals open ${minDays} day${minDays === 1 ? '' : 's'} after the infraction.` });
+    const pending = await DiscordStaffInfractionAppeal.findOne({ guildId: GUILD_ID, infractionId: String(doc._id), status: 'pending' }).lean().catch(() => null);
+    if (pending) return res.status(409).json({ error: `You already have a pending appeal for ${dsCaseLabel(doc.caseNumber)}. Management will review it.` });
+    let appeal;
+    try {
+      appeal = await DiscordStaffInfractionAppeal.create({
+        guildId: GUILD_ID, infractionId: String(doc._id), caseNumber: doc.caseNumber,
+        appellantId: req.userId, reason: appealReason, status: 'pending', createdAt: new Date(),
+      });
+    } catch (e) {
+      if (e && e.code === 11000) return res.status(409).json({ error: `You already have a pending appeal for ${dsCaseLabel(doc.caseNumber)}. Management will review it.` });
+      throw e;
+    }
+    await writeAudit(req.userId, 'ds_infraction_appeal.create', 'infraction_appeal', String(appeal._id), { caseNumber: doc.caseNumber }).catch(() => null);
+    // Web-only by design: no Discord post or DM for Discord Staff appeals.
+    res.status(201).json({ success: true, appeal });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/management/discord-infraction-appeals', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const status = String(req.query.status || '');
+    const filter = { guildId: GUILD_ID };
+    if (['pending', 'approved', 'denied'].includes(status)) filter.status = status;
+    const appeals = await DiscordStaffInfractionAppeal.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    const infIds = [...new Set(appeals.map((a) => String(a.infractionId)))];
+    const docs = infIds.length ? await DiscordStaffInfraction.find({ _id: { $in: infIds } }).select('caseNumber type status userId issuedById reason').lean().catch(() => []) : [];
+    const byId = new Map((docs || []).map((d) => [String(d._id), d]));
+    const userIds = [...new Set([...appeals.map((a) => a.appellantId), ...(docs || []).map((d) => d.issuedById)].filter(Boolean))];
+    await Promise.all(userIds.map((id) => discordUsernameFor(id))).catch(() => {});
+    res.json({
+      appeals: appeals.map((a) => {
+        const d = byId.get(String(a.infractionId)) || {};
+        return {
+          ...a, _id: String(a._id),
+          staffName: _discordNameCache.get(String(a.appellantId)) || null,
+          infractionTypeLabel: INFRACTION_TYPE_LABELS[d.type] || d.type || null,
+          infractionStatus: d.status || null,
+          infractionReason: d.reason || null,
+          issuerName: _discordNameCache.get(String(d.issuedById || '')) || null,
+          issuedById: d.issuedById || null,
+        };
+      }),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/management/discord-infraction-appeals/:id/review', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const decision = String((req.body || {}).decision || '');
+    if (!['approve', 'deny'].includes(decision)) return res.status(400).json({ error: 'Decision must be approve or deny.' });
+    const reviewReason = String((req.body || {}).reason || '').trim().slice(0, 500);
+    const appeal = await DiscordStaffInfractionAppeal.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!appeal) return res.status(404).json({ error: 'Appeal not found.' });
+    if (appeal.status !== 'pending') return res.status(409).json({ error: `This appeal was already ${appeal.status}.` });
+    if (String(appeal.appellantId) === String(req.userId)) return res.status(403).json({ error: "You can't review your own appeal." });
+    const doc = await DiscordStaffInfraction.findOne({ _id: appeal.infractionId, guildId: GUILD_ID }).catch(() => null);
+    if (decision === 'approve' && (!doc || doc.status !== 'active')) {
+      return res.status(409).json({ error: `${dsCaseLabel(appeal.caseNumber)} is no longer active, so approving would do nothing. Deny the appeal instead.` });
+    }
+    const claimed = await DiscordStaffInfractionAppeal.findOneAndUpdate(
+      { _id: appeal._id, guildId: GUILD_ID, status: 'pending' },
+      { $set: { status: decision === 'approve' ? 'approved' : 'denied', reviewedById: req.userId, reviewedAt: new Date(), reviewReason: reviewReason || null } },
+      { new: true },
+    ).lean().catch(() => null);
+    if (!claimed) return res.status(409).json({ error: 'This appeal was just reviewed by someone else.' });
+    await writeAudit(req.userId, 'ds_infraction_appeal.review', 'infraction_appeal', String(claimed._id), { decision, caseNumber: appeal.caseNumber }).catch(() => null);
+    if (decision === 'approve') {
+      // Same ending flow as a manual lift (roles restored, announcement
+      // embed edited in place) - but the appeal itself posts nothing.
+      await persistFields(DiscordStaffInfraction, doc, { status: 'lifted', endedAt: new Date(), endedById: req.userId, endReason: reviewReason || 'Discord Staff infraction appeal approved' });
+      if (INFRACTION_STRIP_TYPES.includes(doc.type)) await dsRestoreStrippedRoles(doc).catch(() => false);
+      const fresh = await DiscordStaffInfraction.findById(doc._id).lean().catch(() => null);
+      await refreshDsInfractionEmbed(fresh || doc).catch(() => {});
+    }
+    res.json({ success: true, appeal: claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── PROMOTIONS (bot Promotion system) ───
 // Mirrors the bot's /promote + utils/promotions.js applyPromotion(): swap
 // the rank role in Discord, announce in the promotions channel, DM the
@@ -7385,6 +7499,8 @@ const StaffInfractionAppeal = mongoose.model('StaffInfractionAppeal', new mongoo
 // simultaneous submits cannot both create one. Partial on status so a
 // reviewed (approved/denied) appeal frees the slot again.
 StaffInfractionAppeal.collection.createIndex({ guildId: 1, infractionId: 1 }, { unique: true, partialFilterExpression: { status: 'pending' } }).catch((e) => console.warn('[infraction-appeal] pending-unique index not created:', e.message));
+const DiscordStaffInfractionAppeal = mongoose.model('DiscordStaffInfractionAppeal', new mongoose.Schema({}, { strict: false }));
+DiscordStaffInfractionAppeal.collection.createIndex({ guildId: 1, infractionId: 1 }, { unique: true, partialFilterExpression: { status: 'pending' } }).catch((e) => console.warn('[ds-infraction-appeal] pending-unique index not created:', e.message));
 const PremiumVC = mongoose.model('PremiumVC', new mongoose.Schema({}, { strict: false }));
 
 const HIGH_RANK_ROLE_ID_API = '1482033963781325002'; // bot utils/ranks.js High Rank badge (REVIEW_ROLE_ID in applicationWorkflow)
