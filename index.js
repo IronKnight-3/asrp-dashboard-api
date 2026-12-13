@@ -173,6 +173,11 @@ async function resolveErlcApiKey() {
     return key;
   } catch { return null; }
 }
+// ER:LC coords arrive as numbers on the happy path, but be liberal:
+// coerce numeric strings and accept the alternate key spellings so
+// live-map dots / history sampling never silently drop every player
+// because of one shape change upstream.
+const _coord = (v) => { const n = Number(v); return Number.isFinite(n) ? n : undefined; };
 async function _fetchErlcStatusLive() {
   const apiKey = await resolveErlcApiKey();
   if (!apiKey) throw new Error('ER:LC API key not configured — set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.');
@@ -225,11 +230,11 @@ async function _fetchErlcStatusLive() {
         callsign: p.Callsign || p.callsign || undefined,
         permission: p.Permission || p.permission || undefined,
         wantedStars: Number(p.WantedStars ?? p.wantedStars ?? 0) || 0,
-        x: p.Location?.LocationX ?? p.Location?.x ?? undefined,
-        z: p.Location?.LocationZ ?? p.Location?.z ?? undefined,
-        postal: p.Location?.PostalCode || undefined,
-        street: p.Location?.StreetName || undefined,
-        building: p.Location?.BuildingNumber || undefined,
+        x: _coord(p.Location?.LocationX ?? p.Location?.x ?? p.Location?.X ?? p.LocationX ?? p.X ?? p.x),
+        z: _coord(p.Location?.LocationZ ?? p.Location?.z ?? p.Location?.Z ?? p.LocationZ ?? p.Z ?? p.z),
+        postal: p.Location?.PostalCode || p.PostalCode || undefined,
+        street: p.Location?.StreetName || p.StreetName || undefined,
+        building: p.Location?.BuildingNumber || p.BuildingNumber || undefined,
       };
     }
     const [u, i] = String(p || '').split(':');
@@ -4657,7 +4662,7 @@ app.get('/api/cad/locations', requireMember(), async (req, res) => {
     if (_locCache.data && Date.now() - _locCache.at < 5000) return res.json(_locCache.data);
     const st = await fetchErlcStatus();
     const players = (st.playerList || [])
-      .filter((p) => typeof p.x === 'number' && typeof p.z === 'number')
+      .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.z))
       .map((p) => ({ username: String(p.username || '').split(':')[0], x: p.x, z: p.z, postal: p.postal || '', street: p.street || '', building: p.building || '', team: p.team || '', callsign: p.callsign || '', wantedStars: p.wantedStars || 0, permission: p.permission || '' }));
     const data = { players, total: (st.playerList || []).length, at: Date.now() };
     _locCache = { at: Date.now(), data };
