@@ -8032,7 +8032,7 @@ app.get('/api/management/trainings', requireMember(), async (req, res) => {
     const nameMap = await trainingNameMap(rows.flatMap((r) => [r.trainerId, ...((r.attendees || []).map((a) => a.traineeId))]));
     const nm = (id) => nameMap.get(String(id)) || null;
     res.json({ trainings: rows.map((r) => ({
-      _id: String(r._id), trainerId: r.trainerId, trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status,
+      _id: String(r._id), trainerId: r.trainerId, trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status, visibleToTrainees: r.visibleToTrainees !== false,
       completedAt: r.completedAt || null, capacity: r.capacity,
       attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
     })) });
@@ -8107,6 +8107,7 @@ async function trainingViewer(req) {
 function trainingRow(r, nm, viewerId, viewerIsMgmt) {
   return {
     _id: String(r._id), trainingId: r.trainingId, trainerId: String(r.trainerId), trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status,
+    visibleToTrainees: r.visibleToTrainees !== false, visibleAt: r.visibleAt || null,
     completedAt: r.completedAt || null, cancelledAt: r.cancelledAt || null, capacity: r.capacity, channelId: r.channelId,
     mine: (r.attendees || []).some((a) => String(a.traineeId) === String(viewerId || '')),
     canManage: String(r.trainerId) === String(viewerId || '') || !!viewerIsMgmt,
@@ -8163,7 +8164,7 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
       rows = await StaffTraining.find({ guildId: GUILD_ID }).sort({ startAt: -1 }).limit(100).lean().catch(() => []);
     } else {
       rows = await StaffTraining.find({ guildId: GUILD_ID, $or: [
-        { status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) } },
+        { status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) }, visibleToTrainees: { $ne: false } },
         { 'attendees.traineeId': req.userId },
       ] }).sort({ startAt: -1 }).limit(100).lean().catch(() => []);
     }
@@ -8179,25 +8180,18 @@ app.post('/api/trainings', requireMember(), async (req, res) => {
     if (isNaN(when.getTime()) || when.getTime() < Date.now() - 60000) return res.status(400).json({ error: 'Pick a future start time.' });
     const cap = parseInt(req.body?.capacity, 10);
     if (!cap || cap < 1 || cap > 50) return res.status(400).json({ error: 'Capacity must be between 1 and 50.' });
-    const existing = await StaffTraining.findOne({ guildId: GUILD_ID, trainerId: req.userId, status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) } }).sort({ startAt: -1 }).lean().catch(() => null);
-    if (existing) return res.status(409).json({ error: `You already have an open training announcement (starts ${new Date(existing.startAt).toLocaleString()}). Cancel or complete it before announcing another.` });
-    const st = await fetchErlcStatus().catch(() => null);
-    const playerCount = st?.players ?? null;
-    if (playerCount === null) return res.status(502).json({ error: 'The ER:LC API did not return a player list, so the 30-player minimum cannot be verified (same rule as the bot command).' });
-    if (playerCount < 30) return res.status(400).json({ error: `Training announcements require at least 30 players in ER:LC. The server currently has ${playerCount}.` });
+    const existing = await StaffTraining.findOne({ guildId: GUILD_ID, trainerId: req.userId, status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) }, visibleToTrainees: { $ne: false } }).sort({ startAt: -1 }).lean().catch(() => null);
+    if (existing) return res.status(409).json({ error: `You already have a published training announcement (starts ${new Date(existing.startAt).toLocaleString()}). Cancel or complete it before publishing another.` });
+    // Web-created trainings start hidden from trainees. The trainer
+    // publishes with the “Make visible to trainees” button (PATCH
+    // action=publish), which applies the 30-player rule and posts
+    // the Discord announcement at that point.
     const trainingId = crypto.randomBytes(5).toString('hex').toUpperCase();
-    const doc = await StaffTraining.create({ guildId: GUILD_ID, trainingId, trainerId: req.userId, channelId: TRAINING_NOTICE_CHANNEL_ID, startAt: when, capacity: cap, attendees: [], status: 'announced' });
-    let messageId = null;
-    try { messageId = await postTrainingAnnouncement(doc); }
-    catch (e) {
-      await StaffTraining.deleteOne({ _id: doc._id }).catch(() => null);
-      return res.status(502).json({ error: `The training announcement could not be sent: ${e.message}` });
-    }
-    if (messageId) await StaffTraining.updateOne({ _id: doc._id }, { $set: { messageId } }).catch(() => null);
-    await writeAudit(req.userId, 'training_announced', 'training', trainingId, { capacity: cap, startAt: when.toISOString(), players: playerCount }).catch(() => null);
+    const doc = await StaffTraining.create({ guildId: GUILD_ID, trainingId, trainerId: req.userId, channelId: TRAINING_NOTICE_CHANNEL_ID, startAt: when, capacity: cap, attendees: [], status: 'announced', visibleToTrainees: false });
+    await writeAudit(req.userId, 'training_created', 'training', trainingId, { capacity: cap, startAt: when.toISOString(), visibleToTrainees: false }).catch(() => null);
     const nameMap = await trainingNameMap([req.userId]);
     const obj = doc.toObject ? doc.toObject() : doc;
-    res.status(201).json({ training: trainingRow({ ...obj, messageId }, (id) => nameMap.get(String(id)) || null, req.userId, await cadIsMgmt(req).catch(() => false)) });
+    res.status(201).json({ training: trainingRow(obj, (id) => nameMap.get(String(id)) || null, req.userId, await cadIsMgmt(req).catch(() => false)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings/:id/enroll', requireMember(), async (req, res) => {
@@ -8205,6 +8199,9 @@ app.post('/api/trainings/:id/enroll', requireMember(), async (req, res) => {
     const roles = await memberRoleIdsApi(req.userId).catch(() => []);
     if (!roles.includes(TRAINEE_ROLE_ID)) return res.status(403).json({ error: 'Only members with the Trainee role may reserve a trainee spot.' });
     const base = trainingIdFilter(req.params.id);
+    const existingDoc = await StaffTraining.findOne(base).lean().catch(() => null);
+    if (!existingDoc) return res.status(404).json({ error: 'Training not found.' });
+    if (existingDoc.visibleToTrainees === false && String(existingDoc.trainerId) !== String(req.userId) && !(await cadIsMgmt(req).catch(() => false))) return res.status(403).json({ error: 'This training is not visible to trainees yet.' });
     const updated = await StaffTraining.findOneAndUpdate(
       { ...base, status: 'announced', 'attendees.traineeId': { $ne: req.userId }, $expr: { $lt: [{ $size: '$attendees' }, '$capacity'] } },
       { $push: { attendees: { traineeId: req.userId, signedUpAt: new Date() } } },
@@ -8230,6 +8227,24 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
     if (!doc) return res.status(404).json({ error: 'Training not found.' });
     if (String(doc.trainerId) !== String(req.userId) && !v.isMgmt) return res.status(403).json({ error: 'Only the hosting trainer or management can do that.' });
     const action = String(req.body?.action || '');
+    if (action === 'publish') {
+      if (doc.status !== 'announced') return res.status(409).json({ error: 'Only an announced training can be made visible to trainees.' });
+      if (doc.visibleToTrainees !== false) return res.status(409).json({ error: 'This training is already visible to trainees.' });
+      const open = await StaffTraining.findOne({ guildId: GUILD_ID, trainerId: doc.trainerId, status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) }, visibleToTrainees: { $ne: false }, _id: { $ne: doc._id } }).sort({ startAt: -1 }).lean().catch(() => null);
+      if (open) return res.status(409).json({ error: `That trainer already has a published training announcement (starts ${new Date(open.startAt).toLocaleString()}). Cancel or complete it before publishing another.` });
+      const st = await fetchErlcStatus().catch(() => null);
+      const playerCount = st?.players ?? null;
+      if (playerCount === null) return res.status(502).json({ error: 'The ER:LC API did not return a player list, so the 30-player minimum cannot be verified (same rule as the bot command).' });
+      if (playerCount < 30) return res.status(400).json({ error: `Training announcements require at least 30 players in ER:LC. The server currently has ${playerCount}.` });
+      let messageId = null;
+      try { messageId = await postTrainingAnnouncement(doc); }
+      catch (e) { return res.status(502).json({ error: `The training announcement could not be sent: ${e.message}` }); }
+      const visibleAt = new Date();
+      await StaffTraining.updateOne({ _id: doc._id, visibleToTrainees: false }, { $set: { visibleToTrainees: true, visibleAt, ...(messageId ? { messageId } : {}) } }).catch(() => null);
+      await writeAudit(req.userId, 'training_published', 'training', doc.trainingId, { players: playerCount }).catch(() => null);
+      res.json({ ok: true, visibleToTrainees: true, visibleAt, messageId });
+      return;
+    }
     if (action === 'cancel' || action === 'complete') {
       if (doc.status !== 'announced') return res.status(409).json({ error: `This training is already ${doc.status}.` });
       const now = new Date();
