@@ -4447,7 +4447,13 @@ app.get('/api/cad/access', requireMember(), async (req, res) => {
   const headOf = Object.entries(headsMap).filter(([, id]) => id === req.userId).map(([d]) => d);
   const dispMap = await cadDispatchersMap();
   const dispatchOf = CAD_DIVISIONS.filter((d) => (dispMap[d] || []).includes(req.userId));
-  const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: 1 }).lean().catch(() => []);
+  let chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: 1 }).lean().catch(() => []);
+  // Backfill merged civilian mirrors for pre-existing LEO/FD/DOT characters.
+  const needsMirror = (chars || []).filter((c) => c.division !== 'civ' && !c.linkedCharacterId);
+  if (needsMirror.length) {
+    for (const c of needsMirror) await ensureCivilianMirror(c).catch(() => null);
+    chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: 1 }).lean().catch(() => chars);
+  }
   const myPermissions = {};
   for (const d of CAD_DIVISIONS) {
     const p = await cadUserPermissions(req, d);
@@ -4482,6 +4488,40 @@ app.patch('/api/cad/me/preferences', requireMember(), async (req, res) => {
 app.get('/api/cad/codes', requireMember(), async (req, res) => {
   res.json({ codes: CAD_CODES, callTypes: CAD_CALL_TYPES, divisions: CAD_DIVISION_LABELS, statuses: CAD_STATUS_LABELS });
 });
+// Merged identities: an LEO/FD/DOT character IS the same person on the
+// Civilian board, with their department as their civilian job. Creating
+// a division character auto-creates (or links) a civilian mirror with
+// the same name + PIN and job law_enforcement/firefighter/dot_worker.
+// Mirrors carry isMirror + linkedCharacterId (both ways) and don't count
+// toward the 3-character limit or earn civilian wages (duty wages pay
+// via the primary character instead).
+const DIVISION_CIV_JOB = { le: 'law_enforcement', fd: 'firefighter', dot: 'dot_worker' };
+async function ensureCivilianMirror(primary) {
+  if (!primary || primary.division === 'civ') return null;
+  const job = DIVISION_CIV_JOB[primary.division];
+  if (!job) return null;
+  const nameRe = new RegExp(`^${escapeRegExp(primary.name)}$`, 'i');
+  let mirror = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: primary.discordId, division: 'civ', name: nameRe }).lean().catch(() => null);
+  if (!mirror) {
+    let callsign = String(primary.callsign || 'CIV').toUpperCase().slice(0, 20);
+    for (let i = 0; i < 20; i++) {
+      const taken = await CadCharacter.findOne({ guildId: GUILD_ID, division: 'civ', callsign }).select('_id').lean().catch(() => null);
+      if (!taken) break;
+      callsign = `${String(primary.callsign || 'CIV').toUpperCase().slice(0, 16)}-${i + 2}`.slice(0, 20);
+    }
+    mirror = await CadCharacter.create({
+      guildId: GUILD_ID, discordId: primary.discordId, division: 'civ', name: primary.name, callsign,
+      pinHash: primary.pinHash, robloxUsername: primary.robloxUsername || undefined,
+      job, isMirror: true, linkedCharacterId: String(primary._id), available: false, createdAt: new Date(),
+    }).then((d) => d.toObject()).catch(() => null);
+    if (!mirror) return null;
+  } else {
+    await CadCharacter.updateOne({ _id: mirror._id }, { $set: { job, isMirror: true, linkedCharacterId: String(primary._id), pinHash: primary.pinHash } }).catch(() => null);
+    mirror = { ...mirror, job, isMirror: true, linkedCharacterId: String(primary._id), pinHash: primary.pinHash };
+  }
+  await CadCharacter.updateOne({ _id: primary._id }, { $set: { linkedCharacterId: String(mirror._id) } }).catch(() => null);
+  return mirror;
+}
 app.post('/api/cad/characters', requireMember(), async (req, res) => {
   const { division, name, callsign, pin } = req.body || {};
   if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Pick a division.' });
@@ -4490,7 +4530,7 @@ app.post('/api/cad/characters', requireMember(), async (req, res) => {
     if (!String(name || '').trim()) return res.status(400).json({ error: 'Character name is required.' });
     if (!String(callsign || '').trim()) return res.status(400).json({ error: 'Callsign / unit number is required.' });
     if (!/^\d{4,8}$/.test(String(pin || ''))) return res.status(400).json({ error: 'PIN must be 4-8 digits.' });
-    const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId });
+    const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, isMirror: { $ne: true } });
     if (mine >= 3) return res.status(400).json({ error: 'Maximum of 3 CAD characters per person.' });
     const cs = String(callsign).trim().toUpperCase().slice(0, 20);
     const dupe = await CadCharacter.findOne({ guildId: GUILD_ID, division, callsign: cs });
@@ -4499,13 +4539,25 @@ app.post('/api/cad/characters', requireMember(), async (req, res) => {
     const dupeName = await CadCharacter.findOne({ guildId: GUILD_ID, division, name: new RegExp(`^${escapeRegExp(cleanName)}$`, 'i') }).select('_id callsign').lean().catch(() => null);
     if (dupeName) return res.status(409).json({ error: `A character named "${cleanName}" already exists in ${CAD_DIVISION_LABELS[division]} (callsign ${dupeName.callsign}) — character names must be unique per division.` });
     const ch = await CadCharacter.create({ guildId: GUILD_ID, discordId: req.userId, division, name: cleanName, callsign: cs, pinHash: cadHashPin(String(pin)), available: false, createdAt: new Date() });
-    res.status(201).json({ success: true, character: cadPublicChar(ch.toObject()) });
+    const out = cadPublicChar(ch.toObject());
+    if (division !== 'civ') {
+      const mirror = await ensureCivilianMirror(ch.toObject()).catch(() => null);
+      if (mirror) { out.linkedCharacterId = String(mirror._id); out.civilianMirror = cadPublicChar(mirror); }
+    }
+    res.status(201).json({ success: true, character: out });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.delete('/api/cad/characters/:id', requireMember(), async (req, res) => {
   const ch = await CadCharacter.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
   if (!ch) return res.status(404).json({ error: 'Character not found' });
   if (ch.discordId !== req.userId && !(await cadIsMgmt(req))) return res.status(403).json({ error: 'Not your character' });
+  if (ch.linkedCharacterId) {
+    const linked = await CadCharacter.findOne({ _id: ch.linkedCharacterId, guildId: GUILD_ID }).lean().catch(() => null);
+    if (linked) {
+      const clearJob = linked.division === 'civ' && ch.division !== 'civ' && Object.values(DIVISION_CIV_JOB).includes(linked.job);
+      await CadCharacter.updateOne({ _id: linked._id }, { $set: { linkedCharacterId: null, isMirror: false, ...(clearJob ? { job: null } : {}) } }).catch(() => null);
+    }
+  }
   await CadCharacter.deleteOne({ _id: ch._id });
   res.json({ success: true });
 });
@@ -10189,7 +10241,7 @@ app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
     const claimed = await JobApplication.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status: decision, decidedById: req.userId, decidedAt: new Date(), denyReason: decision === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Application not found or already decided.' });
     if (decision === 'approved') {
-      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId, division: 'civ' }, { $set: { job: claimed.job } }).catch(() => null);
+      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId, division: 'civ', isMirror: { $ne: true } }, { $set: { job: claimed.job } }).catch(() => null);
     }
     const label = claimed.job.replace(/_/g, ' ');
     const text = decision === 'approved'
@@ -10758,7 +10810,7 @@ app.patch('/api/businesses/:id/review', requireRole(STAFF_ROLES), async (req, re
     const claimed = await CadBusiness.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status: decision, decidedById: req.userId, decidedAt: new Date(), denyReason: decision === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Application not found or already decided.' });
     if (decision === 'approved') {
-      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.ownerDiscordId, division: 'civ' }, { $set: { job: 'business_owner' } }).catch(() => null);
+      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.ownerDiscordId, division: 'civ', isMirror: { $ne: true } }, { $set: { job: 'business_owner' } }).catch(() => null);
     }
     const text = decision === 'approved'
       ? `### Business approved\nYour business **${claimed.businessName}** was approved and is now listed on the Businesses page. Your civilian character(s) now hold the Business Owner job — manage stock and shop info there.`
@@ -10933,7 +10985,7 @@ async function sampleStatus() {
     if (Date.now() - _lastWageAt >= 1800000) {
       _lastWageAt = Date.now();
       const [workers, onDuty] = await Promise.all([
-        CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: { $exists: true, $nin: ['', 'none', 'unemployed', 'business_owner'] } }).select('robloxUsername discordId job').lean().catch(() => []),
+        CadCharacter.find({ guildId: GUILD_ID, division: 'civ', isMirror: { $ne: true }, job: { $exists: true, $nin: ['', 'none', 'unemployed', 'business_owner'] } }).select('robloxUsername discordId job').lean().catch(() => []),
         CadCharacter.find({ guildId: GUILD_ID, division: { $in: ['le', 'fd', 'dot'] }, available: true, robloxUsername: { $exists: true, $nin: ['', null] } }).select('robloxUsername discordId division').lean().catch(() => []),
       ]);
       if (workers.length || onDuty.length) {
