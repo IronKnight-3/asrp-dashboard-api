@@ -9426,8 +9426,12 @@ const QUIZ_QUESTIONS = [
   { id: 'rdm', prompt: 'What does RDM stand for?', type: 'exact', accepted: ['random death match', 'random deathmatch'], answerLabel: 'Random Death Match' },
   { id: 'vdm', prompt: 'What does VDM stand for?', type: 'exact', accepted: ['vehicle death match', 'vehicle deathmatch'], answerLabel: 'Vehicle Death Match' },
   { id: 'sev', prompt: 'What does SEV stand for?', type: 'exact', accepted: ['staff evasion'], answerLabel: 'Staff Evasion' },
-  { id: 'chaotic', prompt: 'A mod scene in-game is chaotic and out of control. Walk me through exactly what you do.', type: 'keywords', groups: [['calm'], ['figure out', 'find out', 'investigate', 'what happened', 'figure it out'], ['punish', 'punishment', 'take action', 'enforcement']], answerLabel: 'Calm the scene down by explaining, figure out what happened, then punish accordingly.' },
-  { id: 'avatar', prompt: 'A player has an unrealistic avatar and refuses to change it when asked. What do you do?', type: 'keywords', groups: [['multiple asks', 'asked multiple', 'multiple times', 'after asking', 'warned multiple', 'told multiple', 'ask multiple'], ['kick']], answerLabel: 'Ask them multiple times to change it; if they still refuse, kick them.' },
+  // Keyword grading is meaning-based: each group is a concept with
+  // many synonym phrasings, and `needed` says how many of the
+  // concepts must be present — right idea in own words passes, not
+  // just word-for-word matches.
+  { id: 'chaotic', prompt: 'A mod scene in-game is chaotic and out of control. Walk me through exactly what you do.', type: 'keywords', needed: 2, groups: [['calm', 'calm down', 'settle', 'de-escalate', 'deescalate', 'take control', 'gain control'], ['figure out', 'find out', 'investigate', 'what happened', 'figure it out', 'assess', 'look into', 'looking into', 'check what', 'get the facts', 'hear both', 'hear them out', 'listen to both', 'sort out', 'understand what', 'find what'], ['punish', 'punishment', 'take action', 'enforcement', 'warn', 'kick', 'ban', 'consequence', 'deal with', 'action against']], answerLabel: 'Calm the scene down by explaining, figure out what happened, then punish accordingly.' },
+  { id: 'avatar', prompt: 'A player has an unrealistic avatar and refuses to change it when asked. What do you do?', type: 'keywords', groups: [['multiple asks', 'asked multiple', 'multiple times', 'after asking', 'warned multiple', 'told multiple', 'ask multiple', 'several', 'chances', 'chance', 'warn', 'warned', 'warnings', 'repeatedly', 'more than once', 'ask them', 'told them', 'still refuses'], ['kick']], answerLabel: 'Ask them multiple times to change it; if they still refuse, kick them.' },
 ];
 const QUIZ_PASS_SCORE = QUIZ_QUESTIONS.length;
 function quizNorm(s) {
@@ -9437,7 +9441,9 @@ function gradeQuiz(answers) {
   return QUIZ_QUESTIONS.map((q) => {
     const yourAnswer = String(answers?.[q.id] ?? '').slice(0, 1000);
     const norm = quizNorm(yourAnswer);
-    const correct = q.type === 'exact' ? q.accepted.includes(norm) : q.groups.every((g) => g.some((kw) => norm.includes(kw)));
+    const correct = q.type === 'exact'
+      ? q.accepted.some((a) => norm === a || norm.includes(a))
+      : q.groups.filter((g) => g.some((kw) => norm.includes(kw))).length >= (q.needed ?? q.groups.length);
     return { id: q.id, prompt: q.prompt, correct, yourAnswer, answerLabel: q.answerLabel };
   });
 }
