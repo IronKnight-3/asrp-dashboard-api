@@ -11257,10 +11257,27 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
     const arrest = await CadArrest.create({ guildId: GUILD_ID, division: 'le', subjectName, robloxUsername: resolved?.robloxName || '', discordId: resolved?.discordId || null, charge, minutes, sentenceId: null, arrestedById: req.userId, arrestedByName: officerName, createdAt: new Date() });
     let sentence = null;
     let paidBounties = [];
+    let jailQueued = 0;
+    let jailTarget = null;
     if (minutes > 0) {
-      sentence = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge, durationMin: minutes, status: 'serving', arrestedById: req.userId, arrestedByName: officerName, jailedById: req.userId, jailedByName: officerName, expiresAt: new Date(Date.now() + minutes * 60000), createdAt: new Date() }).catch(() => null);
-      if (sentence) await CadArrest.updateOne({ _id: arrest._id }, { $set: { sentenceId: String(sentence._id) } }).catch(() => null);
+      // ER:LC's :jail adds 5 minutes per invocation, so jailing for the
+      // requested time in-game means queueing ceil(minutes/5) :jail
+      // commands for the bot to run (shared ErlcCommandQueue relay \u2014 the
+      // API host is not IP-allowlisted for ER:LC). The CAD sentence is
+      // aligned to the in-game total (rounded up to a multiple of 5) so
+      // both release together.
+      jailTarget = resolved?.robloxName || (!/\s/.test(subjectName) ? subjectName : null);
+      const jailCalls = Math.min(120, Math.ceil(minutes / 5));
+      const sentenceMinutes = jailTarget ? Math.ceil(minutes / 5) * 5 : minutes;
+      sentence = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge, durationMin: sentenceMinutes, status: 'serving', arrestedById: req.userId, arrestedByName: officerName, jailedById: req.userId, jailedByName: officerName, expiresAt: new Date(Date.now() + sentenceMinutes * 60000), createdAt: new Date() }).catch(() => null);
+      if (sentence) await CadArrest.updateOne({ _id: arrest._id }, { $set: { sentenceId: String(sentence._id), minutes: sentenceMinutes } }).catch(() => null);
       paidBounties = await payOpenBounties(subjectName, req.userId, officerName).catch(() => []);
+      if (jailTarget) {
+        for (let i = 0; i < jailCalls; i++) {
+          await ErlcCommandQueue.create({ guildId: GUILD_ID, command: `:jail ${jailTarget}`, source: 'dashboard', status: 'pending', createdAt: new Date() }).catch(() => null);
+          jailQueued++;
+        }
+      }
     }
     let warrantsCleared = 0;
     try {
@@ -11272,10 +11289,10 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
       }
     } catch {}
     if (resolved?.discordId) {
-      await sendDM(resolved.discordId, { components: [C.container(C.text(`### Arrest logged\nYou were arrested by **${officerName || 'an officer'}**.\n\n**Charge**\n> ${charge}${minutes > 0 ? `\n\n**Jail time**\n${minutes} minute(s) \u2014 you are on the jail board and will be released automatically when the time is up.` : '\n\nYou were booked and released \u2014 no jail time was added.'}`))] }).catch(() => null);
+      await sendDM(resolved.discordId, { components: [C.container(C.text(`### Arrest logged\nYou were arrested by **${officerName || 'an officer'}**.\n\n**Charge**\n> ${charge}${minutes > 0 ? `\n\n**Jail time**\n${sentence ? sentence.durationMin : minutes} minute(s) \u2014 you are on the jail board and will be released automatically when the time is up.` : '\n\nYou were booked and released \u2014 no jail time was added.'}`))] }).catch(() => null);
     }
-    await writeAudit(req.userId, 'cad.arrest', 'cad_arrest', String(arrest._id), { subjectName, charge, minutes, discordId: resolved?.discordId || null, sentenceId: sentence ? String(sentence._id) : null, warrantsCleared }).catch(() => null);
-    res.status(201).json({ success: true, arrest: arrest.toObject(), sentence: sentence ? sentence.toObject() : null, bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), warrantsCleared });
+    await writeAudit(req.userId, 'cad.arrest', 'cad_arrest', String(arrest._id), { subjectName, charge, minutes, discordId: resolved?.discordId || null, sentenceId: sentence ? String(sentence._id) : null, warrantsCleared, jailQueued, jailTarget }).catch(() => null);
+    res.status(201).json({ success: true, arrest: arrest.toObject(), sentence: sentence ? sentence.toObject() : null, bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), warrantsCleared, jailQueued, jailTarget });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/jail', requireMember(), async (req, res) => {
