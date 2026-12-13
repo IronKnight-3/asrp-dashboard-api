@@ -8717,6 +8717,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
           return {
             callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null,
             discordId: c.discordId || null, isMirror: !!c.isMirror, job: c.job || null,
+            _id: String(c._id), confiscatedLicenses: confiscatedLicensesOf(c),
             licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') },
             records: rec,
           };
@@ -8755,7 +8756,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       }
     } catch {}
     res.json({
-      characters: cadGroupCheckCharacters(allChars.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, discordId: c.discordId, isMirror: !!c.isMirror, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } }))),
+      characters: cadGroupCheckCharacters(allChars.map((c) => ({ _id: String(c._id), confiscatedLicenses: confiscatedLicensesOf(c), callsign: c.callsign, name: c.name, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, discordId: c.discordId, isMirror: !!c.isMirror, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } }))),
       bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
@@ -8892,6 +8893,10 @@ const LICENSE_TYPES = ['drivers', 'firearms', 'business', 'watercraft'];
 const LICENSE_FEES = { drivers: 250, firearms: 500, business: 500, watercraft: 300 };
 const LICENSE_VALIDITY_DAYS = Math.max(1, Number(process.env.LICENSE_VALIDITY_DAYS || 30));
 const licValid = (c, t) => !!c[`license_${t}`] && (!c[`license_${t}Expires`] || new Date(c[`license_${t}Expires`]) > new Date());
+const licConfiscated = (c, t) => !c[`license_${t}`] && !!c[`license_${t}ConfiscatedAt`];
+function confiscatedLicensesOf(c) {
+  return LICENSE_TYPES.map((t) => licConfiscated(c, t) ? { type: t, at: c[`license_${t}ConfiscatedAt`], by: c[`license_${t}ConfiscatedBy`] || null, reason: c[`license_${t}ConfiscationReason`] || null } : null).filter(Boolean);
+}
 async function heldLicensesFor(userId) {
   const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: userId }).lean().catch(() => []);
   const robloxName = (chars.find((c) => c.robloxUsername) || {}).robloxUsername || '';
@@ -8936,7 +8941,7 @@ app.post('/api/licenses/renew', requireMember(), async (req, res) => {
     if (balance < fee) return res.status(400).json({ error: `Renewal costs $${fee.toLocaleString()} but your balance is $${balance.toLocaleString()}. Earn wages first (in-game with a job).` });
     const expiresAt = new Date(Date.now() + LICENSE_VALIDITY_DAYS * 86400000);
     await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: h.robloxName || '', kind: 'expense', amount: fee, reason: `License renewal - ${type}`, byId: req.userId, createdAt: new Date() });
-    await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: req.userId }, { $set: { [`license_${type}`]: true, [`license_${type}Expires`]: expiresAt, [`licenseRemind_${type}`]: null } }).catch(() => null);
+    await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: req.userId }, { $set: { [`license_${type}`]: true, [`license_${type}Expires`]: expiresAt, [`licenseRemind_${type}`]: null, [`license_${type}ConfiscatedAt`]: null, [`license_${type}ConfiscatedById`]: null, [`license_${type}ConfiscatedBy`]: null, [`license_${type}ConfiscationReason`]: null } }).catch(() => null);
     await writeAudit(req.userId, 'license.renew', 'cad_character', req.userId, { type, fee });
     res.json({ success: true, expiresAt });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -8953,7 +8958,7 @@ app.patch('/api/licenses/:id', requireRole(STAFF_ROLES), async (req, res) => {
     const claimed = await LicenseApplication.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status: decision, decidedById: req.userId, decidedAt: new Date(), denyReason: decision === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Application not found or already decided.' });
     if (decision === 'approved') {
-      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId }, { $set: { [`license_${claimed.type}`]: true, [`license_${claimed.type}Expires`]: new Date(Date.now() + LICENSE_VALIDITY_DAYS * 86400000), [`licenseRemind_${claimed.type}`]: null } }).catch(() => null);
+      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId }, { $set: { [`license_${claimed.type}`]: true, [`license_${claimed.type}Expires`]: new Date(Date.now() + LICENSE_VALIDITY_DAYS * 86400000), [`licenseRemind_${claimed.type}`]: null, [`license_${claimed.type}ConfiscatedAt`]: null, [`license_${claimed.type}ConfiscatedById`]: null, [`license_${claimed.type}ConfiscatedBy`]: null, [`license_${claimed.type}ConfiscationReason`]: null } }).catch(() => null);
     }
     const label = { drivers: "Driver's License", firearms: 'Firearm License', business: 'Business License', watercraft: 'Watercraft License' }[claimed.type] || claimed.type;
     const text = decision === 'approved'
@@ -8962,6 +8967,50 @@ app.patch('/api/licenses/:id', requireRole(STAFF_ROLES), async (req, res) => {
     await sendDM(claimed.discordId, { components: [C.container(C.text(text))] }).catch(() => null);
     await writeAudit(req.userId, `license.${decision}`, 'license_application', String(claimed._id), { type: claimed.type });
     res.json({ success: true, application: claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── CAD license removal / confiscation (CAD Admin + department heads + LEO) ───
+app.post('/api/cad/licenses/revoke', requireMember(), async (req, res) => {
+  try {
+    const type = String(req.body?.type || '');
+    if (!LICENSE_TYPES.includes(type)) return res.status(400).json({ error: 'Unknown license type.' });
+    const action = String(req.body?.action || 'remove') === 'confiscate' ? 'confiscate' : 'remove';
+    const reason = String(req.body?.reason || '').trim().slice(0, 500) || null;
+    const ch = await CadCharacter.findOne({ _id: String(req.body?.characterId || ''), guildId: GUILD_ID }).lean().catch(() => null);
+    if (!ch) return res.status(404).json({ error: 'Character not found.' });
+    const [isDeptAdmin, heads] = await Promise.all([cadIsDeptAdmin(req).catch(() => false), cadHeadsMap().catch(() => ({}))]);
+    const isHeadOfDiv = heads[ch.division] === String(req.userId);
+    let isLeo = false;
+    if (!isDeptAdmin && !isHeadOfDiv) {
+      isLeo = !!(await CadCharacter.findOne({ guildId: GUILD_ID, discordId: String(req.userId), division: 'le' }).select('_id').lean().catch(() => null));
+    }
+    if (!isDeptAdmin && !isHeadOfDiv && !isLeo) return res.status(403).json({ error: 'Only CAD admins, department heads, or LEO officers can remove or confiscate licenses.' });
+    if (!ch[`license_${type}`]) return res.status(400).json({ error: `That character does not currently hold a ${type} license.` });
+    const $set = { [`license_${type}`]: false, [`license_${type}Expires`]: null };
+    if (action === 'confiscate') {
+      $set[`license_${type}ConfiscatedAt`] = new Date();
+      $set[`license_${type}ConfiscatedById`] = String(req.userId);
+      $set[`license_${type}ConfiscatedBy`] = await cadResolveName(req.userId).catch(() => null);
+      $set[`license_${type}ConfiscationReason`] = reason;
+    } else {
+      $set[`license_${type}ConfiscatedAt`] = null;
+      $set[`license_${type}ConfiscatedById`] = null;
+      $set[`license_${type}ConfiscatedBy`] = null;
+      $set[`license_${type}ConfiscationReason`] = null;
+    }
+    const filter = ch.discordId ? { guildId: GUILD_ID, discordId: String(ch.discordId) } : { _id: ch._id };
+    await CadCharacter.updateMany(filter, { $set }).catch(() => null);
+    await writeAudit(req.userId, action === 'confiscate' ? 'cad.license_confiscate' : 'cad.license_remove', 'cad_character', String(ch._id), { type, action, reason, discordId: ch.discordId || null, characterName: ch.name }).catch(() => null);
+    if (ch.discordId && String(ch.discordId) !== String(req.userId)) {
+      const label = { drivers: "Driver's License", firearms: 'Firearm License', business: 'Business License', watercraft: 'Watercraft License' }[type] || type;
+      const byName = await cadResolveName(req.userId).catch(() => null);
+      const dm = action === 'confiscate'
+        ? `### License confiscated\nYour **${label}** was confiscated by ${byName ? `@${byName}` : 'an LEO officer'}${reason ? ` - ${reason}` : ''}. It shows as confiscated on your CAD record until it is re-issued.`
+        : `### License removed\nYour **${label}** was removed by ${byName ? `@${byName}` : 'staff'}${reason ? ` - ${reason}` : ''}. You can apply for it again from the Licenses page.`;
+      await sendDM(ch.discordId, { components: [C.container(C.text(dm))] }).catch(() => null);
+    }
+    res.json({ success: true, type, action });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -12248,7 +12297,7 @@ app.get('/api/cad/admin/characters', requireMember(), async (req, res) => {
       const rx = new RegExp(escapeRegExp(q), 'i');
       filter.$or = [{ name: rx }, { callsign: rx }, { robloxUsername: rx }, { discordName: rx }, { discordId: rx }];
     }
-    const chars = await CadCharacter.find(filter).select('name callsign division discordId discordName robloxUsername job isMirror linkedCharacterId licenses createdAt').sort({ name: 1 }).limit(500).lean().catch(() => []);
+    const chars = await CadCharacter.find(filter).select('name callsign division discordId discordName robloxUsername job isMirror linkedCharacterId licenses createdAt license_drivers license_firearms license_business license_watercraft license_driversExpires license_firearmsExpires license_businessExpires license_watercraftExpires license_driversConfiscatedAt license_firearmsConfiscatedAt license_businessConfiscatedAt license_watercraftConfiscatedAt license_driversConfiscatedBy license_firearmsConfiscatedBy license_businessConfiscatedBy license_watercraftConfiscatedBy license_driversConfiscationReason license_firearmsConfiscationReason license_businessConfiscationReason license_watercraftConfiscationReason').sort({ name: 1 }).limit(500).lean().catch(() => []);
     const groups = new Map();
     for (const c of chars) {
       const key = c.discordId ? `id:${c.discordId}` : `name:${String(c.robloxUsername || c.name || '').toLowerCase()}`;
@@ -12258,6 +12307,7 @@ app.get('/api/cad/admin/characters', requireMember(), async (req, res) => {
         robloxUsername: c.robloxUsername || null, discordName: c.discordName || null, job: c.job || null,
         isMirror: !!c.isMirror, linkedCharacterId: c.linkedCharacterId ? String(c.linkedCharacterId) : null,
         licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') },
+        confiscatedLicenses: confiscatedLicensesOf(c),
         createdAt: c.createdAt || null,
       });
     }
