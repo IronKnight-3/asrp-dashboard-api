@@ -1988,6 +1988,57 @@ app.put('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
     res.json({ success: true, control: clean, doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// ─── WIPE EVERYTHING (physical server owner + owner password only) ───
+// Starts all staff/moderation history from 0: infractions (+ appeals,
+// blacklist, counters), ER:LC punishment logs, ban appeals, player
+// reports, promotions, sessions/shifts + quota, LOA, watchdog alerts,
+// dossier notes, CAD duty spans. Tickets, applications, CAD
+// characters/economy, settings/config and the audit log are kept (the
+// wipe itself is audit-logged). Same owner password as emergency
+// unlock / Web Developers - SHA-256 hash compare, never plaintext.
+app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), requirePhysicalOwner, async (req, res) => {
+  try {
+    const pw = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!pw) return res.status(400).json({ error: 'Owner password required.' });
+    const expected = process.env.WEBCONTROL_EMERGENCY_PASSWORD ? _wcEmergencyHash(process.env.WEBCONTROL_EMERGENCY_PASSWORD) : WC_EMERGENCY_PASSWORD_SHA256;
+    const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
+    const want = Buffer.from(expected, 'hex');
+    if (got.length !== want.length || !require('crypto').timingSafeEqual(got, want)) {
+      return res.status(401).json({ error: 'Invalid owner password.' });
+    }
+    const dynModel = (name) => mongoose.models[name] || mongoose.model(name, new mongoose.Schema({}, { strict: false }));
+    const targets = [
+      ['Staff infractions', StaffInfraction],
+      ['Discord Staff infractions', DiscordStaffInfraction],
+      ['Staff infraction appeals', StaffInfractionAppeal],
+      ['Discord Staff infraction appeals', DiscordStaffInfractionAppeal],
+      ['Staff blacklist', StaffBlacklist],
+      ['Infraction approvals', InfractionApproval],
+      ['ER:LC punishment logs', ErlcPunishment],
+      ['Ban appeals', Appeal],
+      ['Player reports', PlayerReport],
+      ['Promotions', Promotion],
+      ['Staff sessions/shifts', Shift],
+      ['Quota streaks', StaffQuotaStreak],
+      ['Weekly quota logs', dynModel('ShiftWeekLog')],
+      ['Quota infraction logs', dynModel('ShiftQuotaInfractionLog')],
+      ['Shift reminder logs', dynModel('ShiftReminderLog')],
+      ['LOA records', LeaveOfAbsence],
+      ['Watchdog alerts', WatchdogAlert],
+      ['Dossier notes', StaffNote],
+      ['CAD duty spans', CadDutySpan],
+      ['Infraction case counters', InfractionCounter],
+      ['Discord Staff case counters', DsInfractionCounter],
+    ];
+    const counts = {};
+    for (const [label, Model] of targets) {
+      const r = await Model.deleteMany({ guildId: GUILD_ID }).catch(() => null);
+      counts[label] = r?.deletedCount ?? 0;
+    }
+    await writeAudit(req.userId, 'admin.wipe_everything', 'guild', GUILD_ID, counts).catch(() => null);
+    res.json({ success: true, counts });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 
 // ─── ADMINISTRATION: DISCORD MANAGEMENT ───
 const LOCKDOWN_EXCLUDED_CATEGORY_ID = '1459609025783136392';
