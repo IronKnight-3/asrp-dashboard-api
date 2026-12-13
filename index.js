@@ -12274,7 +12274,20 @@ async function _fp(Model, where) {
   return `${count}:${ts ? new Date(ts).getTime() : 0}`;
 }
 attachRealtime(_httpServer, {
-  cadFingerprint: (div) => _fp(CadCall, { guildId: GUILD_ID, division: div }),
+  cadFingerprint: async (div) => {
+    const base = await _fp(CadCall, { guildId: GUILD_ID, division: div }).catch(() => null);
+    if (div !== 'le' || base == null) return base;
+    // Jail board (LEO): include serving sentences so jail create /
+    // release / expiry / clamp changes push a cad:le invalidate and
+    // every open CAD board refetches its jail list immediately.
+    const [jailFp, rel, mx] = await Promise.all([
+      _fp(CadSentence, { guildId: GUILD_ID, status: 'serving' }).catch(() => null),
+      CadSentence.findOne({ guildId: GUILD_ID, status: 'released' }).sort({ releasedAt: -1, createdAt: -1 }).select('releasedAt createdAt').lean().catch(() => null),
+      CadSentence.findOne({ guildId: GUILD_ID, status: 'serving' }).sort({ expiresAt: -1 }).select('expiresAt').lean().catch(() => null),
+    ]);
+    const relTs = rel?.releasedAt || rel?.createdAt;
+    return `${base}|jail:${jailFp || '0:0'}:${relTs ? new Date(relTs).getTime() : 0}:${mx?.expiresAt ? new Date(mx.expiresAt).getTime() : 0}`;
+  },
   ticketFingerprint: () => _fp(Ticket, { guildId: GUILD_ID }),
   statusFingerprint: async () => { const s = await StatusSample.findOne({}).sort({ at: -1 }).select('at').lean().catch(() => null); return s?.at ? String(new Date(s.at).getTime()) : null; },
 });
