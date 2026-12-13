@@ -10531,6 +10531,35 @@ function ledgerBalance(rows) {
   }
   return { balance, unpaidTotal };
 }
+// CAD Admin: add money to a civilian's balance (income ledger entry).
+// Management, Department Administration, or the Civilian department head.
+app.post('/api/cad/admin/money', requireMember(), async (req, res) => {
+  try {
+    const heads = await cadHeadsMap().catch(() => ({}));
+    const allowed = (await cadIsMgmt(req).catch(() => false)) || (await cadIsDeptAdmin(req).catch(() => false)) || heads.civ === req.userId;
+    if (!allowed) return res.status(403).json({ error: 'Only management, Department Administration, or the Civilian head can add money.' });
+    const amount = Math.round(Number(req.body?.amount || 0));
+    if (!(amount >= 1 && amount <= 10000000)) return res.status(400).json({ error: 'Amount must be a whole number between 1 and 10,000,000.' });
+    let targetId = String(req.body?.discordId || '').trim();
+    let robloxName = String(req.body?.robloxName || '').trim().slice(0, 60);
+    if (!/^\d{17,20}$/.test(targetId) && robloxName) {
+      const ch = await CadCharacter.findOne({ guildId: GUILD_ID, division: 'civ', robloxUsername: new RegExp(`^${escapeRegExp(robloxName)}$`, 'i') }).lean().catch(() => null);
+      if (ch?.discordId) { targetId = String(ch.discordId); robloxName = ch.robloxUsername || robloxName; }
+    }
+    if (!/^\d{17,20}$/.test(targetId)) return res.status(400).json({ error: "Enter the person's Discord ID, or their Roblox username (they need a Civilian CAD character)." });
+    if (!robloxName) {
+      const ch = await CadCharacter.findOne({ guildId: GUILD_ID, division: 'civ', discordId: targetId }).lean().catch(() => null);
+      robloxName = ch?.robloxUsername || '';
+    }
+    const reasonRaw = String(req.body?.reason || '').trim().slice(0, 200);
+    const reason = reasonRaw ? `Admin credit — ${reasonRaw}` : 'Admin credit';
+    const entry = await CivLedger.create({ guildId: GUILD_ID, discordId: targetId, robloxName, kind: 'income', amount, reason, byId: req.userId, createdAt: new Date() });
+    await writeAudit(req.userId, 'cad.money_add', 'civ_ledger', String(entry._id), { amount, discordId: targetId, robloxName, reason: reasonRaw || null });
+    await sendDM(targetId, { components: [C.container(C.text(`### Money added\nYou received **$${amount.toLocaleString()}** from a CAD administrator.${reasonRaw ? `\n\n**Reason**\n> ${reasonRaw}` : ''}\n\nIt shows in your ledger on the Licenses page.`))] }).catch(() => null);
+    const { balance } = ledgerBalance(await civLedgerFor(targetId).catch(() => []));
+    res.status(201).json({ success: true, amount, balance, discordId: targetId, robloxName: robloxName || null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/civ-ledger/mine', requireMember(), async (req, res) => {
   try {
     const rows = await civLedgerFor(req.userId);
