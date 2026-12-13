@@ -9994,7 +9994,7 @@ app.put('/api/admin/training-settings', requireRole(['administration', 'ownershi
 // watchdog.js loadWatchdogSettings) reads it live — poll cadence and
 // thresholds apply without a redeploy. Bot env off-switches
 // (WATCHDOG_AVATAR_SCAN=off etc.) still win over the panel toggles.
-const WATCHDOG_SETTING_DEFAULTS = { pollSeconds: 20, heuristicMinKills: 2, massMinKills: 3, heuristicWindowMinutes: 10, aiKills: true, avatarScan: true, avatarVision: true, nameScan: true };
+const WATCHDOG_SETTING_DEFAULTS = { pollSeconds: 20, heuristicMinKills: 2, massMinKills: 3, heuristicWindowMinutes: 10, aiKills: true, avatarScan: true, avatarVision: true, nameScan: true, savezoneProtection: true, savezoneKick: true, savezoneRadius: 200 };
 async function readWatchdogSettings() {
   const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.watchdog').lean().catch(() => null);
   const saved = (cfg?.settings?.watchdog && typeof cfg.settings.watchdog === 'object' && !Array.isArray(cfg.settings.watchdog)) ? cfg.settings.watchdog : {};
@@ -10013,17 +10013,20 @@ app.put('/api/admin/watchdog-settings', requireRole(['administration', 'ownershi
     const heuristicMinKills = num(body.heuristicMinKills, 2, 20);
     const massMinKills = num(body.massMinKills, 3, 50);
     const heuristicWindowMinutes = num(body.heuristicWindowMinutes, 1, 60);
-    if (pollSeconds === null || heuristicMinKills === null || massMinKills === null || heuristicWindowMinutes === null) {
-      return res.status(400).json({ error: 'Poll interval 10–300s, heuristic kills 2–20, mass kills 3–50, window 1–60 minutes.' });
+    const savezoneRadius = num(body.savezoneRadius, 60, 600);
+    if (pollSeconds === null || heuristicMinKills === null || massMinKills === null || heuristicWindowMinutes === null || savezoneRadius === null) {
+      return res.status(400).json({ error: 'Poll interval 10–300s, heuristic kills 2–20, mass kills 3–50, window 1–60 minutes, savezone radius 60–600px.' });
     }
     if (massMinKills < heuristicMinKills) return res.status(400).json({ error: 'Mass-RDM kills must be at least the heuristic kills threshold.' });
     const bool = (v, d) => (v === undefined || v === null) ? d : !!v;
     const settings = {
-      pollSeconds, heuristicMinKills, massMinKills, heuristicWindowMinutes,
+      pollSeconds, heuristicMinKills, massMinKills, heuristicWindowMinutes, savezoneRadius,
       aiKills: bool(body.aiKills, true),
       avatarScan: bool(body.avatarScan, true),
       avatarVision: bool(body.avatarVision, true),
       nameScan: bool(body.nameScan, true),
+      savezoneProtection: bool(body.savezoneProtection, true),
+      savezoneKick: bool(body.savezoneKick, true),
     };
     await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.watchdog': settings } }, { upsert: true }).catch(() => null);
     await writeAudit(req.userId, 'watchdog_settings.update', 'guild_config', GUILD_ID, settings);
