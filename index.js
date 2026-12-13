@@ -599,17 +599,20 @@ app.get('/api/me/role', async (req, res) => {
   const staffFlags = discordStaffTierFlags(memberRoles, discordId);
   const highRankAccess = await userHighRankAccess(discordId, memberRoles).catch(() => false);
   const canAccessTrainings = ['management', 'ownership'].includes(role) || memberRoles.includes(TRAINER_ROLE_ID) || memberRoles.includes(TRAINEE_ROLE_ID);
+  // Department Administration tab: holders of the Dept Admin Discord role
+  // plus CAD management tiers (mirrors cadIsDeptAdmin server-side).
+  const isDeptAdmin = ['ownership', 'administration', 'management'].includes(role) || memberRoles.includes(DEPT_ADMIN_ROLE_ID);
   const _wcState = await getWebControlState().catch(() => null);
   const webControl = isServerOwner || isDeveloper || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isDeptAdmin, webControl });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(discordId);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isDeptAdmin, webControl });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, webControl });
+  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isDeptAdmin, webControl });
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -4069,6 +4072,15 @@ function cadVerifyPin(pin, stored) {
 }
 function cadPublicChar(c) { if (!c) return c; const { pinHash, ...rest } = c; return rest; }
 async function cadIsMgmt(req) { return CAD_MGMT_TIERS.includes(req.userRole || ''); }
+// Department Administration access: CAD management tiers, or holders of
+// the Department Administration Discord role (1459609014823424075) — for
+// the Department Administration tab (CAD admin panel + rosters). NOT a
+// staff tier: the role alone grants nothing outside CAD admin.
+async function cadIsDeptAdmin(req) {
+  if (await cadIsMgmt(req)) return true;
+  const roles = await getMemberRoleIds(req.userId).catch(() => []);
+  return (roles || []).map(String).includes(DEPT_ADMIN_ROLE_ID);
+}
 async function cadHasDivisionRole(discordId, division) {
   const allowed = CAD_DIVISION_ROLE_IDS[division] || [];
   if (!allowed.length) return false;
@@ -4097,7 +4109,7 @@ async function cadHeadsMap() {
   return m;
 }
 async function cadCanManageDivision(req, division) {
-  if (await cadIsMgmt(req)) return true;
+  if (await cadIsDeptAdmin(req)) return true;
   const heads = await cadHeadsMap();
   return heads[division] === req.userId;
 }
@@ -4874,6 +4886,7 @@ app.get('/api/cad/units', requireMember(), async (req, res) => {
 // ─── CAD ADMIN: department heads, ranks, roster ───
 app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
   const mgmt = await cadIsMgmt(req);
+  const deptAdmin = await cadIsDeptAdmin(req);
   const heads = await cadHeadsMap();
   const headOf = Object.entries(heads).filter(([, id]) => id === req.userId).map(([d]) => d);
   const headRows = [];
@@ -4898,7 +4911,7 @@ app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
   const bodycamChannelId = await cadBodycamChannelId();
   const deploymentPingRoles = {};
   for (const d of ['le', 'fd', 'dot']) deploymentPingRoles[d] = await cadDeploymentPingRoles(d);
-  res.json({ success: true, isMgmt: mgmt, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId, deploymentChannelId: cadDeploymentChannelId(), deploymentPingRoles });
+  res.json({ success: true, isMgmt: mgmt, isDeptAdmin: deptAdmin, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId, deploymentChannelId: cadDeploymentChannelId(), deploymentPingRoles });
 });
 app.post('/api/cad/admin/heads', requireMember(), async (req, res) => {
   if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can assign department heads.' });
@@ -5088,7 +5101,7 @@ app.patch('/api/cad/admin/bodycam-access', requireMember(), async (req, res) => 
 });
 app.post('/api/cad/admin/bodycam-channel', requireMember(), async (req, res) => {
   try {
-    if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can set the bodycam storage channel.' });
+    if (!(await cadIsDeptAdmin(req))) return res.status(403).json({ error: 'Only management or Department Administration can set the bodycam storage channel.' });
     const channelId = cadSanitizeChannelId(req.body?.channelId);
     if (!channelId) return res.status(400).json({ error: 'Enter a valid Discord channel ID (right-click the channel in Discord → Copy ID; enable Developer Mode in Discord settings first).' });
     const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
@@ -5101,7 +5114,7 @@ app.post('/api/cad/admin/bodycam-channel', requireMember(), async (req, res) => 
 });
 app.patch('/api/cad/admin/deployment-roles', requireMember(), async (req, res) => {
   try {
-    if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can set deployment ping roles.' });
+    if (!(await cadIsDeptAdmin(req))) return res.status(403).json({ error: 'Only management or Department Administration can set deployment ping roles.' });
     const division = String(req.body?.division || '');
     if (!['le', 'fd', 'dot'].includes(division)) return res.status(400).json({ error: 'Pick a team (LE, FD or DOT).' });
     const raw = Array.isArray(req.body?.roleIds) ? req.body.roleIds : String(req.body?.roleIds || '').split(/[\s,]+/);
@@ -9827,6 +9840,7 @@ const StaffNote = mongoose.model('StaffNote', new mongoose.Schema({}, { strict: 
 const StaffFeedback = mongoose.model('StaffFeedback', new mongoose.Schema({}, { strict: false }), 'stafffeedbacks');
 const ExpungementRequest = mongoose.model('ExpungementRequest', new mongoose.Schema({}, { strict: false }));
 const TRAINER_ROLE_ID = '1509607296421068890'; // bot utils/training.js STAFF_TRAINER_ROLE_ID
+const DEPT_ADMIN_ROLE_ID = '1459609014823424075'; // Department Administration Discord role (bot utils/robloxGroup.js ROLE_MAPPING)
 const TRAINEE_ROLE_ID = '1459609014852784441'; // bot utils/training.js TRAINEE_ROLE_ID
 const WAGE_RATES = { judge: 1200, lawyer: 900, real_estate_agent: 750, mechanic: 600, tow_operator: 600, trucker: 550, taxi_driver: 450, reporter: 450, farmer: 450 }; // per 30 min in-game; business_owner earns via sales, no wage
 const PANIC_CHANNEL_ID = process.env.CAD_PANIC_CHANNEL_ID || '1459609025783136391';
