@@ -93,7 +93,7 @@ function boloApprovalContainer(doc, approverRoleId) {
   );
 }
 
-// Resolved BOLO review card (no buttons) — replaces the approval card in
+// Resolved BOLO review card (no buttons) - replaces the approval card in
 // Discord once the web dashboard (or a bot button) decides the case, so
 // nobody can press Approve/Deny again. Mirrors the bot's result container.
 function boloResolvedContainer(doc, approverId, approved) {
@@ -143,7 +143,7 @@ function loaRequestContainer(loa) {
   );
 }
 
-// Rendered after approve/deny — no action row, buttons are removed.
+// Rendered after approve/deny - no action row, buttons are removed.
 function loaResolvedContainer(loa, { action, reviewerId, denyReason }) {
   const fmt = (d) => `<t:${Math.floor(new Date(d).getTime() / 1000)}:F> (<t:${Math.floor(new Date(d).getTime() / 1000)}:R>)`;
   const approved = action === 'approved';

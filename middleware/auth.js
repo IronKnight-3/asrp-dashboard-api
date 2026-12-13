@@ -64,7 +64,7 @@ async function getUserRole(discordId) {
     if (!res.ok) {
       if (res.status === 404) { cacheSet(discordId, null); return null; }
       console.error(`[Auth] Discord ${res.status} for ${discordId}`);
-      return undefined; // transient failure — caller may fall back to the JWT role
+      return undefined; // transient failure - caller may fall back to the JWT role
     }
     const member = await res.json();
     const role = roleFromRoles(member.roles || []);
@@ -72,7 +72,7 @@ async function getUserRole(discordId) {
     return role;
   } catch (err) {
     console.error('[Auth] Fetch error:', err.message);
-    return undefined; // transient failure — caller may fall back to the JWT role
+    return undefined; // transient failure - caller may fall back to the JWT role
   }
 }
 
@@ -103,7 +103,7 @@ function requireRole(allowedTeams) {
       const role = fresh === undefined ? decoded.role : fresh;
       if (!role || !allowedTeams.includes(role)) return res.status(403).json({ error: 'Insufficient permissions' });
       req.userRole = role;
-      req.role = role; // alias — several handlers read req.role (transcript gate, directive visibility, pending counts); leaving it unset denied even the owner
+      req.role = role; // alias - several handlers read req.role (transcript gate, directive visibility, pending counts); leaving it unset denied even the owner
       req.userId = decoded.sub;
       next();
     } catch {
@@ -134,7 +134,7 @@ async function getIsMember(discordId) {
         return false;
       }
       console.error(`[Auth] member check Discord ${res.status} for ${discordId}`);
-      return undefined; // transient — callers decide fallback
+      return undefined; // transient - callers decide fallback
     }
     const member = await res.json();
     const roles = member.roles || [];
@@ -165,7 +165,7 @@ function requireMember() {
         return next();
       }
       if (fresh === undefined && decoded.role && decoded.role !== 'member') {
-        // Discord unreachable — fall back to the staff claim in the JWT
+        // Discord unreachable - fall back to the staff claim in the JWT
         // (same behaviour as requireRole).
         req.userRole = decoded.role;
         req.role = decoded.role;

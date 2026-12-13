@@ -9,14 +9,14 @@ function headers() {
   };
 }
 
-// Last Discord error (status + body) from sendChannelMessage — surfaced in
+// Last Discord error (status + body) from sendChannelMessage - surfaced in
 // API deliveryErrors so the dashboard toast can say WHY posting failed
-// (403 Missing Access, 404 Unknown Channel, 400 invalid payload…).
+// (403 Missing Access, 404 Unknown Channel, 400 invalid payload...).
 let _lastDiscordError = null;
 function getLastDiscordError() { return _lastDiscordError; }
 
 async function sendChannelMessage(channelId, { components, content = '', mentionRoles = [], mentionUsers = [], files = [] }) {
-  // Components V2 forbids legacy fields (content/embeds) — Discord 50035.
+  // Components V2 forbids legacy fields (content/embeds) - Discord 50035.
   // Any plain content becomes a top-level TextDisplay above the components
   // (role/user pings in it still work via allowed_mentions).
   const comps = [...(components || [])];
@@ -52,7 +52,7 @@ async function sendChannelMessage(channelId, { components, content = '', mention
   return res.json();
 }
 
-// Edit an existing message. Do NOT pass flags — the message already carries
+// Edit an existing message. Do NOT pass flags - the message already carries
 // FLAGS_COMPONENTS_V2 from creation; re-setting it on PATCH is rejected by Discord.
 async function editChannelMessage(channelId, messageId, { components, content = '', mentionRoles = [], mentionUsers = [] }) {
   const comps = [...(components || [])];
@@ -102,7 +102,7 @@ async function removeRole(discordId, roleId, reason = 'Dashboard action') {
   }
 }
 
-// Recent channel messages (newest first) — used to locate a review
+// Recent channel messages (newest first) - used to locate a review
 // message (e.g. a BOLO approval card) when its id wasn't stored.
 async function fetchChannelMessages(channelId, limit = 100) {
   const res = await fetch(`${API}/channels/${channelId}/messages?limit=${Math.min(100, Math.max(1, limit))}`, { headers: headers() });

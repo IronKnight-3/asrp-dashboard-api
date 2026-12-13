@@ -6,7 +6,7 @@
 // broadcasts a tiny "invalidate" message the moment a fingerprint
 // (document count + latest updatedAt) changes. Clients refetch
 // through their normal REST endpoints, so payloads stay exactly as
-// they already are — only the *timing* improves (instant vs <=15s)
+// they already are - only the *timing* improves (instant vs <=15s)
 // and poll volume drops (pages relax to a 60s backstop poll while
 // their socket is live).
 //

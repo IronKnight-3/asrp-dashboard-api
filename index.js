@@ -17,12 +17,12 @@ app.disable('x-powered-by');
 // of the old reflect-anything fallback; set FRONTEND_ORIGIN on Render to
 // add preview domains. Server-to-server calls (no Origin) always pass.
 const _corsOrigins = ['https://aksrp-dashboard-frontend.vercel.app', ...String(process.env.FRONTEND_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean)];
-if (!String(process.env.FRONTEND_ORIGIN || '').trim()) console.warn('[cors] FRONTEND_ORIGIN not set — allowing only the production frontend origin + localhost. Set FRONTEND_ORIGIN on Render to add preview domains.');
+if (!String(process.env.FRONTEND_ORIGIN || '').trim()) console.warn('[cors] FRONTEND_ORIGIN not set - allowing only the production frontend origin + localhost. Set FRONTEND_ORIGIN on Render to add preview domains.');
 app.use(cors({
   origin: (origin, cb) => {
     if (!origin) return cb(null, true);
     if (_corsOrigins.includes(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return cb(null, true);
-    return cb(null, false); // no ACAO header — browser blocks the read; no 500s
+    return cb(null, false); // no ACAO header - browser blocks the read; no 500s
   },
 }));
 app.use((req, res, next) => {
@@ -35,7 +35,7 @@ app.use((req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
-app.use('/api', webControlGate); // Web Control site/module locks (defined below — hoisted)
+app.use('/api', webControlGate); // Web Control site/module locks (defined below - hoisted)
 // In-memory rate limiting (single-instance API): buckets keyed by limiter
 // name + IP (or a custom key), swept periodically. Stops credential
 // stuffing, upload flooding and request floods cheaply.
@@ -52,7 +52,7 @@ function rateLimit(name, windowMs, max, keyFn) {
     b.count++;
     if (b.count > max) {
       res.setHeader('Retry-After', String(Math.max(1, Math.ceil((b.resetAt - now) / 1000))));
-      return res.status(429).json({ error: 'Too many requests — please wait a moment and try again.' });
+      return res.status(429).json({ error: 'Too many requests - please wait a moment and try again.' });
     }
     next();
   };
@@ -80,7 +80,7 @@ connectMongoWithRetry(process.env.MONGO_URI).catch(err => {
 });
 
 // Realtime: single-use ticket clients present on the /ws upgrade.
-// Minted over the normal JWT auth (via the web proxy), 60s expiry —
+// Minted over the normal JWT auth (via the web proxy), 60s expiry -
 // the JWT itself never appears in a URL. See api/realtime.js.
 app.post('/api/realtime/ticket', requireMember(), async (req, res) => {
   res.json({ ticket: mintTicket(req.userId, req.userRole), expiresInSec: 60 });
@@ -88,7 +88,7 @@ app.post('/api/realtime/ticket', requireMember(), async (req, res) => {
 
 // Indexes for API-owned collections. The bot's own models define theirs;
 // these API-side strict:false models have none, and the CAD frontend
-// polls several of them every 10-15s — without indexes every poll is a
+// polls several of them every 10-15s - without indexes every poll is a
 // scan that grows with total data. createIndex is idempotent/safe.
 async function ensureApiIndexes() {
   const specs = [
@@ -135,7 +135,7 @@ const CH = {
   LOA_REQUEST: '1482053386793648209',
   SHIFT_LOG: '1482052375832297635',
   SESSION: '1482039980506349598',
-  // Staff infractions + promotions — same channels the Discord bot posts to
+  // Staff infractions + promotions - same channels the Discord bot posts to
   // (utils/infractions.js / utils/promotions.js in the bot repo).
   INFRACTION: '1459609024805732369',
   INFRACTION_LOG: '1459609025783136391',
@@ -152,13 +152,13 @@ const ROLES = {
 };
 const JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
 
-// Escape user input before using it in a RegExp (search boxes, usernames) —
+// Escape user input before using it in a RegExp (search boxes, usernames) -
 // a stray `[` or `(` would otherwise throw / hang the query.
 function escapeRegExp(s) { return String(s ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 function fmtDiscordTs(d) {
   const t = new Date(d).getTime();
-  return Number.isFinite(t) ? `<t:${Math.floor(t / 1000)}:F>` : '—';
+  return Number.isFinite(t) ? `<t:${Math.floor(t / 1000)}:F>` : '-';
 }
 
 // Single ER:LC status fetch used by session status, overview, player list.
@@ -180,7 +180,7 @@ async function resolveErlcApiKey() {
 const _coord = (v) => { const n = Number(v); return Number.isFinite(n) ? n : undefined; };
 async function _fetchErlcStatusLive() {
   const apiKey = await resolveErlcApiKey();
-  if (!apiKey) throw new Error('ER:LC API key not configured — set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.');
+  if (!apiKey) throw new Error('ER:LC API key not configured - set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.');
   const r = await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true&Staff=true', {
     headers: { 'server-key': apiKey },
   });
@@ -199,7 +199,7 @@ async function _fetchErlcStatusLive() {
       if (Array.isArray(v[key.toLowerCase()])) return v[key.toLowerCase()];
       const entries = Object.entries(v);
       if (entries.length && entries.every(([, x]) => x && typeof x === 'object')) {
-        console.warn(`[ERLC] ${key} arrived as an object map — normalising ${entries.length} entries.`);
+        console.warn(`[ERLC] ${key} arrived as an object map - normalising ${entries.length} entries.`);
         return entries.map(([k, val]) => ({ Player: val.Player || val.Username || val.username || k, ...val }));
       }
       console.warn(`[ERLC] Unexpected ${key} shape:`, JSON.stringify(v).slice(0, 200));
@@ -216,7 +216,7 @@ async function _fetchErlcStatusLive() {
     if (p && typeof p === 'object') {
       let rid = p.RobloxId ?? p.robloxId ?? p.UserId ?? p.userId ?? p.Id ?? p.id;
       let uname = p.Player || p.player || p.Username || p.username || p.Name || p.name || 'Unknown';
-      // ER:LC's Player field is "Username:UserId" — split it so the
+      // ER:LC's Player field is "Username:UserId" - split it so the
       // username is clean and the id can drive avatars/profile links.
       if ((rid === undefined || rid === null || rid === '') && typeof uname === 'string') {
         const ci = uname.lastIndexOf(':');
@@ -280,7 +280,7 @@ async function fetchErlcStatus() {
   return _erlcStatusCache.inflight;
 }
 // ER:LC server-down CAD reset: when the in-game server goes offline,
-// nobody is in-game — close every open call, expire panics and stand
+// nobody is in-game - close every open call, expire panics and stand
 // down active deployments so stale incidents never linger on boards.
 // The CAD frontend also blocks dispatch while serverUp === false.
 let _cadServerWasUp = null;
@@ -300,7 +300,7 @@ function cadServerDownConfirmed() {
 async function resetCadForServerDown() {
   const now = new Date();
   const [callsRes, panicsRes] = await Promise.all([
-    CadCall.updateMany({ guildId: GUILD_ID, status: { $ne: 'closed' } }, { $set: { status: 'closed', closedAt: now, closedReason: 'server-offline' }, $push: { timeline: { at: now, by: 'System', text: 'ER:LC server went offline — call reset.' } } }).catch(() => ({ modifiedCount: 0 })),
+    CadCall.updateMany({ guildId: GUILD_ID, status: { $ne: 'closed' } }, { $set: { status: 'closed', closedAt: now, closedReason: 'server-offline' }, $push: { timeline: { at: now, by: 'System', text: 'ER:LC server went offline - call reset.' } } }).catch(() => ({ modifiedCount: 0 })),
     CadPanic.updateMany({ guildId: GUILD_ID, status: 'active' }, { $set: { status: 'expired', expiredAt: now, expiredReason: 'server-offline' } }).catch(() => ({ modifiedCount: 0 })),
   ]);
   let depCount = 0;
@@ -314,7 +314,7 @@ async function resetCadForServerDown() {
       }
     }
   } catch {}
-  console.log(`[cad] ER:LC server went offline — reset ${callsRes.modifiedCount} calls, expired ${panicsRes.modifiedCount} panics, stood down ${depCount} deployments`);
+  console.log(`[cad] ER:LC server went offline - reset ${callsRes.modifiedCount} calls, expired ${panicsRes.modifiedCount} panics, stood down ${depCount} deployments`);
 }
 setInterval(async () => {
   try {
@@ -338,7 +338,7 @@ setInterval(async () => {
 }, 30000);
 // Spawned vehicles with license plates (ER:LC v2: GET /v2/server?Vehicles=true
 // → [{ Name, Owner, Plate, Texture, ColorHex }]). Only vehicles currently
-// spawned in-game appear. 30s cache — plate lookups are occasional, and this
+// spawned in-game appear. 30s cache - plate lookups are occasional, and this
 // must not ride along on every status poll.
 let _erlcVehiclesCache = { at: 0, data: null };
 async function fetchErlcVehicles() {
@@ -377,7 +377,7 @@ const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { 
 // Staff infractions/promotions use the SAME collections + document shape as
 // the Discord bot (models/StaffInfraction.js, models/Promotion.js there) so
 // records issued here show up in the bot's /infractions list and vice versa.
-// There is no "severity" anywhere in the bot system — type + typeNumber +
+// There is no "severity" anywhere in the bot system - type + typeNumber +
 // status are the model.
 const StaffInfraction = mongoose.model('StaffInfraction', new mongoose.Schema({}, { strict: false }));
 const InfractionCounter = mongoose.model('InfractionCounter', new mongoose.Schema({}, { strict: false }));
@@ -391,14 +391,14 @@ const TicketCounter = mongoose.model('TicketCounter', new mongoose.Schema({}, { 
 // uses (models/UserPreference.js there) so /afk can read afkDefault.
 const UserPreference = mongoose.model('UserPreference', new mongoose.Schema({}, { strict: false }));
 // The bot's modules-packages/sessionManagement.js store when it runs in
-// Mongo mode (SESSION_STORAGE_MODE=mongo). Empty/absent in JSON mode —
+// Mongo mode (SESSION_STORAGE_MODE=mongo). Empty/absent in JSON mode -
 // all reads below degrade gracefully.
 const BotSessionStore = mongoose.model('BotSessionStore', new mongoose.Schema({}, { strict: false }), 'session_management');
 // Administration panel systems (BotControl doc is shared with the bot:
-// models/BotControl.js there — maintenance mode, disabled commands/
+// models/BotControl.js there - maintenance mode, disabled commands/
 // systems/ticket types and the raid flag all live in one document).
 const BotControl = mongoose.model('BotControl', new mongoose.Schema({}, { strict: false }));
-// One doc per bot boot (bot models/BotDeploy.js) — deploy history +
+// One doc per bot boot (bot models/BotDeploy.js) - deploy history +
 // crash-loop detection on the Bot Control tab.
 const BotDeploy = mongoose.model('BotDeploy', new mongoose.Schema({}, { strict: false }));
 // ER:LC commands relayed through the bot (see runErlcCommand below). The
@@ -416,13 +416,13 @@ const ModCase = mongoose.model('ModCase', new mongoose.Schema({}, { strict: fals
 const MessageStats = mongoose.model('MessageStats', new mongoose.Schema({}, { strict: false })); // bot messagestats (per-user message counts)
 const Partnership = mongoose.model('Partnership', new mongoose.Schema({}, { strict: false }));
 
-// The Discord server owner (guild.owner_id) — the only account allowed to
+// The Discord server owner (guild.owner_id) - the only account allowed to
 // manage the bot itself from the dashboard. Cached for 10 minutes, but a
 // known owner id is NEVER dropped: if Discord is unreachable (429/outage)
 // fall back to the stale cache, then the GUILD_OWNER_ID env var, then the
 // WebControl doc's updatedBy (only the verified owner can PATCH Web
 // Control, so that value is trustworthy). Without this, a cold cache
-// after a restart + a failed Discord fetch resolved the owner to null —
+// after a restart + a failed Discord fetch resolved the owner to null -
 // locking the actual owner out of their own site (the Web Control gate
 // and requireServerOwner both compare against this).
 let guildOwnerCache = { ownerId: process.env.GUILD_OWNER_ID || null, fetchedAt: 0 };
@@ -479,12 +479,12 @@ async function resolveRobloxUsername(username) {
 }
 
 // Runs an in-game command via POST /v2/server/command (docs:
-// apidocs.erlc.gg — header `server-key`, body {"command": ":kick Name"}).
+// apidocs.erlc.gg - header `server-key`, body {"command": ":kick Name"}).
 // MUST resolve the key the same way status does (env → bot /config
 // fallback): using only the env var made every command silently fail
 // whenever ERLC_API_KEY wasn't set on the API, even with a valid key.
 // DM the banned player (via their linked Discord account) BEFORE the
-// ER:LC ban fires, with the appeal-site link — same copy as the bot.
+// ER:LC ban fires, with the appeal-site link - same copy as the bot.
 async function dmErlcBanNotice({ robloxUsername, robloxId, reason, caseId }) {
   try {
     if (!robloxId && !robloxUsername) return;
@@ -497,7 +497,7 @@ async function dmErlcBanNotice({ robloxUsername, robloxId, reason, caseId }) {
       `**Reason:** ${reason || 'No reason provided'}`,
       ...(caseId ? [`**Case ID:** \`${caseId}\``] : []),
       '',
-      'If you believe this ban was a mistake, you can appeal it on our website — choose **ER:LC ban appeal**, enter your Roblox username, and explain what happened. If a High Rank+ approves it, you will be automatically unbanned.',
+      'If you believe this ban was a mistake, you can appeal it on our website - choose **ER:LC ban appeal**, enter your Roblox username, and explain what happened. If a High Rank+ approves it, you will be automatically unbanned.',
       ...(url ? [`Appeal here: ${url}`] : []),
     ];
     const parts = [C.text(lines.join('\n'))];
@@ -508,9 +508,9 @@ async function dmErlcBanNotice({ robloxUsername, robloxId, reason, caseId }) {
 async function runErlcCommand(command) {
   // Primary path: relay through the Discord bot via the shared Mongo
   // queue. ER:LC only authorizes allowlisted IPs to run commands
-  // (api.erlc.gg/server-owners) — the bot's IP is allowlisted (that's why
+  // (api.erlc.gg/server-owners) - the bot's IP is allowlisted (that's why
   // bot :kick/:ban work), this API host's IP is not, so direct sends get
-  // “You are not authorized to perform this action on this server”.
+  // "You are not authorized to perform this action on this server".
   try {
     const doc = await ErlcCommandQueue.create({ guildId: GUILD_ID, command, source: 'dashboard', status: 'pending', createdAt: new Date() });
     const readResult = async () => {
@@ -537,19 +537,19 @@ async function runErlcCommand(command) {
         const result = await readResult();
         if (result) return result;
       }
-      return { ok: false, message: 'The Discord bot did not confirm the ER:LC command in time — is the bot online and running the latest files (utils/erlcCommandQueue.js)?' };
+      return { ok: false, message: 'The Discord bot did not confirm the ER:LC command in time - is the bot online and running the latest files (utils/erlcCommandQueue.js)?' };
     }
     const direct = await runErlcCommandDirect(command);
     await ErlcCommandQueue.deleteOne({ _id: doc._id }).catch(() => null);
     return direct;
   } catch (e) {
-    // Queue unreachable (DB hiccup) — fall back to sending directly.
+    // Queue unreachable (DB hiccup) - fall back to sending directly.
     return runErlcCommandDirect(command);
   }
 }
 async function runErlcCommandDirect(command) {
   const apiKey = await resolveErlcApiKey().catch(() => null);
-  if (!apiKey) return { ok: false, message: 'ER:LC API key not configured — set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.' };
+  if (!apiKey) return { ok: false, message: 'ER:LC API key not configured - set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.' };
   try {
     const res = await fetch('https://api.erlc.gg/v2/server/command', {
       method: 'POST', headers: { 'server-key': apiKey, 'Content-Type': 'application/json' },
@@ -558,7 +558,7 @@ async function runErlcCommandDirect(command) {
     const data = await res.json().catch(() => null);
     const message = data?.message || `HTTP ${res.status}`;
     const ok = res.ok && (!data?.message || data.message === 'Success');
-    if (!ok) console.error(`[ERLC] command failed (${res.status}): ${message} — command: ${command}`);
+    if (!ok) console.error(`[ERLC] command failed (${res.status}): ${message} - command: ${command}`);
     return { ok, message, status: res.status };
   } catch (e) {
     console.error('[ERLC] command request failed:', e.message);
@@ -595,7 +595,7 @@ app.get('/api/me/role', async (req, res) => {
   const bearer = authHeader.split(' ')[1];
   // Preferred: our own session JWT (no Discord credential involved).
   // Legacy fallback: a raw Discord access token (pre-migration frontend
-  // cookies) — resolved via Discord /users/@me as before.
+  // cookies) - resolved via Discord /users/@me as before.
   let discordId = null;
   let username = null;
   let payloadRole = null;
@@ -611,7 +611,7 @@ app.get('/api/me/role', async (req, res) => {
     username = me.username;
   }
   let role = await getUserRole(discordId);
-  // Transient Discord failure (429/blip): getUserRole returns undefined —
+  // Transient Discord failure (429/blip): getUserRole returns undefined -
   // fall back to the JWT role claim (like requireRole) instead of demoting
   // staff to plain members, which bounced everyone off / onto /play.
   if (role === undefined) role = payloadRole || null;
@@ -629,7 +629,7 @@ app.get('/api/me/role', async (req, res) => {
   const _wcState = await getWebControlState().catch(() => null);
   const webControl = isServerOwner || isDeveloper || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
   if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
-  // Community member (in the guild — and holding the member role when one is
+  // Community member (in the guild - and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(discordId);
   if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
@@ -698,7 +698,7 @@ function isValidTimezone(tz) {
 
 app.get('/api/me/preferences', async (req, res) => {
   // Dashboard JWT identity (the proxy forwards our JWT, not the Discord
-  // token) — same fix as appeals.
+  // token) - same fix as appeals.
   const discordId = getJwtDiscordId(req);
   if (!discordId) return res.status(401).json({ error: 'No token' });
   const role = await getUserRole(discordId);
@@ -749,7 +749,7 @@ app.post('/api/auth/exchange', rateLimit('auth', 60000, 30), async (req, res) =>
     let role = await getUserRole(me.id);
     if (!role && (await getIsMember(me.id))) role = 'member';
     // Signed-in Discord users with no role/member status (e.g. banned
-    // users filing an appeal at /appeals) still get a token — every
+    // users filing an appeal at /appeals) still get a token - every
     // endpoint re-checks role/membership, so this only enables identity.
     const token = require('jsonwebtoken').sign({ sub: me.id, role }, process.env.JWT_SECRET, { expiresIn: '3d' });
     res.json({ token, role, discordId: me.id });
@@ -768,7 +768,7 @@ app.post('/api/auth/refresh', rateLimit('refresh', 60000, 60), async (req, res) 
   catch { return res.status(401).json({ error: 'Invalid token' }); }
   if (!payload?.sub || payload.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
   const nowSec = Math.floor(Date.now() / 1000);
-  if (!payload.iat || nowSec - payload.iat > 30 * 86400) return res.status(401).json({ error: 'Session expired — sign in again' });
+  if (!payload.iat || nowSec - payload.iat > 30 * 86400) return res.status(401).json({ error: 'Session expired - sign in again' });
   let role = await getUserRole(payload.sub);
   if (!role && (await getIsMember(payload.sub))) role = 'member';
   const token = require('jsonwebtoken').sign({ sub: payload.sub, role }, process.env.JWT_SECRET, { expiresIn: '3d' });
@@ -826,7 +826,7 @@ app.get('/api/stats/dashboard', requireRole(STAFF_ROLES), async (req, res) => {
 });
 
 // ─── SHIFTS ───
-// Duplicate open shifts are the classic “stuck on duty” bug: bot + web
+// Duplicate open shifts are the classic "stuck on duty" bug: bot + web
 // starts (or a bot start while a web shift was open) can leave TWO active
 // documents for one user. Ending/force-ending only one then leaves the
 // other live, so the panels keep showing ON DUTY forever. Rule everywhere
@@ -842,15 +842,15 @@ function finalizeShiftDoc(shift, now, extra = {}) {
   return shift;
 }
 // Empty-schema models (strict:false, no defined paths) do NOT track
-// direct-assignment changes — `doc.status = 'x'; doc.save()` silently
+// direct-assignment changes - `doc.status = 'x'; doc.save()` silently
 // persists NOTHING. This was the stuck-shift bug (and silently broke
 // LOA force-end, BOLO approval, ad review, ticket close, suggestion
-// votes…). Always persist via updateOne $set with persistFields().
+// votes...). Always persist via updateOne $set with persistFields().
 async function persistFields(model, doc, fields) {
   try {
     await model.updateOne({ _id: doc._id }, { $set: fields });
   } catch (e) {
-    // Dashboard edits previously vanished silently on DB hiccups — log it
+    // Dashboard edits previously vanished silently on DB hiccups - log it
     // (and still surface the failure to the caller).
     console.warn(`[persist] ${model.modelName} ${doc._id} update failed: ${e.message}`);
     throw e;
@@ -862,8 +862,8 @@ async function getOpenShifts(discordId) {
   // Match BOTH id field spellings (some older/bot-created docs carry the
   // user in `userId`, not `discordId`) and tolerate a missing guildId on
   // legacy docs. A strict guildId+discordId query misses those docs
-  // entirely — they still show in the guild-wide On Duty list, but End
-  // can never find them, which is exactly the “stuck on duty” symptom.
+  // entirely - they still show in the guild-wide On Duty list, but End
+  // can never find them, which is exactly the "stuck on duty" symptom.
   const id = String(discordId);
   return Shift.find({
     status: { $in: ['active', 'break'] },
@@ -943,7 +943,7 @@ app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) =
   if (!shift) return res.status(400).json({ error: 'Not on break' });
   await endOpenShiftDocs(req.userId, { keepId: shift._id }).catch(() => null);
   if (!shift.discordId) shift.discordId = req.userId;
-  // breakStartedAt can be missing on shifts created by the bot — guard it.
+  // breakStartedAt can be missing on shifts created by the bot - guard it.
   shift.totalBreakMs = (shift.totalBreakMs || 0) + (shift.breakStartedAt ? (Date.now() - new Date(shift.breakStartedAt).getTime()) : 0);
   await persistFields(Shift, shift, { totalBreakMs: shift.totalBreakMs || 0, breakStartedAt: null, status: 'active' });
   try {
@@ -955,8 +955,8 @@ app.post('/api/staff/shift/resume', requireRole(STAFF_ROLES), async (req, res) =
 });
 
 app.post('/api/staff/shift/end', requireRole(STAFF_ROLES), async (req, res) => {
-  // End ALL of this user's open shifts (duplicates included) — ending
-  // just the newest one is what left people stuck “on duty” forever.
+  // End ALL of this user's open shifts (duplicates included) - ending
+  // just the newest one is what left people stuck "on duty" forever.
   try {
   const { ended } = await endOpenShiftDocs(req.userId, {});
   if (!ended.length) return res.status(400).json({ error: 'No active shift' });
@@ -1020,8 +1020,8 @@ function checkReasonQuality(reason) {
   const t = (reason || '').trim();
   const n = t.toLowerCase().replace(/[.,!?;:'"]+$/g, '').trim();
   const words = t.split(/\s+/).filter(Boolean).length;
-  if (VAGUE.has(n)) return `"${t}" isn't specific enough — give a bit more detail.`;
-  if (t.length < 20 || words < 4) return `Your reason is too short (${words} word${words === 1 ? '' : 's'}) — please explain a bit further.`;
+  if (VAGUE.has(n)) return `"${t}" isn't specific enough - give a bit more detail.`;
+  if (t.length < 20 || words < 4) return `Your reason is too short (${words} word${words === 1 ? '' : 's'}) - please explain a bit further.`;
   return null;
 }
 
@@ -1133,7 +1133,7 @@ async function updateLoaRequestMessage(loa) {
     components: [
       { type: 10, content: `### <:clock_var_2:1515840425628270653> Leave of Absence Request` },
       { type: 10, content: `> **Staff Member:** <@${loa.discordId}>\n> **Duration:** ${loa.days} day${loa.days === 1 ? '' : 's'}\n> **Starts:** ${fmt(loa.startsAt)}\n> **Ends:** ${fmt(loa.endsAt)}\n> **Reason:** ${loa.reason}` },
-      { type: 10, content: `-# **${label}** by <@${loa.reviewerId}>${suffix ? ` — ${suffix}` : ''}` },
+      { type: 10, content: `-# **${label}** by <@${loa.reviewerId}>${suffix ? ` - ${suffix}` : ''}` },
     ],
   };
   const body = { components: [container], allowed_mentions: { parse: [] } };
@@ -1146,7 +1146,7 @@ async function updateLoaRequestMessage(loa) {
         console.error('LOA message update failed:', e.message);
         return false;
       }
-      // Request message was deleted in Discord — fall through and
+      // Request message was deleted in Discord - fall through and
       // re-post a fresh resolved copy so the decision still lands and
       // approve/deny can never be blocked by a missing message.
     }
@@ -1187,7 +1187,7 @@ app.post('/api/management/loa/:id/approve', requireRole(MGMT_ROLES), async (req,
     // web list actually clears and no zombie requests linger.
     const dupes = await LeaveOfAbsence.updateMany(
       { guildId: GUILD_ID, discordId: loa.discordId, status: 'pending', _id: { $ne: loa._id } },
-      { $set: { status: 'cancelled', reviewerId: req.userId, reviewedAt: new Date(), denyReason: 'Duplicate LOA request — superseded by a reviewed LOA for this staff member.' } },
+      { $set: { status: 'cancelled', reviewerId: req.userId, reviewedAt: new Date(), denyReason: 'Duplicate LOA request - superseded by a reviewed LOA for this staff member.' } },
     ).catch(() => null);
     return res.json({ success: true, loa, requestMessageUpdated, clearedDuplicates: dupes?.modifiedCount || 0 });
   } catch (err) {
@@ -1217,7 +1217,7 @@ app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, re
     await writeAudit(req.userId, 'loa.deny', 'loa', loa._id.toString(), { staffId: loa.discordId, denyReason: loa.denyReason });
     const dupes = await LeaveOfAbsence.updateMany(
       { guildId: GUILD_ID, discordId: loa.discordId, status: 'pending', _id: { $ne: loa._id } },
-      { $set: { status: 'cancelled', reviewerId: req.userId, reviewedAt: new Date(), denyReason: 'Duplicate LOA request — superseded by a reviewed LOA for this staff member.' } },
+      { $set: { status: 'cancelled', reviewerId: req.userId, reviewedAt: new Date(), denyReason: 'Duplicate LOA request - superseded by a reviewed LOA for this staff member.' } },
     ).catch(() => null);
     return res.json({ success: true, loa, requestMessageUpdated, clearedDuplicates: dupes?.modifiedCount || 0 });
   } catch (err) {
@@ -1227,7 +1227,7 @@ app.post('/api/management/loa/:id/deny', requireRole(MGMT_ROLES), async (req, re
 });
 
 // Force-end an ACTIVE approved LOA (management override). Mirrors the
-// bot's endEarly semantics — endsAt pulled to now, LOA role removed —
+// bot's endEarly semantics - endsAt pulled to now, LOA role removed -
 // plus a reasoned DM and the Discord request message switched to
 // "Force Ended". The role is removed here, so the bot's expiry sweep
 // finds nothing to do afterwards (no duplicate welcome-back DM).
@@ -1264,7 +1264,7 @@ app.post('/api/staff/loa/:id/end', requireRole(STAFF_ROLES), async (req, res) =>
     await removeRole(loa.discordId, ROLES.LOA, 'LOA ended early by staff via Dashboard').catch(() => null);
     let requestMessageUpdated = false;
     try { requestMessageUpdated = await updateLoaRequestMessage(loa); } catch (e) { console.error('LOA early-return message update failed:', e.message); }
-    await sendDM(loa.discordId, { components: [C.container(C.text(`# <:clock_var_2:1515840425628270653> LOA Ended Early\nYou've ended your Leave of Absence early — welcome back.\n\n> **Was due to end:** ${fmtDiscordTs(originalEndsAt)}\n\nQuota tracking resumes as normal.`))] }).catch(() => null);
+    await sendDM(loa.discordId, { components: [C.container(C.text(`# <:clock_var_2:1515840425628270653> LOA Ended Early\nYou've ended your Leave of Absence early - welcome back.\n\n> **Was due to end:** ${fmtDiscordTs(originalEndsAt)}\n\nQuota tracking resumes as normal.`))] }).catch(() => null);
     await writeAudit(req.userId, 'loa.early_return', 'loa', loa._id.toString(), {});
     res.json({ success: true, loa, requestMessageUpdated });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1322,7 +1322,7 @@ app.post('/api/management/bolo/:id/approve', requireRole(BAN_ROLES), async (req,
 });
 
 // Find the Discord BOLO review card for this case (stored id first;
-// fall back to scanning recent channel history for the case ID — covers
+// fall back to scanning recent channel history for the case ID - covers
 // BOLOs created by the bot, which don't store the message id).
 async function resolveBoloReviewMessage(doc) {
   if (doc.boloReviewChannelId && doc.boloReviewMessageId) {
@@ -1376,7 +1376,7 @@ app.patch('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res) 
     if (existing.status === 'voided') return res.status(400).json({ error: 'This punishment was voided and cannot be edited' });
     const updates = { updatedBy: req.userId, updatedAt: new Date() };
     if (typeof reason === 'string' && reason.trim()) updates.reason = reason.trim();
-    // Only allow status changes to known states — editing a reason must never
+    // Only allow status changes to known states - editing a reason must never
     // silently flip a pending BOLO to active (the old code $set `status`
     // straight from the body, and the dashboard sent status:'active').
     const ALLOWED_STATUS = ['active', 'pending', 'approved', 'denied', 'processing'];
@@ -1405,7 +1405,7 @@ app.delete('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res)
       { new: true }
     );
     if (!doc) return res.status(404).json({ error: 'Punishment not found' });
-    // Voiding an active ban must also unban the player in ER:LC —
+    // Voiding an active ban must also unban the player in ER:LC -
     // otherwise the record says voided but they're still banned in-game.
     // Skipped when another active ban for the same player remains.
     let unbanned = false, unbanError = null, otherActiveBan = false;
@@ -1470,7 +1470,7 @@ app.post('/api/erlc/player-action', requireRole(STAFF_ROLES), async (req, res) =
     if (!['teleport', 'kill', 'jail'].includes(action)) return res.status(400).json({ error: 'Unknown action.' });
     if (!/^[A-Za-z0-9_.\- ]{1,32}$/.test(rawName)) return res.status(400).json({ error: 'Invalid player name.' });
     const last = playerActionCooldown.get(req.userId) || 0;
-    if (Date.now() - last < 3000) return res.status(429).json({ error: 'Slow down — wait a moment between quick actions.' });
+    if (Date.now() - last < 3000) return res.status(429).json({ error: 'Slow down - wait a moment between quick actions.' });
     playerActionCooldown.set(req.userId, Date.now());
     const status = await fetchErlcStatus().catch(() => null);
     const inGame = (status?.playerList || []).some((p) => {
@@ -1482,8 +1482,8 @@ app.post('/api/erlc/player-action', requireRole(STAFF_ROLES), async (req, res) =
     const robloxUsername = resolved?.name || rawName;
     const robloxId = resolved?.id || null;
     // ER:LC docs: :kill [Player] / :jail [Player] take one player, but
-    // :tp takes TWO — :tp [Player1] [Player2] teleports Player1 to
-    // Player2. “Teleport to them” therefore moves the clicking staff
+    // :tp takes TWO - :tp [Player1] [Player2] teleports Player1 to
+    // Player2. "Teleport to them" therefore moves the clicking staff
     // member's own character (their linked Roblox name) to the target.
     let commandText;
     if (action === 'teleport') {
@@ -1520,7 +1520,7 @@ app.get('/api/admin/session/status', requireRole(STAFF_ROLES), async (req, res) 
   }
 });
 
-// Live player list (used by the Moderation page — this route didn't exist,
+// Live player list (used by the Moderation page - this route didn't exist,
 // so that page always showed "No players found")
 app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
   try {
@@ -1603,7 +1603,7 @@ function localHourInTz(date, tz) {
 }
 function localTimeInTz(date, tz) {
   try { return new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date); }
-  catch { return '—'; }
+  catch { return '-'; }
 }
 function withinActiveWindow(hour, start, end) {
   if (hour === null) return false;
@@ -1735,7 +1735,7 @@ app.post('/api/management/shifts/:id/force-end', requireRole(MGMT_ROLES), async 
   const shift = await Shift.findById(req.params.id);
   if (!shift || !['active', 'break'].includes(shift.status)) return res.status(404).json({ error: 'Shift not found or ended' });
   // Force-ending also ends every sibling duplicate open shift for this
-  // user — otherwise the leftover duplicate keeps them “on duty”.
+  // user - otherwise the leftover duplicate keeps them "on duty".
   const _reason = req.body.reason || 'Force ended via Dashboard';
   const { ended: _siblings } = await endOpenShiftDocs(shift.discordId || shift.userId, { keepId: shift._id, extra: { source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: _reason } }).catch(() => ({ ended: [] }));
   finalizeShiftDoc(shift, new Date(), { source: 'admin_force_end', adjustedBy: req.userId, adjustedReason: _reason });
@@ -2003,7 +2003,7 @@ async function performRestLockdown(action) {
   if (action === 'lock') {
     for (const ch of channels) {
       const overwrites = (ch.permission_overwrites || []).map(o => ({ id: o.id, type: o.type, allow: String(o.allow), deny: String(o.deny) }));
-      // $setOnInsert: NEVER overwrite an existing snapshot — it holds the
+      // $setOnInsert: NEVER overwrite an existing snapshot - it holds the
       // channel's original pre-lock permissions. (The old $set upsert meant
       // re-locking with a leftover snapshot destroyed that channel's one
       // true backup, replacing it with the already-locked state.)
@@ -2019,7 +2019,7 @@ async function performRestLockdown(action) {
     return modified;
   }
   // Unlock: ONLY channels with a snapshot are touched (restored + cleaned
-  // up). Channels without a snapshot were never locked by lockdown — the
+  // up). Channels without a snapshot were never locked by lockdown - the
   // old code deleted their @everyone overwrite, destroying legitimate
   // manual permissions. Snapshots for channels that no longer exist are
   // simply discarded.
@@ -2139,7 +2139,7 @@ app.post('/api/admin/discord/announce', requireRole(['ownership']), async (req, 
         C.text(body.slice(0, 3900)),
         C.separator(),
         C.section(
-          C.text(isSite ? '**AKSRP Web Dashboard**\nSign in with Discord — shifts, tickets, infractions, appeals & staff tools.' : '**Open link**\nExternal link from the dashboard announcement.'),
+          C.text(isSite ? '**AKSRP Web Dashboard**\nSign in with Discord - shifts, tickets, infractions, appeals & staff tools.' : '**Open link**\nExternal link from the dashboard announcement.'),
           C.button({ label: isSite ? 'Open Dashboard' : 'Open Link', style: C.BTN_STYLE.LINK, url }),
         ),
       );
@@ -2253,8 +2253,8 @@ function buildV2Message(nodes, content) {
   if (String(content || '').trim()) components.push({ type: 10, content: text(content) });
   for (const n of (Array.isArray(nodes) ? nodes : []).slice(0, 40)) { const built = node(n, false); if (built) components.push(built); }
   const countAll = (o) => { let c = 0; if (Array.isArray(o)) o.forEach((x) => { c += countAll(x); }); else if (o && typeof o === 'object') { if ([1, 2, 3, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 17].includes(o.type)) c++; Object.values(o).forEach((v) => { c += countAll(v); }); } return c; };
-  if (countAll(components) > 40) throw new Error('Too many components — Discord allows 40 per message, counting nested ones. Remove some inside containers/sections.');
-  if (total > 4000) throw new Error('Text is too long — Discord allows 4000 characters across all text displays in a V2 message.');
+  if (countAll(components) > 40) throw new Error('Too many components - Discord allows 40 per message, counting nested ones. Remove some inside containers/sections.');
+  if (total > 4000) throw new Error('Text is too long - Discord allows 4000 characters across all text displays in a V2 message.');
   if (!components.length) throw new Error('Add at least one component with content first.');
   return { flags: 32768, components, allowed_mentions: { parse: [] } };
 }
@@ -2335,11 +2335,11 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
     const embeds = rawList.slice(0, 10).map((r) => buildOneEmbed(r || {})).filter((e) => Object.keys(e).length);
     const embed = embeds[0] || {};
     const totalChars = content.length + embeds.reduce((a, e) => a + (e.title?.length || 0) + (e.description?.length || 0) + (e.author?.name?.length || 0) + (e.footer?.text?.length || 0) + (e.fields || []).reduce((x, f) => x + f.name.length + f.value.length, 0), 0);
-    if (totalChars > 6000) return res.status(400).json({ error: 'Embeds are too large — Discord allows 6000 characters total (including message content).' });
+    if (totalChars > 6000) return res.status(400).json({ error: 'Embeds are too large - Discord allows 6000 characters total (including message content).' });
     if (!embeds.length && !content && !(Array.isArray(req.body?.components) && req.body.components.length)) return res.status(400).json({ error: 'Add some embed content first.' });
     const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
-    if (!ch) return res.status(404).json({ error: 'Channel not found — the bot may not have access to it. Check the bot role can view + send messages there.' });
-    if (![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel type cannot receive embeds — pick a text or announcement channel.' });
+    if (!ch) return res.status(404).json({ error: 'Channel not found - the bot may not have access to it. Check the bot role can view + send messages there.' });
+    if (![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel type cannot receive embeds - pick a text or announcement channel.' });
     const isV2 = String(req.body?.format || 'v2') !== 'embed';
     let sent;
     try {
@@ -2396,7 +2396,7 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
 app.get('/api/admin/discord/channels', requireRole(['ownership']), async (req, res) => {
   try {
     const channels = await discordRest('GET', `/guilds/${GUILD_ID}/channels`);
-    // Text (0) + Announcement (5) channels — announcement channels must
+    // Text (0) + Announcement (5) channels - announcement channels must
     // show in pickers too, they accept bot posts like text channels.
     const list = (Array.isArray(channels) ? channels : []).filter(c => [0, 5].includes(c.type)).map(c => ({ id: c.id, name: c.name, parentId: c.parent_id, type: c.type })).sort((a, b) => a.name.localeCompare(b.name));
     res.json({ channels: list });
@@ -2460,7 +2460,7 @@ app.get('/api/admin/marketplace/ads', requireRole(['ownership']), async (req, re
 // Asset button (mp_claim_gift_<guild>_<tier>). On claim the bot creates
 // an 'awaiting_dm' MarketplaceAd (Roblox ID from their Verification) and
 // the member submits the advertisement text / giveaway prize themselves
-// via the DM modal — staff never write or queue the ad for them. Their
+// via the DM modal - staff never write or queue the ad for them. Their
 // submission lands in Pending Review above like any bot submission.
 app.post('/api/admin/marketplace/grant-ad', requireRole(['ownership']), async (req, res) => {
   try {
@@ -2474,7 +2474,7 @@ app.post('/api/admin/marketplace/grant-ad', requireRole(['ownership']), async (r
       C.actionRow(C.button({ customId: `mp_claim_gift_${GUILD_ID}_${String(gamepassId)}`, label: 'Claim Asset', style: C.BTN_STYLE.SUCCESS })),
     );
     const sent = await sendDM(String(discordId), { components: [container] }).catch(() => null);
-    if (!sent?.id) return res.status(502).json({ error: 'Could not DM the user (their DMs may be closed). Nothing was granted — ask them to open their DMs and try again.' });
+    if (!sent?.id) return res.status(502).json({ error: 'Could not DM the user (their DMs may be closed). Nothing was granted - ask them to open their DMs and try again.' });
     await writeAudit(req.userId, 'marketplace.ad_grant_dm', 'marketplace', String(discordId), { gamepassId: String(gamepassId), reason: reason || null });
     res.json({ success: true, dmSent: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -2516,7 +2516,7 @@ app.patch('/api/admin/marketplace/ads/:id', requireRole(['ownership']), async (r
         await editChannelMessage(MP_AD_LOG_CHANNEL, ad.logMessageId, { components: [C.container(C.text(body))] }).catch(() => null);
       }
       const dm = approved
-        ? `# <a:checkmark:1482036290022015014> Advertisement Approved\nYour ${tierName} advertisement was approved and added to the posting queue — it will post to the marketplace channel in turn.`
+        ? `# <a:checkmark:1482036290022015014> Advertisement Approved\nYour ${tierName} advertisement was approved and added to the posting queue - it will post to the marketplace channel in turn.`
         : `# <a:xmark:1482372774684000306> Advertisement Denied\nYour ${tierName} advertisement was denied by staff.\n\n> **Reason:** ${fields.denyReason}\n\nYou can edit your ad and resubmit it.`;
       await sendDM(ad.userId, { components: [C.container(C.text(dm))] }).catch(() => null);
     }
@@ -2556,7 +2556,7 @@ app.post('/api/admin/marketplace/grant-role', requireRole(['ownership']), async 
       C.actionRow(C.button({ customId: `mp_claim_gift_${GUILD_ID}_${String(gamepassId)}`, label: 'Claim Asset', style: C.BTN_STYLE.SUCCESS })),
     );
     const sent = await sendDM(String(discordId), { components: [container] }).catch(() => null);
-    if (!sent?.id) return res.status(502).json({ error: 'Could not DM the user (their DMs may be closed). Nothing was granted — ask them to open their DMs and try again.' });
+    if (!sent?.id) return res.status(502).json({ error: 'Could not DM the user (their DMs may be closed). Nothing was granted - ask them to open their DMs and try again.' });
     await writeAudit(req.userId, 'marketplace.role_grant_dm', 'marketplace', String(discordId), { gamepassId: String(gamepassId), roleId: tier.roleId, reason: reason || null });
     res.json({ success: true, dmSent: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -2578,7 +2578,7 @@ app.post('/api/admin/marketplace/revoke-role', requireRole(['ownership']), async
         await PremiumVC.deleteOne({ _id: vc._id }).catch(() => null);
       }
     }
-    // V2 container DM — same card style as every other dashboard DM
+    // V2 container DM - same card style as every other dashboard DM
     try {
       const dm = await discordRest('POST', '/users/@me/channels', { recipient_id: String(discordId) });
       if (dm?.id) await discordRest('POST', `/channels/${dm.id}/messages`, { components: [C.container(C.text(`<a:xmark:1482372774684000306> **Your ${tier.name} role has been revoked.**\n> **Reason:** ${reason || 'Revoked by the staff team'}`))], flags: C.FLAGS_COMPONENTS_V2 });
@@ -2786,14 +2786,14 @@ app.get('/api/admin/analytics', requireRole(['ownership']), async (req, res) => 
 
 // ─── APPEALS + DISCORD STAFF + PARTNERSHIPS ─────────────────────────────────
 // Appeals: anyone signed in with Discord can file one at /appeals (banned
-// users included — that's the point). Submissions post into the appeal-logs
+// users included - that's the point). Submissions post into the appeal-logs
 // channel and land in the Appeal collection for review on /discord-staff.
 // That page needs the Administration tier OR the Discord Staff role
 // (1459609014865236030); only Ownership + the three reviewer roles below
 // can approve/deny. Approving a ban appeal unbans the user; approving a
 // ticket-blacklist appeal removes the blacklist entry.
 const APPEAL_LOG_CHANNEL_ID = '1525513570219987095';
-const USER_REPORTS_CHANNEL_ID = process.env.USER_REPORTS_CHANNEL_ID || '1581276393038291007'; // Discord user reports (appeal type 'other') — NOT the appeals log
+const USER_REPORTS_CHANNEL_ID = process.env.USER_REPORTS_CHANNEL_ID || '1581276393038291007'; // Discord user reports (appeal type 'other') - NOT the appeals log
 const DISCORD_STAFF_ROLE_ID = '1459609014865236030';
 const APPEAL_REVIEWER_ROLE_IDS = ['1482018691439923374', '1482018254158565416', '1482018777347395766'];
 // Discord Staff rank ladder (highest → lowest). Only these ranks may be
@@ -2831,7 +2831,7 @@ async function getMemberRoleIds(discordId) {
     }
     if (r.status === 404) { memberRolesCache.set(discordId, { roles: [], at: Date.now() }); return []; }
   } catch {}
-  // Transient failure (429/blip): never cache the empty result — serve stale.
+  // Transient failure (429/blip): never cache the empty result - serve stale.
   return hit ? hit.roles : [];
 }
 function discordStaffTierFlags(roles, userId) {
@@ -2865,7 +2865,7 @@ function sitePageUrl(path) {
   const origin = process.env.FRONTEND_ORIGIN || '';
   return /^https?:\/\//.test(origin) ? `${origin.replace(/\/+$/, '')}${path}` : null;
 }
-// Appeals identity: the dashboard JWT (sub = Discord ID) — NOT the Discord
+// Appeals identity: the dashboard JWT (sub = Discord ID) - NOT the Discord
 // OAuth token. Signed-in users who are no longer in the guild (banned) can
 // still file, because identity only needs a valid Discord login + our JWT.
 function getJwtDiscordId(req) {
@@ -2944,7 +2944,7 @@ function appealContainer(appeal) {
     lines.push('', `**Reviewed by:** <@${appeal.reviewedBy}>`);
     if (appeal.reviewNote) lines.push(`**Review note:** ${appeal.reviewNote}`);
   } else {
-    lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may ${isReport ? 'action this report — you pick Warn, Timeout, Kick or Ban — or dismiss it' : 'approve or deny this appeal'} — or review it on the Discord Staff page.`);
+    lines.push('', `Only ${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')} may ${isReport ? 'action this report - you pick Warn, Timeout, Kick or Ban - or dismiss it' : 'approve or deny this appeal'} - or review it on the Discord Staff page.`);
   }
   const parts = [C.text(lines.join('\n').slice(0, 3900))];
   const appealEvidence = [...new Set((Array.isArray(appeal.evidenceUrls) ? appeal.evidenceUrls : []).filter((u) => /^https:\/\//i.test(String(u || ''))))].slice(0, 5);
@@ -2981,7 +2981,7 @@ async function appealEligibility(discordId, type, robloxUsername) {
       }).lean().catch(() => null);
       if (erlcBan) return { ok: true };
     }
-    return { ok: false, error: "We couldn't find an active ban for your account, so a ban appeal isn't available. If you need help with a ban, open a support ticket in the Discord — or use 'Report a Discord user' below if someone broke the rules." };
+    return { ok: false, error: "We couldn't find an active ban for your account, so a ban appeal isn't available. If you need help with a ban, open a support ticket in the Discord - or use 'Report a Discord user' below if someone broke the rules." };
   }
   if (type === 'erlc_ban') {
     const name = String(robloxUsername || '').trim();
@@ -3003,7 +3003,7 @@ async function appealEligibility(discordId, type, robloxUsername) {
 
 // What the appeals form shows the appellant about themselves before they
 // submit: their Discord identity + the mod case we have on record. Works
-// for banned users (not in the guild) — identity comes from the JWT +
+// for banned users (not in the guild) - identity comes from the JWT +
 // bot-token user lookup, case from the shared ModCase collection.
 app.get('/api/appeals/context', async (req, res) => {
   try {
@@ -3043,7 +3043,7 @@ app.post('/api/appeals', rateLimit('appeal', 600000, 10, (req) => `${req.ip}|${S
     if (why.length < 10) return res.status(400).json({ error: type === 'other' ? 'Please describe what happened (at least 10 characters).' : 'Please tell us why you were banned (at least 10 characters).' });
     if (why.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
     if (type !== 'other' && wouldDo.length < 10) return res.status(400).json({ error: 'Please tell us what you would do if somebody else did the same (at least 10 characters).' });
-    if (type === 'other' && String(reportedUser || '').trim().length < 2) return res.status(400).json({ error: 'Please tell us who you are reporting — their Discord username or user ID.' });
+    if (type === 'other' && String(reportedUser || '').trim().length < 2) return res.status(400).json({ error: 'Please tell us who you are reporting - their Discord username or user ID.' });
     if (wouldDo.length > 2000) return res.status(400).json({ error: 'Your answer is too long (max 2000 characters).' });
     const when = String(bannedWhen || '').trim().slice(0, 100) || null;
     const extra = String(statement || '').trim().slice(0, 4000);
@@ -3053,13 +3053,13 @@ app.post('/api/appeals', rateLimit('appeal', 600000, 10, (req) => `${req.ip}|${S
 
     // One pending appeal at a time + a short cooldown after a denial, so
     // the queue can't be spammed. Approved users unbanned can re-offend
-    // later — only a *pending* one blocks, plus 7 days after a denial.
+    // later - only a *pending* one blocks, plus 7 days after a denial.
     // Reports ('other') get their own pending slot and don't trigger the
-    // 7-day appeal cooldown (and vice versa) — reporting a user shouldn't
+    // 7-day appeal cooldown (and vice versa) - reporting a user shouldn't
     // block a real ban appeal, and a denied appeal shouldn't block a report.
     const isReport = type === 'other';
     const pending = await Appeal.findOne({ discordId, status: 'pending', type: isReport ? 'other' : { $ne: 'other' } }).lean().catch(() => null);
-    if (pending) return res.status(409).json({ error: isReport ? 'You already have a user report pending review. Discord Staff will DM you the outcome — please wait for that decision before filing another.' : 'You already have an appeal pending review. Discord Staff will DM you the outcome — please wait for that decision before filing again.' });
+    if (pending) return res.status(409).json({ error: isReport ? 'You already have a user report pending review. Discord Staff will DM you the outcome - please wait for that decision before filing another.' : 'You already have an appeal pending review. Discord Staff will DM you the outcome - please wait for that decision before filing again.' });
     const lastDenied = isReport ? null : await Appeal.findOne({ discordId, status: 'denied', type: { $ne: 'other' } }).sort({ reviewedAt: -1, createdAt: -1 }).lean().catch(() => null);
     if (lastDenied) {
       const decidedAt = new Date(lastDenied.reviewedAt || lastDenied.createdAt).getTime();
@@ -3127,14 +3127,14 @@ app.get('/api/appeals/mine', async (req, res) => {
 // works), otherwise falls back to a built-in FAQ matcher. If it still
 // can't help, it redirects the user to a human support ticket.
 const SUPPORT_KB = [
-  { keys: ['sign in', 'login', 'log in', 'discord login', 'cant login', "can't login", 'sign-in'], answer: "To sign in, use the \"Sign in with Discord\" button. Make sure:\n1) You're signing in with the Discord account you use for the server.\n2) Popup/redirect blockers are off for this site.\n3) You accept the Discord authorization screen.\nAfter login, staff roles are detected automatically — if you still land on the wrong page, tell support which page you see." },
-  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page — while signed in it's in the left sidebar under Community → Appeals & User Reports (path: /appeals on this dashboard). You don't need to be in the Discord anymore, just sign in with Discord. The form types are exactly: Ban appeal, ER:LC ban appeal, Ticket blacklist appeal, and Report a Discord user (use that to report a Discord user — it goes to the Discord Staff team for review). Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time (reports have their own slot), and 7 days between a denied appeal and the next one." },
-  { keys: ['banned', 'ban appeal status', 'my appeal', 'pending appeal'], answer: "Your appeal status is shown under \"Your appeals\" on the Appeals page, and you'll get a DM when Discord Staff reviews it. Reviews can take a few days — please don't file duplicates, it slows things down." },
-  { keys: ['play', 'join', 'server status', 'session', 'timezone'], answer: "The Play page (in the sidebar, for server members) shows live ER:LC server status and a Quick Join link. Session times are calculated from member timezones — set yours in Personal Settings (gear icon) so we schedule sessions at good times." },
+  { keys: ['sign in', 'login', 'log in', 'discord login', 'cant login', "can't login", 'sign-in'], answer: "To sign in, use the \"Sign in with Discord\" button. Make sure:\n1) You're signing in with the Discord account you use for the server.\n2) Popup/redirect blockers are off for this site.\n3) You accept the Discord authorization screen.\nAfter login, staff roles are detected automatically - if you still land on the wrong page, tell support which page you see." },
+  { keys: ['appeal', 'banned appeal', 'unban', 'submit appeal'], answer: "You can appeal from the Appeals page - while signed in it's in the left sidebar under Community → Appeals & User Reports (path: /appeals on this dashboard). You don't need to be in the Discord anymore, just sign in with Discord. The form types are exactly: Ban appeal, ER:LC ban appeal, Ticket blacklist appeal, and Report a Discord user (use that to report a Discord user - it goes to the Discord Staff team for review). Ban appeals: if approved, you're unbanned automatically and DM'd. One pending appeal at a time (reports have their own slot), and 7 days between a denied appeal and the next one." },
+  { keys: ['banned', 'ban appeal status', 'my appeal', 'pending appeal'], answer: "Your appeal status is shown under \"Your appeals\" on the Appeals page, and you'll get a DM when Discord Staff reviews it. Reviews can take a few days - please don't file duplicates, it slows things down." },
+  { keys: ['play', 'join', 'server status', 'session', 'timezone'], answer: "The Play page (in the sidebar, for server members) shows live ER:LC server status and a Quick Join link. Session times are calculated from member timezones - set yours in Personal Settings (gear icon) so we schedule sessions at good times." },
   { keys: ['afk'], answer: "Your default AFK reason is set in Personal Settings (gear icon next to your profile) under \"Default AFK reason\". /afk in Discord uses it when you don't type a reason." },
-  { keys: ['ticket', 'support ticket', 'modcall', 'blacklist'], answer: "Tickets are opened from the panels in Discord. If you're ticket-blacklisted, open an appeal on the Appeals page (type: Ticket blacklist appeal). General problems that aren't appeals: open a support ticket in Discord — if you're banned and can't, submit an \"Other\" appeal describing the issue." },
-  { keys: ['quota', 'shift', 'duty hours'], answer: "Shift quotas and your hours are visible to staff in Management → Quotas and on your Staff Panel. If your hours look wrong, ask in Management — quota exemptions and configs are managed in Administration → Quotas." },
-  { keys: ['page', 'see', 'access', 'permission', 'role', '404', 'blank', 'error', 'not working', 'broken'], answer: "Pages are role-gated: Play is for server members, Staff/Management/Administration need the matching Discord staff roles, and Discord Staff needs Administration or the Discord Staff role. If everything looks blank, hard-refresh (Ctrl+Shift+R) and sign in again. If a specific page errors, note the page name and tell support — a screenshot helps." },
+  { keys: ['ticket', 'support ticket', 'modcall', 'blacklist'], answer: "Tickets are opened from the panels in Discord. If you're ticket-blacklisted, open an appeal on the Appeals page (type: Ticket blacklist appeal). General problems that aren't appeals: open a support ticket in Discord - if you're banned and can't, submit an \"Other\" appeal describing the issue." },
+  { keys: ['quota', 'shift', 'duty hours'], answer: "Shift quotas and your hours are visible to staff in Management → Quotas and on your Staff Panel. If your hours look wrong, ask in Management - quota exemptions and configs are managed in Administration → Quotas." },
+  { keys: ['page', 'see', 'access', 'permission', 'role', '404', 'blank', 'error', 'not working', 'broken'], answer: "Pages are role-gated: Play is for server members, Staff/Management/Administration need the matching Discord staff roles, and Discord Staff needs Administration or the Discord Staff role. If everything looks blank, hard-refresh (Ctrl+Shift+R) and sign in again. If a specific page errors, note the page name and tell support - a screenshot helps." },
   { keys: ['partnership', 'marketplace', 'ad'], answer: "Marketplace ads are managed in Administration → Marketplace (Ownership). Partnerships you've posted via /partner are tracked in Administration → Partnerships, where you can jump straight to the ad message." },
 ];
 const chatRateMap = new Map();
@@ -3177,7 +3177,7 @@ async function aiChatAnswer(message, history, appealsUrl) {
     const appealsFact = appealsUrl ? `Official appeals link (use exactly this if you give a direct link): ${appealsUrl}` : 'No configured appeals URL is available right now; refer only to the in-dashboard Appeals page and do not invent a domain.';
     const system = [
       'You are the friendly help assistant for the AKSRP (Arkansas State Roleplay) Discord server website/dashboard. Answer ONLY basic questions about using this website: signing in with Discord, the Appeals page, the Play page (ER:LC server status/quick join), Personal Settings (timezone, default AFK reason), tickets, and general page access/roles. Keep answers short (2-5 sentences), steps numbered when helpful.',
-      'GROUNDING RULES (strict): Do not invent/guess URLs, domains, page names, sidebar/menu locations, button labels, form fields, appeal types, counts, times, or features. Only state facts listed below. Never output a full URL/domain unless it is the official appeals link listed below. If a detail is not listed, say you cannot verify that and direct the user to a human support ticket — or, if banned and unable to access Discord, to a "Report a Discord user" submission describing the problem.',
+      'GROUNDING RULES (strict): Do not invent/guess URLs, domains, page names, sidebar/menu locations, button labels, form fields, appeal types, counts, times, or features. Only state facts listed below. Never output a full URL/domain unless it is the official appeals link listed below. If a detail is not listed, say you cannot verify that and direct the user to a human support ticket - or, if banned and unable to access Discord, to a "Report a Discord user" submission describing the problem.',
       'FACTS YOU MAY USE:',
       `- Appeals are filed on this dashboard at the /appeals path. ${appealsFact}`,
       '- While signed in, Appeals is in the LEFT SIDEBAR under the Community section, labelled "Appeals & User Reports" (not a top navigation bar).',
@@ -3210,7 +3210,7 @@ app.post('/api/chat/support', rateLimit('chat', 60000, 30), async (req, res) => 
   try {
     const discordId = getJwtDiscordId(req);
     if (!discordId) return res.status(401).json({ error: 'Sign in first.' });
-    if (chatRateLimited(discordId)) return res.status(429).json({ error: 'You are sending messages too quickly — wait a moment and try again.' });
+    if (chatRateLimited(discordId)) return res.status(429).json({ error: 'You are sending messages too quickly - wait a moment and try again.' });
     const message = String(req.body?.message || '').trim().slice(0, 500);
     if (!message) return res.status(400).json({ error: 'Ask a question first.' });
     const appealsUrl = await officialAppealsLink().catch(() => sitePageUrl('/appeals') || 'https://appeal.gg/BgPTxgPsPd');
@@ -3220,7 +3220,7 @@ app.post('/api/chat/support', rateLimit('chat', 60000, 30), async (req, res) => 
     const kb = kbAnswer(message);
     if (kb) return res.json({ reply: kb, source: 'faq' });
     return res.json({
-      reply: "I couldn't figure that one out — sorry! A human can help:\n• In the Discord server: open a support ticket (ticket panels / #support).\n• Banned and can't get in? Submit an appeal on the Appeals page with type \"Other\" and describe the problem — Discord Staff will pick it up.\nPlease include a screenshot of the error/page if you can.",
+      reply: "I couldn't figure that one out - sorry! A human can help:\n• In the Discord server: open a support ticket (ticket panels / #support).\n• Banned and can't get in? Submit an appeal on the Appeals page with type \"Other\" and describe the problem - Discord Staff will pick it up.\nPlease include a screenshot of the error/page if you can.",
       source: 'support-redirect',
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -3272,7 +3272,7 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
     const status = String(req.body?.status || '');
     if (!['approved', 'denied'].includes(status)) return res.status(400).json({ error: 'Status must be approved or denied.' });
     // Approving a user report applies the chosen punishment (bot token +
-    // a real ModCase punishment log) — see effects below.
+    // a real ModCase punishment log) - see effects below.
     const reportPunishment = _peek?.type === 'other' && status === 'approved' ? String(req.body?.punishment || 'warn') : null;
     if (reportPunishment && !['warn', 'timeout', 'kick', 'ban'].includes(reportPunishment)) return res.status(400).json({ error: 'Punishment must be warn, timeout, kick or ban.' });
     const punishmentDurationMs = Math.min(Math.max(parseInt(req.body?.durationMs, 10) || 86400000, 60000), 28 * 24 * 60 * 60 * 1000);
@@ -3331,7 +3331,7 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
     if (status === 'approved' && appeal.type === 'other' && reportPunishment) {
       const targetId = await resolveReportedUserId(appeal.reportedUser).catch(() => null);
       if (!targetId) {
-        effects.push('reported user not found on Discord — punishment not applied');
+        effects.push('reported user not found on Discord - punishment not applied');
       } else {
         const pun = reportPunishment;
         const reason = `User report approved: ${String(appeal.whyBanned || '').trim().slice(0, 300) || 'No details provided'}`;
@@ -3351,7 +3351,7 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
           else if (pun === 'kick') { await discordRest('DELETE', `/guilds/${GUILD_ID}/members/${targetId}`); applied = true; }
           else if (pun === 'ban') { await discordRest('PUT', `/guilds/${GUILD_ID}/bans/${targetId}`, { delete_message_seconds: 0, reason: reason.slice(0, 500) }); applied = true; }
         } catch (e) { console.error('[Appeals] report punishment failed:', e.message); }
-        // Real punishment log — same ModCase shape the bot writes, so it
+        // Real punishment log - same ModCase shape the bot writes, so it
         // shows in mod history / Recent Discord Moderations everywhere.
         const caseId = `${{ warn: 'WARN', timeout: 'TIMEOUT', kick: 'KICK', ban: 'BAN' }[pun]}-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
         const caseDoc = await ModCase.create({ guildId: GUILD_ID, userId: targetId, caseId, moderatorId: req.userId, action: pun, reason, timestamp: new Date() }).catch((e) => { console.error('[Appeals] ModCase create failed:', e.message); return null; });
@@ -3382,7 +3382,7 @@ app.patch('/api/discord-staff/appeals/:id', requireDiscordStaff, async (req, res
         ? (status === 'approved' ? '### Report actioned' : '### Report dismissed')
         : (status === 'approved' ? '### Appeal approved' : '### Appeal denied'),
       isReport
-        ? (status === 'approved' ? 'Thanks for reporting — Discord Staff reviewed your report and took action.' : 'Discord Staff reviewed your report and closed it without action.')
+        ? (status === 'approved' ? 'Thanks for reporting - Discord Staff reviewed your report and took action.' : 'Discord Staff reviewed your report and closed it without action.')
         : (status === 'approved' ? 'Your appeal was approved by the Discord Staff team.' : 'Your appeal was reviewed and denied by the Discord Staff team.'),
       ...(effects.length ? [`Action taken: ${effects.join(', ')}.`] : []),
       ...(appeal.reviewNote ? [`Note from staff: ${appeal.reviewNote}`] : []),
@@ -3468,7 +3468,7 @@ app.get('/api/discord-staff/moderations', requireDiscordStaff, async (req, res) 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// Discord Staff: user lookup — one card with everything staff need before
+// Discord Staff: user lookup - one card with everything staff need before
 // deciding an appeal or acting: Discord account + membership/roles, bot
 // mod-case history, prior appeals, ticket-blacklist and active ER:LC ban.
 app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
@@ -3489,7 +3489,7 @@ app.get('/api/discord-staff/lookup', requireDiscordStaff, async (req, res) => {
       const rolesMap = await guildRolesMap().catch(() => new Map());
       roleNames = member.roles.map((id) => rolesMap.get(id)?.name).filter(Boolean);
     }
-    // Bot Verification docs are { discordId, robloxId, verifiedAt } only —
+    // Bot Verification docs are { discordId, robloxId, verifiedAt } only -
     // no guildId, no robloxUsername. Resolve the name from the ID instead.
     if (verification?.robloxId) await robloxNamesForIds([verification.robloxId]).catch(() => null);
     const linkedRobloxUsername = verification ? (_robloxNameCache.get(String(verification.robloxId)) || verification.robloxUsername || null) : null;
@@ -3558,7 +3558,7 @@ function dsInfractionContainer(doc, avatarUrl) {
   const evidence = [...new Set([infractionEvidenceRef(doc), ...(Array.isArray(doc.evidenceUrls) ? doc.evidenceUrls : [])].filter(Boolean))].slice(0, 5);
   if (!evidence.length) return base;
   // Discord Staff evidence files are stored on the dashboard only (data
-  // URLs) and must never be posted to Discord — only external http(s)
+  // URLs) and must never be posted to Discord - only external http(s)
   // proof links go into the log/DM media gallery.
   const webEvidence = evidence.filter((u) => /^https?:\/\//i.test(u));
   if (!webEvidence.length) return C.container(...base.components, C.separator(), C.text('-# Evidence is attached to this case on the dashboard (not posted to Discord).'));
@@ -3566,7 +3566,7 @@ function dsInfractionContainer(doc, avatarUrl) {
 }
 const dsCaseLabel = (n) => `DC-${n}`;
 async function nextDsInfractionCaseNumber() {
-  // Discord Staff cases use their OWN sequence (DC-1, DC-2, …), separate
+  // Discord Staff cases use their OWN sequence (DC-1, DC-2, ...), separate
   // from the guild-wide staff infraction counter. First run renumbers the
   // existing Discord Staff cases to a clean 1..N in creation order (they
   // previously shared the staff sequence) and seeds the DC counter at N.
@@ -3598,7 +3598,7 @@ async function dsRestoreStrippedRoles(doc) {
     return false;
   }
   for (const roleId of doc.savedRoleIds) {
-    await addRole(doc.userId, roleId, `Discord Staff ${doc.type} ended — Case ${dsCaseLabel(doc.caseNumber)}`).catch(() => {});
+    await addRole(doc.userId, roleId, `Discord Staff ${doc.type} ended - Case ${dsCaseLabel(doc.caseNumber)}`).catch(() => {});
   }
   return true;
 }
@@ -3852,7 +3852,7 @@ app.post('/api/discord-staff/promotions', requireDiscordStaff, requireDiscordSta
     let cooldownOverridden = false;
     if (last?.timestamp && (Date.now() - new Date(last.timestamp).getTime()) < 7 * 24 * 60 * 60 * 1000) {
       if (req.userRole === 'ownership') cooldownOverridden = true;
-      else return res.status(400).json({ error: 'This member was promoted less than 7 days ago — the promotion cooldown is still active. Ownership can override it.' });
+      else return res.status(400).json({ error: 'This member was promoted less than 7 days ago - the promotion cooldown is still active. Ownership can override it.' });
     }
     // Role swap first (abort if Discord rejects it), mirroring staff promotions.
     try { await addRole(String(discordId), newRank.id, `Promoted to ${newRank.name} via Dashboard`); }
@@ -3984,15 +3984,15 @@ app.post('/api/discord-staff/ban-requests/:caseId/decide', requireDiscordStaff, 
     const reason = String((req.body || {}).reason || '').trim().slice(0, 2000);
     if (!['approve', 'deny'].includes(decision)) return res.status(400).json({ error: 'Pick approve or deny.' });
     if (!reason) return res.status(400).json({ error: 'A final reason is required (same as the bot modal).' });
-    if (_banReqDeciding.has(caseId)) return res.status(409).json({ error: 'This ban request is already being decided — please wait.' });
+    if (_banReqDeciding.has(caseId)) return res.status(409).json({ error: 'This ban request is already being decided - please wait.' });
     _banReqDeciding.add(caseId);
     try {
       const doc = await ModCase.findOne({ caseId, action: 'ban-request' }).catch(() => null);
-      if (!doc) return res.status(404).json({ error: 'Ban request not found — it may have already been denied and removed.' });
+      if (!doc) return res.status(404).json({ error: 'Ban request not found - it may have already been denied and removed.' });
       const scan = await scanBanRequestMessages(true);
       const entry = scan.byCase.get(caseId);
       if (entry && entry.status !== 'pending') return res.status(409).json({ error: 'This ban request has already been decided.' });
-      if (!entry) return res.status(409).json({ error: 'Could not locate its Discord request message in the ban request channel — decide this one in Discord instead.' });
+      if (!entry) return res.status(409).json({ error: 'Could not locate its Discord request message in the ban request channel - decide this one in Discord instead.' });
       const userId = doc.userId;
       if (decision === 'approve') {
         const { appealUrl } = await banRequestConfig();
@@ -4001,7 +4001,7 @@ app.post('/api/discord-staff/ban-requests/:caseId/decide', requireDiscordStaff, 
           C.text(`# <:hazard:1516053028258451456> Notice of Server Ban\nYou have been banned from **${guildName}** following a formal incident review.\n\n* **<:folder:1509564562322751719> Reference Case ID:** \`${caseId}\`\n* **<:document:1515840428996562946> Reason:** ${reason}` + (appealUrl ? `\n\nIf you believe this administrative sanction was carried out incorrectly, click the button below to file an appeal.` : '')),
           ...(appealUrl ? [C.actionRow(C.button({ label: 'Submit Appeal', style: C.BTN_STYLE.LINK, url: appealUrl }))] : []),
         );
-        // DM first with the appeals link, then ban — exactly like the bot.
+        // DM first with the appeals link, then ban - exactly like the bot.
         await sendDM(userId, { components: [dmContainer] }).catch(() => null);
         try {
           await discordRest('PUT', `/guilds/${GUILD_ID}/bans/${userId}`, { delete_message_days: 0, reason: `Approved Ban Request: Case ID ${caseId} - ${reason}`.slice(0, 512) });
@@ -4062,7 +4062,7 @@ const CAD_CODES = [
   { code: '10-1', meaning: 'Receiving poorly', divs: ['le', 'fd', 'dot'] },
   { code: '10-2', meaning: 'Receiving well', divs: ['le', 'fd', 'dot'] },
   { code: '10-3', meaning: 'Negative / No', divs: ['le', 'fd', 'dot'] },
-  { code: '10-4', meaning: 'Affirmative / Yes — acknowledged', divs: ['le', 'fd', 'dot'] },
+  { code: '10-4', meaning: 'Affirmative / Yes - acknowledged', divs: ['le', 'fd', 'dot'] },
   { code: '10-6', meaning: 'Busy', divs: ['le', 'fd', 'dot'] },
   { code: '10-7', meaning: 'Out of service', divs: ['le', 'fd', 'dot'] },
   { code: '10-8', meaning: 'In service', divs: ['le', 'fd', 'dot'] },
@@ -4083,22 +4083,22 @@ const CAD_CODES = [
   { code: '10-28', meaning: 'Vehicle registration check (plate)', divs: ['le'] },
   { code: '10-29', meaning: 'Local warrant check (person)', divs: ['le'] },
   { code: '10-30', meaning: 'Driver license check', divs: ['le'] },
-  { code: '10-33', meaning: 'Emergency traffic — officer needs help', divs: ['le', 'fd'] },
+  { code: '10-33', meaning: 'Emergency traffic - officer needs help', divs: ['le', 'fd'] },
   { code: '10-37', meaning: 'Pursuit in progress', divs: ['le'] },
-  { code: '10-38', meaning: 'Accident — property damage, road NOT blocked', divs: ['le', 'dot', 'fd'] },
-  { code: '10-39', meaning: 'Accident — property damage, road IS blocked', divs: ['le', 'dot', 'fd'] },
+  { code: '10-38', meaning: 'Accident - property damage, road NOT blocked', divs: ['le', 'dot', 'fd'] },
+  { code: '10-39', meaning: 'Accident - property damage, road IS blocked', divs: ['le', 'dot', 'fd'] },
   { code: '10-41', meaning: 'Beginning tour of duty', divs: ['le', 'fd', 'dot'] },
   { code: '10-42', meaning: 'Ending tour of duty', divs: ['le', 'fd', 'dot'] },
   { code: '10-53', meaning: 'Road blocked / hazard', divs: ['dot', 'le', 'fd'] },
   { code: '10-57', meaning: 'Fight in progress', divs: ['le'] },
-  { code: '10-65', meaning: 'Hit and run — no injury', divs: ['le'] },
+  { code: '10-65', meaning: 'Hit and run - no injury', divs: ['le'] },
   { code: '10-98', meaning: 'Finished with last assignment', divs: ['le', 'fd', 'dot'] },
 ];
 const CAD_CALL_TYPES = [
   { type: 'Traffic Stop', division: 'le', code10: '10-24' },
   { type: 'Reckless / DWI Driver', division: 'le', code10: '10-26' },
-  { type: 'Vehicle Accident — Road Clear', division: 'le', code10: '10-38' },
-  { type: 'Vehicle Accident — Road Blocked', division: 'le', code10: '10-39' },
+  { type: 'Vehicle Accident - Road Clear', division: 'le', code10: '10-38' },
+  { type: 'Vehicle Accident - Road Blocked', division: 'le', code10: '10-39' },
   { type: 'Hit and Run', division: 'le', code10: '10-65' },
   { type: 'Pursuit in Progress', division: 'le', code10: '10-37' },
   { type: 'Disturbance / Fight', division: 'le', code10: '10-57' },
@@ -4107,7 +4107,7 @@ const CAD_CALL_TYPES = [
   { type: 'Escort / Convoy', division: 'le', code10: '10-14' },
   { type: 'Structure Fire', division: 'fd', code10: null },
   { type: 'Vehicle Fire', division: 'fd', code10: null },
-  { type: 'Medical Emergency — Ambulance Needed', division: 'fd', code10: '10-16' },
+  { type: 'Medical Emergency - Ambulance Needed', division: 'fd', code10: '10-16' },
   { type: 'Fire Alarm / Smoke Investigation', division: 'fd', code10: null },
   { type: 'Hazmat / Fuel Spill', division: 'fd', code10: null },
   { type: 'Disabled Vehicle / Stuck', division: 'dot', code10: '10-11' },
@@ -4164,7 +4164,7 @@ async function cadBackfillRobloxUsernames(chars) {
 }
 async function cadIsMgmt(req) { return CAD_MGMT_TIERS.includes(req.userRole || ''); }
 // Department Administration access: CAD management tiers, or holders of
-// the Department Administration Discord role (1459609014823424075) — for
+// the Department Administration Discord role (1459609014823424075) - for
 // the Department Administration tab (CAD admin panel + rosters). NOT a
 // staff tier: the role alone grants nothing outside CAD admin.
 async function cadIsDeptAdmin(req) {
@@ -4330,7 +4330,7 @@ function cadDeploymentContainer(dep, emojiToken, pingRoles = []) {
   const unix = Math.floor(created.getTime() / 1000);
   const divLabel = CAD_DIVISION_LABELS[dep.division] || dep.division;
   const statusLabel = CAD_DEPLOYMENT_STATUS_LABELS[dep.status] || dep.status;
-  // Server emoji only — never a unicode fallback in the heading.
+  // Server emoji only - never a unicode fallback in the heading.
   const emoji = emojiToken || '';
   const active = dep.status === 'active';
   const body = [
@@ -4341,7 +4341,7 @@ function cadDeploymentContainer(dep, emojiToken, pingRoles = []) {
   ].filter(Boolean).join('\n\n');
   const ccLine = (pingRoles || []).filter((r) => /^\d{17,20}$/.test(String(r))).map((r) => `<@&${r}>`).join(' ');
   const cont = C.container(
-    C.text(`## ${emoji ? `${emoji} ` : ''}${active ? 'DEPLOYMENT' : dep.status === 'completed' ? 'DEPLOYMENT — COMPLETED' : 'DEPLOYMENT — STOOD DOWN'} — ${String(dep.title || 'Deployment').slice(0, 200)}`),
+    C.text(`## ${emoji ? `${emoji} ` : ''}${active ? 'DEPLOYMENT' : dep.status === 'completed' ? 'DEPLOYMENT - COMPLETED' : 'DEPLOYMENT - STOOD DOWN'} - ${String(dep.title || 'Deployment').slice(0, 200)}`),
     ...(ccLine ? [C.text(`-# CC: ${ccLine}`)] : []),
     C.text(`-# ${divLabel} · ${statusLabel} · issued <t:${unix}:R>`),
     C.separator(),
@@ -4399,7 +4399,7 @@ async function cadAuth(req, res, next) {
     if (!ch) throw new Error('character gone');
     req.cadChar = ch;
     return next();
-  } catch { return res.status(401).json({ error: 'CAD session expired — log your character in again.' }); }
+  } catch { return res.status(401).json({ error: 'CAD session expired - log your character in again.' }); }
 }
 function cadClassifyDivision(text) {
   const t = String(text || '').toLowerCase();
@@ -4419,7 +4419,7 @@ async function cadTimeline(callId, by, text) {
 }
 // Is a CAD character actually in the ER:LC game right now? "available"
 // (10-8) is Discord-side duty status only, so auto-dispatch must also
-// cross-check the live player list — otherwise units get dispatched to
+// cross-check the live player list - otherwise units get dispatched to
 // calls while the server is down / empty. Matcher is null when the
 // ER:LC status check can't be determined (callers keep old behaviour).
 async function cadInGameMatcher() {
@@ -4608,7 +4608,7 @@ app.post('/api/cad/characters', requireMember(), async (req, res) => {
     if (dupe) return res.status(409).json({ error: `Callsign ${cs} is already taken in ${CAD_DIVISION_LABELS[division]}.` });
     const cleanName = String(name).trim().replace(/\s+/g, ' ').slice(0, 60);
     const dupeName = await CadCharacter.findOne({ guildId: GUILD_ID, division, name: new RegExp(`^${escapeRegExp(cleanName)}$`, 'i') }).select('_id callsign').lean().catch(() => null);
-    if (dupeName) return res.status(409).json({ error: `A character named "${cleanName}" already exists in ${CAD_DIVISION_LABELS[division]} (callsign ${dupeName.callsign}) — character names must be unique per division.` });
+    if (dupeName) return res.status(409).json({ error: `A character named "${cleanName}" already exists in ${CAD_DIVISION_LABELS[division]} (callsign ${dupeName.callsign}) - character names must be unique per division.` });
     let robloxUsername = String(req.body?.robloxUsername || '').trim().slice(0, 60) || null;
     if (!robloxUsername) {
       const verif = await Verification.findOne({ discordId: req.userId }).select('robloxId').lean().catch(() => null);
@@ -4650,7 +4650,7 @@ app.post('/api/cad/character/login', requireMember(), async (req, res) => {
   res.json({ success: true, token, character: cadPublicChar(ch) });
 });
 // One character per person: a department character counts as their
-// civilian self whenever they are NOT on duty (available !== true) —
+// civilian self whenever they are NOT on duty (available !== true) -
 // civilian call routing/source, bounties, expungement. On duty they
 // are forced to their own board as before. The linked civilian mirror
 // doc still exists back-end (wages/job identity) but is never shown
@@ -4661,7 +4661,7 @@ function cadIsCivActor(ch) {
 app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
-    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' });
+    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline - CAD is paused until it is back.' });
     const { callType, type, location, description, priority, division } = req.body || {};
     const typeName = String(callType || type || 'Other').trim().slice(0, 80) || 'Other';
     const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
@@ -4730,7 +4730,7 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
     }
     // Stale-call sweep: non-closed calls with zero timeline activity for
     // over 2 hours auto-close (old ER:LC-sync/dispatch calls otherwise sit
-    // on boards forever — e.g. 15h-old calls while the server is empty).
+    // on boards forever - e.g. 15h-old calls while the server is empty).
     if (!_cadStaleSweepRunning) {
       _cadStaleSweepRunning = true;
       try {
@@ -4854,7 +4854,7 @@ app.post('/api/cad/calls/:id/reports', requireMember(), async (req, res) => {
     if (!w.eligible) return res.status(403).json({ error: 'Only the assigned unit, attached units, dispatch or command can write a report on this call.' });
     const body = cadStripMentions(req.body?.body).slice(0, 4000);
     if (!body) return res.status(400).json({ error: 'Report body is required.' });
-    const title = cadStripMentions(req.body?.title).slice(0, 120) || `${call.type} — ${call.location || 'No location'}`;
+    const title = cadStripMentions(req.body?.title).slice(0, 120) || `${call.type} - ${call.location || 'No location'}`;
     const outcomeRaw = cadStripMentions(req.body?.outcome).slice(0, 80);
     const outcome = CAD_REPORT_OUTCOMES.includes(outcomeRaw) ? outcomeRaw : (outcomeRaw || null);
     const report = await CadCallReport.create({
@@ -4960,7 +4960,7 @@ app.post('/api/cad/deployments', requireMember(), async (req, res) => {
     const container = cadDeploymentContainer(draft, emoji, pingRoles);
     let msg = null;
     try {
-      // Components V2 forbids the legacy `content` field (Discord 50035) —
+      // Components V2 forbids the legacy `content` field (Discord 50035) -
       // the role ping lives inside the container ("-# CC: ..." line).
       msg = await discordRest('POST', `/channels/${channelId}/messages`, {
         components: [container],
@@ -4968,7 +4968,7 @@ app.post('/api/cad/deployments', requireMember(), async (req, res) => {
         allowed_mentions: { roles: pingRoles, parse: [] },
       });
     } catch (e) {
-      return res.status(502).json({ error: `Could not post the deployment to the Discord deployments channel (${channelId}) — check the bot can post and mention roles there. (${e.message})` });
+      return res.status(502).json({ error: `Could not post the deployment to the Discord deployments channel (${channelId}) - check the bot can post and mention roles there. (${e.message})` });
     }
     const dep = await CadDeployment.create({ ...draft, discordChannelId: channelId, discordMessageId: msg?.id || null, pingedRoleIds: pingRoles, emojiToken: emoji || null });
     await writeAudit(req.userId, 'cad.deployment_create', 'cad_deployment', String(dep._id), { division: target, title });
@@ -5034,7 +5034,7 @@ async function maybeSendDutySummary(ch) {
     ]);
     const fineTotal = fines.reduce((a, f) => a + (f.amount || 0), 0);
     const wageTotal = wages.reduce((a, w) => a + (w.amount || 0), 0);
-    await sendDM(ch.discordId, { components: [C.container(C.text(`### Shift summary — ${ch.callsign} · ${ch.name}\nOn duty **${Math.floor(mins / 60)}h ${mins % 60}m**\nCalls handled: **${calls}**\nWages earned: **$${wageTotal.toLocaleString()}**\nFines issued: **${fines.length}** ($${fineTotal.toLocaleString()})\n\nThanks for your service.`))] }).catch(() => null);
+    await sendDM(ch.discordId, { components: [C.container(C.text(`### Shift summary - ${ch.callsign} · ${ch.name}\nOn duty **${Math.floor(mins / 60)}h ${mins % 60}m**\nCalls handled: **${calls}**\nWages earned: **$${wageTotal.toLocaleString()}**\nFines issued: **${fines.length}** ($${fineTotal.toLocaleString()})\n\nThanks for your service.`))] }).catch(() => null);
   } catch {}
 }
 app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => {
@@ -5341,7 +5341,7 @@ app.post('/api/cad/radio/call', requireMember(), async (req, res) => {
     const { division, type, location, description, priority, code10 } = req.body || {};
     if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Invalid division.' });
     if (!(await cadRadioAuthority(req, res, division))) return;
-    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' });
+    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline - CAD is paused until it is back.' });
     const typeName = String(type || 'Other').trim().slice(0, 80) || 'Other';
     const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
     const div = known?.division && known.division !== 'civ' ? division : division;
@@ -5468,7 +5468,7 @@ app.post('/api/cad/bodycam/finish', requireMember(), cadAuth, async (req, res) =
   try {
     const { recordId, title } = req.body || {};
     const up = _bodycamUploads.get(recordId);
-    if (!up) return res.status(404).json({ error: 'Upload not found (it may have expired — record again).' });
+    if (!up) return res.status(404).json({ error: 'Upload not found (it may have expired - record again).' });
     const channelId = await cadBodycamChannelId();
     if (!channelId) { _bodycamUploads.delete(recordId); return res.status(503).json({ error: 'Bodycam storage channel is not set yet. Staff: create a private footage channel and set CAD_BODYCAM_CHANNEL_ID on the API.' }); }
     const all = Buffer.concat(up.chunks);
@@ -5546,7 +5546,7 @@ async function syncErllcCadCalls() {
   const open = await CadCall.find({ guildId: GUILD_ID, source: 'erlc', status: { $ne: 'closed' } }).lean().catch(() => []);
   for (const oc of open) {
     if (!seen.has(String(oc.erlcCallNumber))) {
-      await CadCall.updateOne({ _id: oc._id }, { $set: { status: 'closed', closedAt: new Date(), updatedAt: new Date() }, $push: { timeline: { at: new Date(), by: 'ER:LC', text: 'Cleared in ER:LC — auto-closed' } } }).catch(() => null);
+      await CadCall.updateOne({ _id: oc._id }, { $set: { status: 'closed', closedAt: new Date(), updatedAt: new Date() }, $push: { timeline: { at: new Date(), by: 'ER:LC', text: 'Cleared in ER:LC - auto-closed' } } }).catch(() => null);
     }
   }
 }
@@ -5669,7 +5669,7 @@ app.get('/api/admin/partnerships', requireRole(['ownership']), async (req, res) 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// Terminate a partnership — mirrors the bot's termination flow
+// Terminate a partnership - mirrors the bot's termination flow
 // (buttons/partnerships.js + modals/partnerships.js exactly): reason
 // required, record deleted, public ad removed, log card flipped to
 // Terminated (buttons gone), representative role removed when they
@@ -5806,8 +5806,8 @@ app.get('/api/management/tickets', requireRole(MGMT_ROLES), async (req, res) => 
 });
 
 // Ticket transcript (saved by the bot on close, or generated below when
-// closed from the dashboard). Visible to staff, the ticket opener, and —
-// for directive tickets — Management/Ownership only.
+// closed from the dashboard). Visible to staff, the ticket opener, and -
+// for directive tickets - Management/Ownership only.
 app.get('/api/tickets/:id/transcript', requireRole([...STAFF_ROLES, 'member']), async (req, res) => {
   try {
     const ticket = await Ticket.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
@@ -5853,7 +5853,7 @@ app.post('/api/management/tickets/:id/close', requireRole(MGMT_ROLES), async (re
         }
         msgs.reverse();
         const lines = [
-          `Ticket #${ticket.ticketNumber} — ${ticket.typeKey || 'ticket'}`,
+          `Ticket #${ticket.ticketNumber} - ${ticket.typeKey || 'ticket'}`,
           `Opened by: ${ticket.openerUsername || 'Unknown'} (${ticket.openerId || ticket.userId || 'unknown'})`,
           `Opened at: ${ticket.createdAt ? new Date(ticket.createdAt).toISOString() : 'unknown'}`,
           `Closed at: ${new Date().toISOString()}`,
@@ -5869,7 +5869,7 @@ app.post('/api/management/tickets/:id/close', requireRole(MGMT_ROLES), async (re
     }
     await persistFields(Ticket, ticket, { status: 'closed', closedAt: new Date(), closedBy: req.userId, closeReason: reason, ...(generatedTranscript ? { transcript: generatedTranscript } : {}) });
     if (ticket.channelId) {
-      const closeText = '### <\:lock\:1515840425628270653> Ticket Closed\nClosed by <@' + req.userId + '> — ' + reason + '\n-# Closing in 10 seconds…';
+      const closeText = '### <\:lock\:1515840425628270653> Ticket Closed\nClosed by <@' + req.userId + '> - ' + reason + '\n-# Closing in 10 seconds...';
       await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(closeText))] }).catch(() => {});
       const channelId = ticket.channelId;
       setTimeout(() => { discordRest('DELETE', '/channels/' + channelId).catch(() => {}); }, 10000);
@@ -5934,7 +5934,7 @@ const INFRACTION_TYPES = {
   termination: 'Termination',
 };
 const INFRACTION_END_STATUSES = ['completed', 'lifted', 'voided'];
-// Bot utils/ranks.js ladder (id+name, senior first) — captures
+// Bot utils/ranks.js ladder (id+name, senior first) - captures
 // oldRankId/Name on infractions before role-strip, mirroring the
 // bot's titleFromRoleIds.
 const INFRACTION_RANK_LADDER = [
@@ -5964,10 +5964,10 @@ function ordinalLabel(n) {
 
 // ── Bot-identical infraction message builders ─────────────────────────────
 // Byte-for-byte ports of buildAnnouncementContainer / buildLogContainer in
-// the bot's utils/infractions.js (same banners, copy, buttons — the log
+// the bot's utils/infractions.js (same banners, copy, buttons - the log
 // buttons even use the bot's custom_ids, so the bot handles clicks on
 // dashboard-posted logs too). Keep in sync with the bot.
-// Banner images are signed Discord CDN attachment URLs that expire — when
+// Banner images are signed Discord CDN attachment URLs that expire - when
 // dead, Discord rejects the WHOLE infraction message (announcement/DM/log
 // all include banners) and it silently never posts. Guard: honour env
 // overrides (INFRACTION_BANNER_TOP_URL / _BOTTOM), HEAD-check hourly, and
@@ -5981,7 +5981,7 @@ async function _bannerUsable(url) {
 }
 // Last resort: the original banner uploads still live in a Discord channel
 // (old messages render fine). Scan that channel for the attachment files
-// and reuse their fresh proxy URLs — so banners keep working even after
+// and reuse their fresh proxy URLs - so banners keep working even after
 // the signed CDN URLs baked into the code expire.
 const _bannerUrlCache = new Map();
 async function _findBannerInChannel(filename) {
@@ -5989,7 +5989,7 @@ async function _findBannerInChannel(filename) {
   if (cached && Date.now() - cached.at < 12 * 3600e3) return cached.url;
   const ch = process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205';
   try {
-    // Page backwards through the banner channel — the original uploads
+    // Page backwards through the banner channel - the original uploads
     // can be hundreds of messages deep, well past a single limit=50 fetch.
     let before = '';
     for (let page = 0; page < 20; page++) {
@@ -6006,10 +6006,10 @@ async function _findBannerInChannel(filename) {
   } catch {}
   return null;
 }
-// ── Banner file uploads (the durable fix for “banners not existing”) ──────
+// ── Banner file uploads (the durable fix for "banners not existing") ──────
 // Signed CDN URLs expire and Discord sometimes can't fetch external image
 // hosts, so instead of embedding a URL we download each banner ONCE from
-// the banner-upload channel (server-side, automatic — no manual imgbb
+// the banner-upload channel (server-side, automatic - no manual imgbb
 // uploads) and attach the file to the outgoing Discord message, with the
 // media gallery pointing at attachment://<filename>. Discord then serves
 // the image from its own storage forever, exactly like the bot's ticket
@@ -6029,7 +6029,7 @@ async function fetchBannerFile(filename) {
 }
 // Public banner URLs for the BOT's giveaway posts: the bot's hardcoded
 // Discord CDN attachment links expire (signed `ex=` URLs), so the bot
-// host env vars GIVEAWAY_BANNER_TOP_URL/_BOTTOM_URL can point here —
+// host env vars GIVEAWAY_BANNER_TOP_URL/_BOTTOM_URL can point here -
 // the API resolves the current file from the banner channel (same
 // fetchBannerFile the web giveaways use) and serves stable PNG bytes.
 app.get('/api/public/banner/:name', rateLimit('banner', 60000, 60), async (req, res) => {
@@ -6108,7 +6108,7 @@ async function infractionBanners() {
   if (!(await _bannerUsable(bottom))) bottom = await _findBannerInChannel('Arkansas-footer.png');
   const topOk = await _bannerUsable(top), bottomOk = await _bannerUsable(bottom);
   _infractionBannerCache = { at: Date.now(), top: topOk ? top : null, bottom: bottomOk ? bottom : null };
-  if (!topOk || !bottomOk) console.error('[Infractions] banner images unavailable (top=%s bottom=%s) — posting without banners. Re-upload them to channel %s or set INFRACTION_BANNER_TOP_URL/_BOTTOM env.', topOk, bottomOk, process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205');
+  if (!topOk || !bottomOk) console.error('[Infractions] banner images unavailable (top=%s bottom=%s) - posting without banners. Re-upload them to channel %s or set INFRACTION_BANNER_TOP_URL/_BOTTOM env.', topOk, bottomOk, process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205');
   return { top: _infractionBannerCache.top, bottom: _infractionBannerCache.bottom };
 }
 function stripMediaGalleries(node) {
@@ -6135,14 +6135,14 @@ const INFRACTION_TYPE_LABELS = { ...INFRACTION_TYPES, termination: 'Termination'
 const INFRACTION_STRIP_TYPES = ['suspension', 'investigation', 'termination'];
 const INFRACTION_IN_GAME_TEXT = {
   synced: 'ER:LC permissions updated',
-  no_roblox: 'No linked Roblox account — ER:LC permissions must be changed manually',
-  error: 'ER:LC permission update failed — check manually',
+  no_roblox: 'No linked Roblox account - ER:LC permissions must be changed manually',
+  error: 'ER:LC permission update failed - check manually',
 };
 const INFRACTION_ORDINALS = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth', 'Ninth', 'Tenth'];
 function infractionOrdinal(n) { return INFRACTION_ORDINALS[n - 1] || `${n}th`; }
 function infractionNumberLabel(type, n) { return `${infractionOrdinal(n)} ${INFRACTION_TYPE_LABELS[type]?.label || INFRACTION_TYPE_LABELS[type] || type}`; }
 const infractionUnix = (d) => Math.floor(new Date(d).getTime() / 1000);
-const infractionClip = (text, max) => (text && text.length > max ? `${text.slice(0, max - 1)}…` : text);
+const infractionClip = (text, max) => (text && text.length > max ? `${text.slice(0, max - 1)}...` : text);
 function infractionFormatDuration(ms) {
   const days = Math.floor((ms || 0) / 86400000);
   const hours = Math.floor(((ms || 0) % 86400000) / 3600000);
@@ -6175,7 +6175,7 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners, opts = {}) {
   const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
   const caseIdText = opts.casePrefix ? `${opts.casePrefix}-${doc.caseNumber}` : `#${doc.caseNumber}`;
   const lines = [
-    `## ${opts.heading || 'Staff Infraction'}${voided ? ' — VOIDED' : ''}`,
+    `## ${opts.heading || 'Staff Infraction'}${voided ? ' - VOIDED' : ''}`,
     voided
       ? `This staff infraction for <@${doc.userId}> has been voided and no longer counts toward their active record.`
       : doc.status === 'lifted'
@@ -6238,7 +6238,7 @@ function buildInfractionLog(doc, announcementUrl, banners) {
   if (doc.status === 'lifted') lines.push(`Lifted by <@${doc.endedById}>${doc.endReason ? `: ${doc.endReason}` : ''}`);
   lines.push('', '**Evidence:**');
   const evidenceRef = infractionEvidenceRef(doc);
-  if (!evidenceRef) lines.push('*No picture — this case was issued automatically.*');
+  if (!evidenceRef) lines.push('*No picture - this case was issued automatically.*');
   const voidButton = C.button({ customId: `infraction_void_${doc.caseNumber}`, label: doc.status === 'voided' ? 'Voided' : 'Void infraction', style: C.BTN_STYLE.SECONDARY, disabled: doc.status === 'voided' });
   const canLift = doc.status === 'active';
   const liftButton = C.button({ customId: `infraction_lift_${doc.caseNumber}`, label: doc.status === 'lifted' ? 'Lifted' : 'Lift infraction', style: C.BTN_STYLE.SECONDARY, disabled: !canLift });
@@ -6254,7 +6254,7 @@ function buildInfractionLog(doc, announcementUrl, banners) {
 // NOTE: edits go through discordRest PATCH with the Components-V2
 // flag (like CAD deployment stand-down edits). The editChannelMessage
 // util omits flags, and Discord rejects/ignores those edits on V2
-// messages — which left infraction embeds stuck on "Active" after a
+// messages - which left infraction embeds stuck on "Active" after a
 // dashboard void/lift. Failures are logged, never swallowed silently.
 async function refreshInfractionMessages(doc) {
   const plain = doc.toObject ? doc.toObject() : doc;
@@ -6350,7 +6350,7 @@ async function enrichStaffNames(rows) {
 }
 
 // Management-tier OR High-Rank access (live Discord role at/above
-// the bot's High Rank role) — used by the High Ranks page sections.
+// the bot's High Rank role) - used by the High Ranks page sections.
 async function requireMgmtOrHighRank(req, res, next) {
   if (MGMT_ROLES.includes(req.userRole)) return next();
   const ok = await userHighRankAccess(req.userId).catch(() => false);
@@ -6488,9 +6488,9 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
   const channel = await discordRest('POST', `/guilds/${GUILD_ID}/channels`, {
     name: channelName, type: 0, parent_id: INVESTIGATION_TICKET_CATEGORY_ID,
     permission_overwrites: overwrites,
-    topic: `Ticket #${ticketNumber} — Management Support — opened by ${user.tag || username}`,
+    topic: `Ticket #${ticketNumber} - Management Support - opened by ${user.tag || username}`,
   });
-  const description = `Staff investigation opened by <@${issuerId}> — ${reason}`;
+  const description = `Staff investigation opened by <@${issuerId}> - ${reason}`;
   const ticket = await Ticket.create({
     guildId: GUILD_ID, ticketNumber, typeKey: 'management', channelId: channel.id, channelName,
     openerId: targetId, openerUsername: username,
@@ -6525,7 +6525,7 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
 // on the record. User-report / appeal evidence must NEVER land in
 // the infraction log channel just because that's where hosting happens.
 // Body is JSON { name, mime, dataBase64 } (express.json limit raised above).
-// Dashboard members (session JWT) or signed-in appellants (appeals JWT —
+// Dashboard members (session JWT) or signed-in appellants (appeals JWT -
 // same signing key, sub = Discord ID) may upload evidence files.
 async function requireMemberOrAppealsJwt(req, res, next) {
   const jwtId = getJwtDiscordId(req);
@@ -6593,7 +6593,7 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     // Termination parity with the bot /infract flow: the issuer must
     // answer the blacklist question (yes/no), only one active
     // termination at a time, and only Management-tier issuers apply
-    // it immediately — High Rank issuers file a Management approval
+    // it immediately - High Rank issuers file a Management approval
     // request in Discord instead (bot buttons approve/deny + apply).
     let blacklisted = false;
     if (type === 'termination') {
@@ -6779,7 +6779,7 @@ async function endInfractionCore(doc, { status, actorId, reason = '' }) {
     if (wasActive && doc.type === 'investigation') {
       await unrestrictInvestigationTicketApi(doc, actorId, status).catch(() => null);
     }
-    // Restore stripped roles like the bot does — unless another active
+    // Restore stripped roles like the bot does - unless another active
     // suspension/investigation/termination case still holds them (the
     // bot hands the saved roles over to that remaining case instead).
     let rolesRestored = false;
@@ -6793,7 +6793,7 @@ async function endInfractionCore(doc, { status, actorId, reason = '' }) {
         await persistFields(StaffInfraction, remainingDoc, { savedRoleIds: merged }).catch(() => {});
       } else {
         for (const roleId of doc.savedRoleIds) {
-          await addRole(doc.userId, roleId, `Staff ${doc.type} ended — Case #${doc.caseNumber}`).catch(() => {});
+          await addRole(doc.userId, roleId, `Staff ${doc.type} ended - Case #${doc.caseNumber}`).catch(() => {});
         }
         rolesRestored = true;
         await syncInGameAfterRestoreApi(doc.userId).catch(() => {});
@@ -6814,7 +6814,7 @@ async function endInfractionCore(doc, { status, actorId, reason = '' }) {
     let noteText; let dmText;
     if (status === 'voided') {
       noteText = `### Case #${doc.caseNumber} voided
-Voided by <@${actorId}> — ${reason || 'no reason given'}
+Voided by <@${actorId}> - ${reason || 'no reason given'}
 Infraction: ${label} for <@${doc.userId}>`;
       dmText = rolesRestored
         ? `### Infraction voided
@@ -6823,12 +6823,12 @@ Your ${labelLower} (Case #${doc.caseNumber}) was voided. Your staff roles and pe
 Your ${labelLower} (Case #${doc.caseNumber}) was voided and removed from your record.`;
     } else if (status === 'lifted') {
       noteText = `### Case #${doc.caseNumber} lifted
-The ${labelLower} for <@${doc.userId}> was lifted by <@${actorId}> — ${reason || 'no reason given'}`;
+The ${labelLower} for <@${doc.userId}> was lifted by <@${actorId}> - ${reason || 'no reason given'}`;
       dmText = `### Your infraction has been lifted
 Your ${labelLower} (Case #${doc.caseNumber}) was lifted by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '');
     } else {
       noteText = `### Case #${doc.caseNumber} completed
-The ${labelLower} for <@${doc.userId}> was completed by <@${actorId}> — ${reason || 'no reason given'}`;
+The ${labelLower} for <@${doc.userId}> was completed by <@${actorId}> - ${reason || 'no reason given'}`;
       dmText = `### Your infraction has been completed
 Your ${labelLower} (Case #${doc.caseNumber}) has been completed by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '');
     }
@@ -6929,7 +6929,7 @@ app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, 
     if (doc.status !== 'active') return res.status(400).json({ error: `Case #${doc.caseNumber} is no longer active (${doc.status}), so it can't be appealed.` });
     const minDays = await infractionAppealMinDays();
     const elig = infractionAppealEligibility(doc, minDays * 86400000);
-    if (!elig.eligible) return res.status(400).json({ error: `Case #${doc.caseNumber} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} — appeals open ${minDays} day${minDays === 1 ? '' : 's'} after the infraction.` });
+    if (!elig.eligible) return res.status(400).json({ error: `Case #${doc.caseNumber} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} - appeals open ${minDays} day${minDays === 1 ? '' : 's'} after the infraction.` });
     const pending = await StaffInfractionAppeal.findOne({ guildId: GUILD_ID, infractionId: String(doc._id), status: 'pending' }).lean().catch(() => null);
     if (pending) return res.status(409).json({ error: `You already have a pending appeal for Case #${doc.caseNumber}. Management will review it.` });
     const appeal = await StaffInfractionAppeal.create({
@@ -6941,7 +6941,7 @@ app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, 
     const issuedRaw = doc.timestamp || doc.createdAt;
     const ageDays = issuedRaw ? Math.floor((Date.now() - new Date(issuedRaw).getTime()) / 86400000) : null;
     const container = C.container(C.text(
-      `## Staff Infraction Appeal\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**From:** <@${req.userId}>\n**Case:** #${doc.caseNumber} — ${label}${ageDays !== null ? ` (${ageDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it in the dashboard: Management → Infraction Appeals. Approving lifts the infraction; denying leaves it as-is.`,
+      `## Staff Infraction Appeal\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**From:** <@${req.userId}>\n**Case:** #${doc.caseNumber} - ${label}${ageDays !== null ? ` (${ageDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it in the dashboard: Management → Infraction Appeals. Approving lifts the infraction; denying leaves it as-is.`,
     ));
     await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch(() => null);
     res.status(201).json({ success: true, appeal });
@@ -7108,7 +7108,7 @@ app.post('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res)
     let cooldownOverridden = false;
     if (last?.timestamp && (Date.now() - new Date(last.timestamp).getTime()) < 7 * 24 * 60 * 60 * 1000) {
       if (req.userRole === 'ownership') cooldownOverridden = true;
-      else return res.status(400).json({ error: 'This member was promoted less than 7 days ago — the promotion cooldown is still active. Ownership can override it.' });
+      else return res.status(400).json({ error: 'This member was promoted less than 7 days ago - the promotion cooldown is still active. Ownership can override it.' });
     }
 
     // Role swap first (bot aborts the promotion if Discord rejects it):
@@ -7234,10 +7234,10 @@ app.get('/api/management/audit', requireRole(MGMT_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── STAFF REQUEST (dashboard "Request Staff Help" button — route was missing, always 404) ───
+// ─── STAFF REQUEST (dashboard "Request Staff Help" button - route was missing, always 404) ───
 app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
   try {
-    // High Rank+ only — mirrors the bot /staff-request gate.
+    // High Rank+ only - mirrors the bot /staff-request gate.
     if (!(await userHighRankAccess(req.userId).catch(() => false))) return res.status(403).json({ error: 'Only High Rank and above can request staff help.' });
     // Universal 20-minute cooldown shared with the bot (manual +
     // automatic): whoever triggered the last StaffRequest starts the
@@ -7249,7 +7249,7 @@ app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
     if (lastAt && Date.now() - lastAt < CD_MS) {
       const retryAt = new Date(lastAt + CD_MS);
       const mins = Math.max(1, Math.ceil((retryAt.getTime() - Date.now()) / 60000));
-      return res.status(429).json({ error: `A staff request was already sent recently — try again in ${mins} minute${mins === 1 ? '' : 's'}.`, retryAt });
+      return res.status(429).json({ error: `A staff request was already sent recently - try again in ${mins} minute${mins === 1 ? '' : 's'}.`, retryAt });
     }
     const staffOnDuty = await Shift.countDocuments({ guildId: GUILD_ID, status: 'active' });
     let playerCount = null;
@@ -7259,7 +7259,7 @@ app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
     }).catch(() => null);
     const sent = await sendChannelMessage(CH.STAFF_REQUEST, {
       components: [C.staffRequestContainer({
-        type: 'manual', initiatorId: req.userId, playerCount: playerCount ?? '—',
+        type: 'manual', initiatorId: req.userId, playerCount: playerCount ?? '-',
         staffOnDuty, joinUrl: JOIN_URL, eligibleRoleId: ROLES.STAFF_ELIGIBLE,
       })],
       mentionRoles: [ROLES.STAFF_ELIGIBLE],
@@ -7320,7 +7320,7 @@ app.get('/api/admin/watchdog-stats', requireRole(['administration', 'ownership']
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// Kick / Ban / Dismiss a watchdog alert (route was missing — buttons always failed)
+// Kick / Ban / Dismiss a watchdog alert (route was missing - buttons always failed)
 app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const action = req.body?.action;
@@ -7343,7 +7343,7 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
         loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'active', timestamp: new Date(),
       });
       await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(warnDoc)] }).catch(() => null);
-      await sendInGamePm(warnUsername, `You have been warned. Reason: Watchdog — ${alert.alertType || 'alert'}. Case ID: ${warnDoc.punishmentId}.`).catch(() => null);
+      await sendInGamePm(warnUsername, `You have been warned. Reason: Watchdog - ${alert.alertType || 'alert'}. Case ID: ${warnDoc.punishmentId}.`).catch(() => null);
     }
     if (action === 'kick' || action === 'ban') {
       const ok = await sendErlcCommand(`:${action} ${alert.targetUsername}`);
@@ -7423,7 +7423,7 @@ async function discordUsername(id, cache) {
 app.get('/api/track/application', rateLimit('track', 60000, 60), async (req, res) => {
   try {
     const id = String(req.query.discordId || '').trim();
-    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17-20 digits).' });
     const doc = await ApplicationSubmission.findOne({ guildId: GUILD_ID, applicantId: id }).sort({ createdAt: -1 }).lean();
     if (!doc) return res.json({ found: false });
     res.json({
@@ -7436,7 +7436,7 @@ app.get('/api/track/application', rateLimit('track', 60000, 60), async (req, res
 app.get('/api/track/appeal', rateLimit('track', 60000, 60), async (req, res) => {
   try {
     const id = String(req.query.discordId || '').trim();
-    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17-20 digits).' });
     const doc = await Appeal.findOne({ discordId: id }).sort({ createdAt: -1 }).lean();
     if (!doc) return res.json({ found: false });
     res.json({
@@ -7512,7 +7512,7 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
     const uploadedEvidence = [...new Set((Array.isArray(req.body?.evidenceUrls) ? req.body.evidenceUrls : []).map((u) => String(u || '').trim()).filter((u) => /^https:\/\//i.test(u)).slice(0, 5))];
     const evidenceAll = [...new Set([...uploadedEvidence, ...(/^https:\/\//i.test(evidence) ? [evidence] : [])])].slice(0, 5);
     if (!player || !rule || !desc) return res.status(400).json({ error: 'Player, rule and description are required.' });
-    if (!evidenceAll.length) return res.status(400).json({ error: 'Evidence is required — add an evidence link or upload at least one screenshot/clip.' });
+    if (!evidenceAll.length) return res.status(400).json({ error: 'Evidence is required - add an evidence link or upload at least one screenshot/clip.' });
     let robloxId = 'Unknown', robloxProfile = 'Unknown';
     try {
       const r = await fetch('https://users.roblox.com/v1/usernames/users', {
@@ -7688,7 +7688,7 @@ const APPLICATION_QUESTIONS_API = {
   ],
 };
 // Non-expiring imgbb direct links (Discord CDN attachment URLs are signed
-// and expire — the old defaults broke application banners). Env overrides win.
+// and expire - the old defaults broke application banners). Env overrides win.
 const APPLICATION_RESULT_TOP = process.env.APPLICATION_RESULT_TOP_URL || 'https://i.ibb.co/wFRtRH4p/Arkansas-results.png';
 const APPLICATION_TOP_BANNER = process.env.APPLICATION_TOP_BANNER_URL || 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574950536515824/Arkansas-application.png?ex=6b0d6b57&is=6b0c19d7&hm=bebed77999d90ee0af350c05337eff9d5f8479bac8c5244783ce69b776b999c2&';
 const FOOTER_BANNER_URL = process.env.FOOTER_BANNER_URL || 'https://i.ibb.co/m5zMgn6K/Arkansas-footer.png';
@@ -7769,7 +7769,7 @@ app.post('/api/highranks/applications/:id/decide', requireRole(STAFF_ROLES), req
     if (!decision) return res.status(400).json({ error: 'decision must be "approve" or "deny".' });
     const approved = decision === 'approved';
     const reason = approved ? 'Passed application.' : String(req.body?.reason || '').trim().slice(0, 500);
-    if (!approved && reason.length < 3) return res.status(400).json({ error: 'A denial reason (3–500 characters) is required.' });
+    if (!approved && reason.length < 3) return res.status(400).json({ error: 'A denial reason (3-500 characters) is required.' });
     const claimed = await ApplicationSubmission.findOneAndUpdate(
       { _id: req.params.id, guildId: GUILD_ID, status: 'submitted' },
       { $set: { status: 'processing' } }, { new: true },
@@ -7827,7 +7827,7 @@ app.get('/api/highranks/tickets/overview', requireRole(STAFF_ROLES), requireHigh
     const type = String(req.query.type || '');
     const q = String(req.query.q || '').trim();
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    // Directive tickets are leadership-only — High Ranks (non-management)
+    // Directive tickets are leadership-only - High Ranks (non-management)
     // must never see them in this overview, including in the stat counts.
     const canSeeDirective = MGMT_ROLES.includes(req.role);
     const hiddenDirective = canSeeDirective ? {} : { typeKey: { $ne: 'directive' } };
@@ -7912,7 +7912,7 @@ app.post('/api/suggestions', requireMember(), async (req, res) => {
     if (content.length < 10) return res.status(400).json({ error: 'Suggestion is too short (minimum 10 characters).' });
     const suggestionId = `SUGG-${Date.now().toString(36).toUpperCase()}`;
     // The bot's Suggestion schema has `sugId` required+unique (= suggestionId)
-    // and a unique index on it in the shared collection — omitting it made
+    // and a unique index on it in the shared collection - omitting it made
     // every web create fail with a duplicate-key error AFTER the Discord
     // message had already posted (sent, but never saved to the panel).
     // Save FIRST, then post, then persist the message ids.
@@ -7997,7 +7997,7 @@ app.delete('/api/suggestions/:id', requireRole(['administration', 'ownership']),
 // ─── CAD warrants + record checks + flags ───
 const CadWarrant = mongoose.model('CadWarrant', new mongoose.Schema({}, { strict: false }));
 // Real LEO BOLOs issued in-character through CAD. Deliberately separate
-// from ErlcPunishment 'bolo' records — those are STAFF punishments
+// from ErlcPunishment 'bolo' records - those are STAFF punishments
 // (Staff Tools BOLO requests) and must never surface in CAD/MDT record
 // checks. CAD only ever reads CadBolo here.
 const CadBolo = mongoose.model('CadBolo', new mongoose.Schema({}, { strict: false }));
@@ -8194,7 +8194,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       if (owners.length) {
         const ownerRx = new RegExp(owners.map((o) => `^${escapeRegExp(o)}$`).join('|'), 'i');
         const rows = await CadCharacter.find({ guildId: GUILD_ID, $or: [{ robloxUsername: ownerRx }, { name: ownerRx }] }).limit(10).lean().catch(() => []);
-        // Duty characters often have no robloxUsername stored — also match
+        // Duty characters often have no robloxUsername stored - also match
         // via bot Verification (Roblox username → discordId → that
         // account's CAD characters, e.g. their John Smith duty character).
         const ownerDiscordIds = await cadOwnersToDiscordIds(owners);
@@ -8349,10 +8349,10 @@ async function sendNextHint() {
   const hints = await ErlcHint.find({ guildId: GUILD_ID, enabled: true }).sort({ createdAt: 1 }).lean().catch(() => []);
   if (!hints.length) return { sent: false };
   // Server down/unreachable: skip this cycle WITHOUT advancing the rotation or
-  // queueing a :hint the bot can't deliver — avoids relay backlog + ER:LC rate limits.
+  // queueing a :hint the bot can't deliver - avoids relay backlog + ER:LC rate limits.
   // Reachable = players actually in-game OR a session marked online. (The raw
   // isOnline flag follows the sticky session override, so after a shutdown it
-  // stays false while people are connected — that silently stopped all hints.)
+  // stays false while people are connected - that silently stopped all hints.)
   const st = await fetchErlcStatus().catch(() => null);
   if (!st || (st.players === 0 && !st.isOnline)) return { sent: false, skipped: 'server-offline' };
   const h = hints[hintCursor % hints.length];
@@ -8440,14 +8440,14 @@ app.post('/api/licenses/renew', requireMember(), async (req, res) => {
     if (!LICENSE_TYPES.includes(type)) return res.status(400).json({ error: 'Unknown license type.' });
     const heldNow = await heldLicensesFor(req.userId);
     const h = heldNow.find((x) => x.type === type);
-    if (!h) return res.status(400).json({ error: 'You do not hold this license yet — apply for it first.' });
-    if (h.valid && h.expiresAt && new Date(h.expiresAt) > new Date(Date.now() + 7 * 86400000)) return res.status(400).json({ error: `Your ${type} license is valid until ${new Date(h.expiresAt).toLocaleDateString()} — renewal opens 7 days before expiry.` });
+    if (!h) return res.status(400).json({ error: 'You do not hold this license yet - apply for it first.' });
+    if (h.valid && h.expiresAt && new Date(h.expiresAt) > new Date(Date.now() + 7 * 86400000)) return res.status(400).json({ error: `Your ${type} license is valid until ${new Date(h.expiresAt).toLocaleDateString()} - renewal opens 7 days before expiry.` });
     const fee = LICENSE_FEES[type] || 250;
     const rows = await civLedgerFor(req.userId);
     const { balance } = ledgerBalance(rows);
     if (balance < fee) return res.status(400).json({ error: `Renewal costs $${fee.toLocaleString()} but your balance is $${balance.toLocaleString()}. Earn wages first (in-game with a job).` });
     const expiresAt = new Date(Date.now() + LICENSE_VALIDITY_DAYS * 86400000);
-    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: h.robloxName || '', kind: 'expense', amount: fee, reason: `License renewal — ${type}`, byId: req.userId, createdAt: new Date() });
+    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: h.robloxName || '', kind: 'expense', amount: fee, reason: `License renewal - ${type}`, byId: req.userId, createdAt: new Date() });
     await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: req.userId }, { $set: { [`license_${type}`]: true, [`license_${type}Expires`]: expiresAt, [`licenseRemind_${type}`]: null } }).catch(() => null);
     await writeAudit(req.userId, 'license.renew', 'cad_character', req.userId, { type, fee });
     res.json({ success: true, expiresAt });
@@ -8510,7 +8510,7 @@ app.get('/api/management/call-heatmap', requireRole(MGMT_ROLES), async (req, res
 
 // Pending-review counts for the Management notifications banner.
 // Populates req.userId/req.userRole/req.role/req.memberRoles from the JWT
-// (role re-resolved like requireRole) WITHOUT gating — the handler itself
+// (role re-resolved like requireRole) WITHOUT gating - the handler itself
 // decides mgmt vs Discord-Staff-only vs forbidden. (This route previously
 // had no auth middleware at all, so every check read undefined and it
 // always 403'd.)
@@ -8532,7 +8532,7 @@ app.get('/api/management/pending-counts', populateAuth, async (req, res) => {
   try {
     // Management gets the full review queue; Discord-Staff-only viewers get
     // just the DS-owned counts. User reports and ban requests are reviewed
-    // on the Discord Staff page, so they count toward the DS badge —
+    // on the Discord Staff page, so they count toward the DS badge -
     // never toward Management's badge/total/notification.
     const mgmt = MGMT_ROLES.includes(req.role);
     const dsView = discordStaffTierFlags(req.memberRoles, req.userId).canViewDiscordStaff;
@@ -8553,7 +8553,7 @@ app.get('/api/management/pending-counts', populateAuth, async (req, res) => {
     res.json({ jobs, licenses, appeals, businesses, loa, expungements, banRequests, userReports, dsTotal, total: jobs + licenses + appeals + businesses + loa + expungements });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-// CAD audit trail (warrants, jail, fines, panics, expungements…).
+// CAD audit trail (warrants, jail, fines, panics, expungements...).
 app.get('/api/management/cad-audit', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const limit = Math.min(300, Math.max(10, Number(req.query.limit || 100)));
@@ -8590,7 +8590,7 @@ app.get('/api/management/trainings', requireMember(), async (req, res) => {
 app.get('/api/management/trainings/trainees', requireMember(), async (req, res) => {
   try {
     if (!(await trainingAccess(req))) return res.status(403).json({ error: 'Training Team or management only.' });
-    // NOTE: Discord defaults members?role= to limit=1 — without &limit=1000
+    // NOTE: Discord defaults members?role= to limit=1 - without &limit=1000
     // only the first role holder came back and got shown as the lone 'trainee'.
     const members = await discordRest('GET', `/guilds/${GUILD_ID}/members?role=${TRAINEE_ROLE_ID}&limit=1000`).catch(() => []);
     const list = (Array.isArray(members) ? members : []).filter((m) => m.user && !m.user.bot);
@@ -8616,7 +8616,7 @@ app.get('/api/management/trainings/trainees', requireMember(), async (req, res) 
       const fs = firstShift.get(id) || null;
       return { discordId: id, username: list.find((m) => String(m.user?.id) === id)?.user?.username || null, robloxName: nameMap.get(id) || null, trainings: a.count, passes: a.passes, lastTrainingAt: a.lastAt, trained: a.passes > 0, firstShiftAt: fs, firstShiftDone: !!fs };
     }).sort((a, b) => String(a.username || a.robloxName || '').localeCompare(String(b.username || b.robloxName || '')))
-      // Already onboarded (did a first shift with no recorded pass — e.g.
+      // Already onboarded (did a first shift with no recorded pass - e.g.
       // trained before session tracking existed): they're staff, not trainees.
       .filter((t) => !(t.firstShiftDone && !t.trained));
     res.json({ trainees });
@@ -8730,7 +8730,7 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
     for (const q of quizRows || []) { const k = String(q.discordId); if (!quizByUser.has(k)) quizByUser.set(k, []); quizByUser.get(k).push(q); }
     // Chip only for attempts made under THIS training's open quiz
     // (stamped trainingId). Never fall back to the trainee's latest
-    // attempt overall — that showed the previous training's result
+    // attempt overall - that showed the previous training's result
     // on a new training's attendee row.
     const quizFor = (trainingId, discordId) => { const list = quizByUser.get(String(discordId)) || []; const hit = list.find((q) => q.trainingId && String(q.trainingId) === String(trainingId)) || null; return hit ? { score: hit.score, total: hit.total, passed: !!hit.passed, at: hit.createdAt } : null; };
     const reqRoles = v.isTrainee ? [TRAINEE_ROLE_ID] : await memberRoleIdsApi(req.userId).catch(() => []);
@@ -8749,7 +8749,7 @@ app.post('/api/trainings', requireMember(), async (req, res) => {
     const existing = await StaffTraining.findOne({ guildId: GUILD_ID, trainerId: req.userId, status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) }, visibleToTrainees: { $ne: false } }).sort({ startAt: -1 }).lean().catch(() => null);
     if (existing) return res.status(409).json({ error: `You already have a published training announcement (starts ${new Date(existing.startAt).toLocaleString()}). Cancel or complete it before publishing another.` });
     // Web-created trainings start hidden from trainees. The trainer
-    // publishes with the “Make visible to trainees” button (PATCH
+    // publishes with the "Make visible to trainees" button (PATCH
     // action=publish), which applies the 30-player rule and posts
     // the Discord announcement at that point.
     const trainingId = crypto.randomBytes(5).toString('hex').toUpperCase();
@@ -8784,7 +8784,7 @@ async function trainingBannersApi() {
   if (!(await _bannerUsable(bottom))) bottom = await _findBannerInChannel('Arkansas-footer.png');
   const topOk = await _bannerUsable(top), bottomOk = await _bannerUsable(bottom);
   _trainingBannerCache = { at: Date.now(), top: topOk ? top : null, bottom: bottomOk ? bottom : null };
-  if (!topOk || !bottomOk) console.error('[Trainings] banner images unavailable (top=%s bottom=%s) — posting without banners.', topOk, bottomOk);
+  if (!topOk || !bottomOk) console.error('[Trainings] banner images unavailable (top=%s bottom=%s) - posting without banners.', topOk, bottomOk);
   return _trainingBannerCache;
 }
 async function sessionStartupActiveApi() {
@@ -8933,7 +8933,7 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
     if (action === 'attendee') {
       const traineeId = String(req.body?.traineeId || '');
       if (!traineeId) return res.status(400).json({ error: 'Missing trainee.' });
-      // Nobody records their own result — not even trainer/management
+      // Nobody records their own result - not even trainer/management
       // attendees. The host (or another trainer/manager) records it.
       if (traineeId === String(req.userId)) return res.status(403).json({ error: 'You cannot record your own training result. Ask the trainer hosting this training to record it.' });
       const scoresIn = req.body?.scores || {};
@@ -8967,17 +8967,17 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
         const notes = String(req.body?.notes || '').trim();
         const detail = `${scoreLines ? `**Scores**\n${scoreLines}\n` : ''}${notes ? `**Trainer notes**\n> ${notes}\n` : ''}**Training ID:** \`${doc.trainingId}\``;
         const mark = passed ? '<a:checkmark:1482036290022015014>' : '<a:xmark:1482372774684000306>';
-        await sendDM(traineeId, { components: [C.container(C.text(`# ${mark} Training Result — ${passed ? 'Passed' : 'Failed'}\n<@${traineeId}>, your result for this staff training has been recorded by <@${doc.trainerId}>.\n\n${detail}`))] }).catch(() => null);
+        await sendDM(traineeId, { components: [C.container(C.text(`# ${mark} Training Result - ${passed ? 'Passed' : 'Failed'}\n<@${traineeId}>, your result for this staff training has been recorded by <@${doc.trainerId}>.\n\n${detail}`))] }).catch(() => null);
         if (String(doc.trainerId) && String(doc.trainerId) !== String(traineeId)) {
           const recordedBy = String(req.userId) !== String(doc.trainerId) ? `\nRecorded by <@${req.userId}>.` : '';
-          await sendDM(doc.trainerId, { components: [C.container(C.text(`# ${mark} Training Result Recorded — ${passed ? 'Passed' : 'Failed'}\nA result has been recorded for <@${traineeId}> on your training.${recordedBy}\n\n${detail}`))] }).catch(() => null);
+          await sendDM(doc.trainerId, { components: [C.container(C.text(`# ${mark} Training Result Recorded - ${passed ? 'Passed' : 'Failed'}\nA result has been recorded for <@${traineeId}> on your training.${recordedBy}\n\n${detail}`))] }).catch(() => null);
         }
         // Mirror the bot: post the result container to the training
         // results channel. Web-recorded results were DM-only before,
         // so they never appeared there.
         try {
           const banners = await trainingBannersApi().catch(() => null);
-          const scoreFmt = (v) => (v === null || v === undefined ? '—' : `${v}/10`);
+          const scoreFmt = (v) => (v === null || v === undefined ? '-' : `${v}/10`);
           const rLines = [
             `## Staff Training Results\n-# CC: <@${traineeId}> | <@${doc.trainerId}>`,
             `<@${traineeId}>, you have reached the end of this training. Your result and score breakdown are below.`,
@@ -9261,16 +9261,16 @@ const Handbook = mongoose.model('Handbook', new mongoose.Schema({}, { strict: fa
 const HandbookChangePost = mongoose.model('HandbookChangePost', new mongoose.Schema({}, { strict: false }));
 function handbookChangeLines(oldTitle, oldSections, newTitle, newSections) {
   const lines = [];
-  if (String(oldTitle || '') !== String(newTitle || '')) lines.push(`Title changed: “${String(oldTitle || '').slice(0, 80)}” → “${String(newTitle || '').slice(0, 80)}”`);
+  if (String(oldTitle || '') !== String(newTitle || '')) lines.push(`Title changed: "${String(oldTitle || '').slice(0, 80)}" → "${String(newTitle || '').slice(0, 80)}"`);
   const oldById = new Map((Array.isArray(oldSections) ? oldSections : []).map((s) => [String(s?.id || ''), s]));
   const newIds = new Set((Array.isArray(newSections) ? newSections : []).map((s) => String(s?.id || '')));
   for (const s of newSections || []) {
     const old = oldById.get(String(s?.id || ''));
-    if (!old) lines.push(`+ Section added: “${String(s.heading || 'Untitled').slice(0, 80)}”`);
-    else if (String(old.heading || '') !== String(s.heading || '') || String(old.body || '') !== String(s.body || '')) lines.push(`~ Section edited: “${String(s.heading || old.heading || 'Untitled').slice(0, 80)}”`);
+    if (!old) lines.push(`+ Section added: "${String(s.heading || 'Untitled').slice(0, 80)}"`);
+    else if (String(old.heading || '') !== String(s.heading || '') || String(old.body || '') !== String(s.body || '')) lines.push(`~ Section edited: "${String(s.heading || old.heading || 'Untitled').slice(0, 80)}"`);
   }
   for (const s of oldSections || []) {
-    if (!newIds.has(String(s?.id || ''))) lines.push(`- Section removed: “${String(s.heading || 'Untitled').slice(0, 80)}”`);
+    if (!newIds.has(String(s?.id || ''))) lines.push(`- Section removed: "${String(s.heading || 'Untitled').slice(0, 80)}"`);
   }
   return lines.slice(0, 12);
 }
@@ -9303,7 +9303,7 @@ async function handbookAuth(req, area) {
     return { ok: !!discordStaffTierFlags(roles, payload.sub).canViewDiscordStaff, canEdit };
   }
   if (area === 'administration') return { ok: canEdit, canEdit };
-  // Trainings handbook: Training Team / management only — trainees
+  // Trainings handbook: Training Team / management only - trainees
   // (member role + Trainee Discord role) must NOT see it.
   if (area === 'trainings') {
     if (canEdit || MGMT_ROLES.includes(role)) return { ok: true, canEdit };
@@ -9657,7 +9657,7 @@ app.get('/api/admin/role-audit', requireRole(['administration', 'ownership']), a
 // ─── Verified members (Administration → Verified Members) ─────────────
 const _robloxNameCache = new Map();
 // Batch username → Roblox ID lookup (cached) for filling robloxId on
-// ER:LC player entries that arrive without one — the frontend uses the
+// ER:LC player entries that arrive without one - the frontend uses the
 // id to fetch avatar headshots + profile links.
 const _robloxIdByName = new Map();
 async function robloxIdsForUsernames(names) {
@@ -9681,7 +9681,7 @@ async function enrichPlayerIds(list) {
   return arr.map((p) => (!p?.robloxId && p?.username && byName.has(String(p.username).toLowerCase())) ? { ...p, robloxId: byName.get(String(p.username).toLowerCase()) } : p);
 }
 // Roblox headshot URLs (head + shoulders) for player/staff lists. Done
-// server-side because thumbnails.roblox.com sends no CORS headers — the
+// server-side because thumbnails.roblox.com sends no CORS headers - the
 // browser fetch the frontend used before always failed silently and the
 // UI fell back to letter placeholders forever. Cached 10 min per user id
 // (nulls cached too, for accounts whose headshot is still Pending).
@@ -9734,7 +9734,7 @@ async function robloxNamesForIds(ids) {
   return _robloxNameCache;
 }
 // The bot's Verification docs store { discordId, robloxId, verifiedAt }
-// only — no robloxUsername. Resolve the name from the id (and backfill
+// only - no robloxUsername. Resolve the name from the id (and backfill
 // it onto the doc) so username-based features (teleport-to-player,
 // shift character, appeal eligibility) work for bot-verified users,
 // not just users who linked through the website's Play page.
@@ -9755,7 +9755,7 @@ app.get('/api/admin/verifications', requireRole(['administration', 'ownership'])
     await robloxNamesForIds(rows.map((r) => r.robloxId));
     const list = staffCache.data;
     const byId = Array.isArray(list) ? new Map(list.map((s) => [s.discordId, s.username])) : new Map();
-    // The staff cache only covers tracked staff — resolve everyone else
+    // The staff cache only covers tracked staff - resolve everyone else
     // directly from Discord so the list shows usernames, not raw IDs.
     const nameCache = new Map();
     const resolvedNames = await Promise.all(rows.map(async (r) => {
@@ -9810,7 +9810,7 @@ app.delete('/api/admin/verifications/:discordId', requireRole(['administration',
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── Training knowledge quiz (auto-graded; one part of a hosted training —
+// ─── Training knowledge quiz (auto-graded; one part of a hosted training -
 // passing awards NO role) + editable training requirements ───
 // Requirements live in GuildConfig.settings (trainingMinPlayers /
 // trainingQuizPassScore), edited in Administration → Training
@@ -9857,7 +9857,7 @@ const QUIZ_QUESTIONS = [
   { id: 'sev', prompt: 'What does SEV stand for?', type: 'exact', accepted: ['staff evasion'], answerLabel: 'Staff Evasion' },
   // Keyword grading is meaning-based: each group is a concept with
   // many synonym phrasings, and `needed` says how many of the
-  // concepts must be present — right idea in own words passes, not
+  // concepts must be present - right idea in own words passes, not
   // just word-for-word matches.
   { id: 'chaotic', prompt: 'A mod scene in-game is chaotic and out of control. Walk me through exactly what you do.', type: 'keywords', needed: 2, groups: [['calm', 'calm down', 'settle', 'de-escalate', 'deescalate', 'take control', 'gain control'], ['figure out', 'find out', 'investigate', 'what happened', 'figure it out', 'assess', 'look into', 'looking into', 'check what', 'get the facts', 'hear both', 'hear them out', 'listen to both', 'sort out', 'understand what', 'find what'], ['punish', 'punishment', 'take action', 'enforcement', 'warn', 'kick', 'ban', 'consequence', 'deal with', 'action against']], answerLabel: 'Calm the scene down by explaining, figure out what happened, then punish accordingly.' },
   { id: 'avatar', prompt: 'A player has an unrealistic avatar and refuses to change it when asked. What do you do?', type: 'keywords', groups: [['multiple asks', 'asked multiple', 'multiple times', 'after asking', 'warned multiple', 'told multiple', 'ask multiple', 'several', 'chances', 'chance', 'warn', 'warned', 'warnings', 'repeatedly', 'more than once', 'ask them', 'told them', 'still refuses'], ['kick']], answerLabel: 'Ask them multiple times to change it; if they still refuse, kick them.' },
@@ -9899,11 +9899,11 @@ app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
     const v = await trainingViewer(req);
     if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'The training quiz is for trainees and the Training Team only.' });
     const openFor = v.isTrainer ? null : await quizOpenForUser(req.userId);
-    if (!v.isTrainer && !openFor) return res.status(403).json({ error: 'The training quiz is not open for you yet — it opens when your trainer starts the quiz for your training in Manage Trainings.' });
+    if (!v.isTrainer && !openFor) return res.status(403).json({ error: 'The training quiz is not open for you yet - it opens when your trainer starts the quiz for your training in Manage Trainings.' });
     const ts = await trainingSettings();
     const last = await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).select('createdAt').lean().catch(() => null);
     if (last?.createdAt && Date.now() - new Date(last.createdAt).getTime() < 120000) {
-      return res.status(429).json({ error: 'Wait a couple of minutes between attempts — read through the corrections first.' });
+      return res.status(429).json({ error: 'Wait a couple of minutes between attempts - read through the corrections first.' });
     }
     const answers = (req.body && typeof req.body.answers === 'object' && req.body.answers !== null) ? req.body.answers : {};
     const results = gradeQuiz(answers);
@@ -9915,7 +9915,7 @@ app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
       results: results.map((r) => ({ id: r.id, correct: r.correct })),
       createdAt: new Date(),
     });
-    // The quiz is only one part of a training — passing it awards no
+    // The quiz is only one part of a training - passing it awards no
     // role. Trainers record the real pass/fail per attendee on the
     // training itself.
     await writeAudit(req.userId, passed ? 'training_quiz.pass' : 'training_quiz.attempt', 'quiz_attempt', String(attempt._id), { score, total: QUIZ_QUESTIONS.length });
@@ -10073,7 +10073,7 @@ app.put('/api/admin/training-settings', requireRole(['administration', 'ownershi
 
 // ─── Watchdog tuning (Administration → Watchdog) ───
 // Stored loose in GuildConfig.settings.watchdog; the bot (utils/
-// watchdog.js loadWatchdogSettings) reads it live — poll cadence and
+// watchdog.js loadWatchdogSettings) reads it live - poll cadence and
 // thresholds apply without a redeploy. Bot env off-switches
 // (WATCHDOG_AVATAR_SCAN=off etc.) still win over the panel toggles.
 const WATCHDOG_SETTING_DEFAULTS = { pollSeconds: 20, heuristicMinKills: 2, massMinKills: 3, heuristicWindowMinutes: 10, aiKills: true, avatarScan: true, avatarVision: true, nameScan: true, savezoneProtection: true, savezoneKick: true, savezoneRadius: 200 };
@@ -10097,7 +10097,7 @@ app.put('/api/admin/watchdog-settings', requireRole(['administration', 'ownershi
     const heuristicWindowMinutes = num(body.heuristicWindowMinutes, 1, 60);
     const savezoneRadius = num(body.savezoneRadius, 60, 600);
     if (pollSeconds === null || heuristicMinKills === null || massMinKills === null || heuristicWindowMinutes === null || savezoneRadius === null) {
-      return res.status(400).json({ error: 'Poll interval 10–300s, heuristic kills 2–20, mass kills 3–50, window 1–60 minutes, savezone radius 60–600px.' });
+      return res.status(400).json({ error: 'Poll interval 10-300s, heuristic kills 2-20, mass kills 3-50, window 1-60 minutes, savezone radius 60-600px.' });
     }
     if (massMinKills < heuristicMinKills) return res.status(400).json({ error: 'Mass-RDM kills must be at least the heuristic kills threshold.' });
     const bool = (v, d) => (v === undefined || v === null) ? d : !!v;
@@ -10386,7 +10386,7 @@ app.get('/api/public/player/:id', async (req, res) => {
     const ip = req.ip || 'unknown';
     const now = Date.now();
     const hits = (_pubPlayerHits.get(ip) || []).filter((t) => now - t < 60000);
-    if (hits.length >= 30) return res.status(429).json({ error: 'Too many lookups — try again in a minute.' });
+    if (hits.length >= 30) return res.status(429).json({ error: 'Too many lookups - try again in a minute.' });
     hits.push(now); _pubPlayerHits.set(ip, hits);
     const characters = await CadCharacter.find({ guildId: GUILD_ID, discordId: id }).select('name division callsign robloxUsername available licensePointsDemerit').lean().catch(() => []);
     if (!characters.length) return res.status(404).json({ found: false, error: 'No CAD character found for this user.' });
@@ -10531,7 +10531,7 @@ app.patch('/api/admin/changelog/:id', requireRole(['ownership']), async (req, re
     if (CHANGELOG_TAGS.includes(req.body?.tag)) set.tag = req.body.tag;
     if (typeof req.body?.pinned === 'boolean') set.pinned = req.body.pinned;
     if (req.body?.audience === 'staff' || req.body?.audience === 'public') {
-      if (req.body.audience !== (doc.audience === 'staff' ? 'staff' : 'public') && doc.discordRelayedAt) return res.status(400).json({ error: 'This entry is already posted to Discord — its audience (public/staff) can no longer be changed.' });
+      if (req.body.audience !== (doc.audience === 'staff' ? 'staff' : 'public') && doc.discordRelayedAt) return res.status(400).json({ error: 'This entry is already posted to Discord - its audience (public/staff) can no longer be changed.' });
       set.audience = req.body.audience;
     }
     if (typeof req.body?.published === 'boolean') { set.published = req.body.published; if (req.body.published && doc.published !== true) set.publishedAt = new Date(); }
@@ -10550,11 +10550,11 @@ app.delete('/api/admin/changelog/:id', requireRole(['ownership']), async (req, r
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // Unified status timeline: recent applications + appeals for one Discord
-// ID (public, rate-limited, minimal disclosure — same pattern as ban-check).
+// ID (public, rate-limited, minimal disclosure - same pattern as ban-check).
 app.get('/api/public/appeal-check', rateLimit('appealcheck', 60000, 15), async (req, res) => {
   try {
     const id = String(req.query.discordId || '').trim();
-    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17–20 digits).' });
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Enter a valid Discord User ID (17-20 digits).' });
     const [apps, appeals] = await Promise.all([
       ApplicationSubmission.find({ guildId: GUILD_ID, applicantId: id }).sort({ createdAt: -1 }).limit(5).lean().catch(() => []),
       Appeal.find({ guildId: GUILD_ID, discordId: id }).sort({ createdAt: -1 }).limit(5).lean().catch(() => []),
@@ -10633,7 +10633,7 @@ app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, r
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // Chronological merge of every dossier source into one timeline
-// (newest first) — infractions, mod cases, tickets opened/handled,
+// (newest first) - infractions, mod cases, tickets opened/handled,
 // appeals, LOAs and shifts.
 app.get('/api/management/dossier/:id/timeline', requireRole(DOSSIER_ROLES), async (req, res) => {
   try {
@@ -10654,8 +10654,8 @@ app.get('/api/management/dossier/:id/timeline', requireRole(DOSSIER_ROLES), asyn
       ...staffInfr.map(i => ev('Staff infraction', i.timestamp || i.createdAt, i.type || i.infractionType || 'Infraction', String(i.reason || i.description || '').slice(0, 200) || null)),
       ...dsInfr.map(i => ev('Discord infraction', i.timestamp || i.createdAt, i.type || i.infractionType || 'Infraction', String(i.reason || i.description || '').slice(0, 200) || null)),
       ...modCases.map(c => ev('Mod case', c.timestamp || c.createdAt, c.action || c.type || 'Case', String(c.reason || '').slice(0, 200) || null)),
-      ...tickets.map(t => ev('Ticket opened', t.createdAt, `#${t.ticketNumber ?? '—'} ${t.typeKey || t.type || 'ticket'}`, t.status || null)),
-      ...handled.map(t => ev('Ticket handled', t.closedAt || t.createdAt, `#${t.ticketNumber ?? '—'} ${t.typeKey || t.type || 'ticket'}`, t.status || null)),
+      ...tickets.map(t => ev('Ticket opened', t.createdAt, `#${t.ticketNumber ?? '-'} ${t.typeKey || t.type || 'ticket'}`, t.status || null)),
+      ...handled.map(t => ev('Ticket handled', t.closedAt || t.createdAt, `#${t.ticketNumber ?? '-'} ${t.typeKey || t.type || 'ticket'}`, t.status || null)),
       ...appeals.map(a => ev('Appeal', a.createdAt, a.type || 'Appeal', a.status || (a.reason ? String(a.reason).slice(0, 120) : null))),
       ...loas.map(l => ev('LOA', l.createdAt || l.startsAt, l.status || 'LOA', `${l.startsAt ? new Date(l.startsAt).toISOString().slice(0, 10) : '?'} → ${l.endsAt ? new Date(l.endsAt).toISOString().slice(0, 10) : '?'}`)),
       ...shifts.map(s => ev('Shift', s.startedAt, 'Shift', s.durationMs ? `${Math.round(s.durationMs / 3600e3 * 10) / 10}h` : (s.status || null))),
@@ -10666,7 +10666,7 @@ app.get('/api/management/dossier/:id/timeline', requireRole(DOSSIER_ROLES), asyn
 // ─── Giveaways: website connection to the bot's giveaway system ───
 // Shared `giveaways` collection (bot model Giveaway). The bot's 15s sweep
 // ends expired giveaways and announces winners; the website can list,
-// create (posts the bot's exact container — Join/Check Odds handled by
+// create (posts the bot's exact container - Join/Check Odds handled by
 // the bot) and end early.
 const Giveaway = mongoose.model('Giveaway', new mongoose.Schema({}, { strict: false }));
 app.get('/api/giveaways', requireMember(), async (req, res) => {
@@ -10683,13 +10683,13 @@ app.get('/api/giveaways/channels', requireRole(MGMT_ROLES), async (req, res) => 
     res.json({ channels: list });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-// Port of the bot's buildGiveawayContainer (commands/giveaway.js) — the
+// Port of the bot's buildGiveawayContainer (commands/giveaway.js) - the
 // website posts the bot's exact embed (same banner media, text and
 // in-container buttons) so web-created giveaways are indistinguishable
 // from bot-created ones: Join/Check Odds work, entries count up, and the
 // bot sweep ends + announces them. Banner URLs keep the bot's filenames
 // so prepareBannerFiles rewrites them to durable file attachments
-// (the bot's signed CDN links have expired — same fix as sessions).
+// (the bot's signed CDN links have expired - same fix as sessions).
 const GIVEAWAY_BANNER_TOP = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576643757359763599/Arkansas_Banner.png?ex=6b0dab6c&is=6b0c59ec&hm=042997752f098a84f032013aca4835888cf5641fd878e00e0ab9ef4fed97bc51';
 const GIVEAWAY_BANNER_BOTTOM = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
 function buildGiveawayContainer({ prize, hostMention, pingContent, entries, winners, unixEnd, giveawayId }) {
@@ -10722,7 +10722,7 @@ app.post('/api/giveaways', requireRole(MGMT_ROLES), async (req, res) => {
     const winnerCount = Math.min(10, Math.max(1, parseInt(req.body?.winnerCount, 10) || 1));
     const minutes = Math.min(60 * 24 * 30, Math.max(1, parseInt(req.body?.durationMinutes, 10) || 60));
     const ch = await discordRest('GET', `/channels/${channelId}`).catch(() => null);
-    if (!ch || ![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel cannot receive giveaways — pick a text or announcement channel the bot can post in.' });
+    if (!ch || ![0, 5].includes(ch.type)) return res.status(400).json({ error: 'That channel cannot receive giveaways - pick a text or announcement channel the bot can post in.' });
     // Ping scope mirrors the bot's /giveaway create exactly: @everyone,
     // @here, a role mention, or none. The ping is its own throwaway
     // message (deleted right away); the container CC line is the record.
@@ -10757,7 +10757,7 @@ app.post('/api/giveaways', requireRole(MGMT_ROLES), async (req, res) => {
     });
     const prep = await prepareBannerFiles([container]).catch(() => null);
     const sent = await sendChannelMessage(channelId, prep ? { components: prep.components, files: prep.files } : { components: [container] });
-    if (!sent?.id) { await Giveaway.deleteOne({ _id: doc._id }).catch(() => {}); return res.status(502).json({ error: 'Discord rejected the giveaway post — check the bot can post in that channel.' }); }
+    if (!sent?.id) { await Giveaway.deleteOne({ _id: doc._id }).catch(() => {}); return res.status(502).json({ error: 'Discord rejected the giveaway post - check the bot can post in that channel.' }); }
     await Giveaway.updateOne({ _id: doc._id }, { $set: { messageId: sent.id } });
     await writeAudit(req.userId, 'giveaway.create', 'giveaway', String(doc._id), { prize, winnerCount, channelId, ping: pingChoice, pingContent: pingContent || null }).catch(() => {});
     res.status(201).json({ success: true, giveawayId: String(doc._id), messageId: sent.id });
@@ -10828,7 +10828,7 @@ async function webControlGate(req, res, next) {
       try { const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET); if (d?.sub && d.type !== 'cad') sub = d.sub; } catch {}
     }
     if (sub && (sub === (await getGuildOwnerId().catch(() => null)) || await isWebDeveloper(sub).catch(() => false))) return next();
-    if (state.siteLocked) return res.status(403).json({ error: 'The website is locked by the server owner — only they can access it right now.', webLocked: true });
+    if (state.siteLocked) return res.status(403).json({ error: 'The website is locked by the server owner - only they can access it right now.', webLocked: true });
     const mod = webModuleForApiPath(path);
     if (mod && state.lockedModules.includes(mod)) return res.status(403).json({ error: 'This module is locked by the server owner.', webLocked: true, module: mod });
     return next();
@@ -10860,7 +10860,7 @@ app.get('/api/webcontrol/status', async (req, res) => {
 // Web Control lock, this password-only endpoint lifts the SITE lock from
 // the lock screen. Password: the WEBCONTROL_EMERGENCY_PASSWORD env var
 // wins when set; otherwise the SHA-256 hash below (chosen by the server
-// owner — plaintext is never stored). Rate-limited, constant-time
+// owner - plaintext is never stored). Rate-limited, constant-time
 // compare, and every use lands in the Web Control history + audit log.
 const _wcEmergencyHash = (s) => require('crypto').createHash('sha256').update(String(s)).digest('hex');
 const WC_EMERGENCY_PASSWORD_SHA256 = '857f6e61ac3a1ce309b74b5272bec553c478932bc029648fa095c7955485ae5f';
@@ -10891,7 +10891,7 @@ app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5)
 });
 // ── Web Developers ────────────────────────────────────────────────────────
 // People the PHYSICAL Discord server owner grants full website access
-// (Web Control locks, Bot Control, every page — they resolve to the
+// (Web Control locks, Bot Control, every page - they resolve to the
 // 'ownership' role). Only the guild owner may add/remove them, and every
 // change requires the owner password (same one as emergency unlock).
 async function requirePhysicalOwner(req, res, next) {
@@ -10992,7 +10992,7 @@ app.patch('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
     const byName = req.username || 'Server Owner';
     let nextMods = null;
     if (hasLock && req.body.siteLocked !== prevLocked) {
-      entries.push({ at: now, by: req.userId, byName, action: req.body.siteLocked ? 'site_locked' : 'site_unlocked', detail: req.body.siteLocked ? 'Website locked — only the server owner can access it' : 'Website unlocked — back to normal access' });
+      entries.push({ at: now, by: req.userId, byName, action: req.body.siteLocked ? 'site_locked' : 'site_unlocked', detail: req.body.siteLocked ? 'Website locked - only the server owner can access it' : 'Website unlocked - back to normal access' });
     }
     if (hasMods) {
       const wanted = [...new Set(req.body.lockedModules)];
@@ -11008,7 +11008,7 @@ app.patch('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
       }
     }
     if (!entries.length) return res.status(400).json({ error: 'No change.' });
-    // Atomic $set/$push upsert keyed on guildId — no load-modify-save on
+    // Atomic $set/$push upsert keyed on guildId - no load-modify-save on
     // the schema-less doc, so a change can never silently fail to persist;
     // any duplicate singleton docs are collapsed afterwards.
     const update = { $set: { updatedBy: req.userId, updatedAt: now }, $push: { history: { $each: entries, $slice: -200 } } };
@@ -11157,7 +11157,7 @@ app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
     }
     const label = claimed.job.replace(/_/g, ' ');
     const text = decision === 'approved'
-      ? `### Job application approved\nYou are now a **${label}** — it shows on your civilian CAD character(s). Log your character back in to pick it up.${claimed.job === 'judge' ? '\n\nAs a judge you can sign or deny warrant requests from LEO in the civilian CAD.' : ''}`
+      ? `### Job application approved\nYou are now a **${label}** - it shows on your civilian CAD character(s). Log your character back in to pick it up.${claimed.job === 'judge' ? '\n\nAs a judge you can sign or deny warrant requests from LEO in the civilian CAD.' : ''}`
       : `### Job application DENIED\nYour **${label}** application was denied.${claimed.denyReason ? `\n\n**Reason**\n> ${claimed.denyReason}` : ''}`;
     await sendDM(claimed.discordId, { components: [C.container(C.text(text))] }).catch(() => null);
     await writeAudit(req.userId, `job.${decision}`, 'job_application', String(claimed._id), { job: claimed.job });
@@ -11185,23 +11185,23 @@ async function payOpenBounties(subjectName, captorId, captorLabel) {
       { new: true },
     ).lean().catch(() => null);
     if (!claimedB) continue;
-    await CivLedger.create({ guildId: GUILD_ID, discordId: String(captorId), robloxName: '', kind: 'income', amount: claimedB.amount, reason: `Bounty payout — ${claimedB.targetName}`, byId: String(captorId), createdAt: new Date() }).catch(() => null);
+    await CivLedger.create({ guildId: GUILD_ID, discordId: String(captorId), robloxName: '', kind: 'income', amount: claimedB.amount, reason: `Bounty payout - ${claimedB.targetName}`, byId: String(captorId), createdAt: new Date() }).catch(() => null);
     await writeAudit(String(captorId), 'bounty.payout', 'bounty', String(claimedB._id), { amount: claimedB.amount, target: claimedB.targetName }).catch(() => null);
-    await sendDM(claimedB.posterDiscordId, { components: [C.container(C.text(`### <a:checkmark:1482036290022015014> Bounty claimed\nYour $${Number(claimedB.amount).toLocaleString()} bounty on **${claimedB.targetName}** was paid out — they were jailed by ${captorLabel || 'an officer'}.`))] }).catch(() => null);
+    await sendDM(claimedB.posterDiscordId, { components: [C.container(C.text(`### <a:checkmark:1482036290022015014> Bounty claimed\nYour $${Number(claimedB.amount).toLocaleString()} bounty on **${claimedB.targetName}** was paid out - they were jailed by ${captorLabel || 'an officer'}.`))] }).catch(() => null);
     paid.push(claimedB);
   }
   return paid;
 }
 app.post('/api/cad/bounties', requireMember(), async (req, res) => {
   try {
-    if (!cadIsCivActor(req.cadChar)) return res.status(403).json({ error: 'Log in with a civilian character — or go off duty on your department character — to post a bounty.' });
+    if (!cadIsCivActor(req.cadChar)) return res.status(403).json({ error: 'Log in with a civilian character - or go off duty on your department character - to post a bounty.' });
     const targetName = String(req.body?.targetName || '').trim().slice(0, 64);
     const amount = Math.floor(Number(req.body?.amount));
     if (!targetName) return res.status(400).json({ error: 'Enter the wanted player\'s Roblox username.' });
     if (!Number.isFinite(amount) || amount < 10 || amount > 1000000) return res.status(400).json({ error: 'Bounty must be between $10 and $1,000,000.' });
     const { balance } = ledgerBalance(await civLedgerFor(req.userId));
-    if (balance < amount) return res.status(400).json({ error: `Insufficient funds — your balance is $${balance.toLocaleString()}, bounty needs $${amount.toLocaleString()}.` });
-    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: req.cadChar.robloxUsername || '', kind: 'expense', amount, reason: `Bounty escrow — ${targetName}`, byId: req.userId, createdAt: new Date() });
+    if (balance < amount) return res.status(400).json({ error: `Insufficient funds - your balance is $${balance.toLocaleString()}, bounty needs $${amount.toLocaleString()}.` });
+    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: req.cadChar.robloxUsername || '', kind: 'expense', amount, reason: `Bounty escrow - ${targetName}`, byId: req.userId, createdAt: new Date() });
     const doc = await Bounty.create({ guildId: GUILD_ID, posterDiscordId: req.userId, posterCharacterId: String(req.cadChar._id), posterName: `${req.cadChar.callsign} · ${req.cadChar.name}`, targetName, amount, status: 'open', createdAt: new Date() });
     await writeAudit(req.userId, 'bounty.post', 'bounty', String(doc._id), { targetName, amount }).catch(() => null);
     res.status(201).json({ success: true, bounty: doc.toObject() });
@@ -11221,7 +11221,7 @@ app.post('/api/cad/bounties/:id/cancel', requireMember(), async (req, res) => {
     if (String(doc.posterDiscordId) !== String(req.userId)) return res.status(403).json({ error: 'Only the poster can cancel this bounty.' });
     const cancelled = await Bounty.findOneAndUpdate({ _id: doc._id, status: 'open' }, { $set: { status: 'cancelled', cancelledAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!cancelled) return res.status(400).json({ error: 'This bounty is no longer open (already claimed or cancelled).' });
-    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: '', kind: 'income', amount: doc.amount, reason: `Bounty refund — ${doc.targetName}`, byId: req.userId, createdAt: new Date() }).catch(() => null);
+    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: '', kind: 'income', amount: doc.amount, reason: `Bounty refund - ${doc.targetName}`, byId: req.userId, createdAt: new Date() }).catch(() => null);
     await writeAudit(req.userId, 'bounty.cancel', 'bounty', String(doc._id), { amount: doc.amount, target: doc.targetName }).catch(() => null);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -11261,7 +11261,7 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
     if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'Only LEO board members can log arrests.' });
     const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
     const charge = String(req.body?.charge || '').trim().slice(0, 200);
-    if (!subjectName) return res.status(400).json({ error: 'Run a record check first — the arrest uses that subject.' });
+    if (!subjectName) return res.status(400).json({ error: 'Run a record check first - the arrest uses that subject.' });
     if (!charge) return res.status(400).json({ error: 'Enter the charge for this arrest.' });
     const minutes = Math.min(12, Math.max(0, Math.round(Number(req.body?.minutes || 0)) || 0)); // hard cap: max 12 minutes served
     const officerName = req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : null;
@@ -11381,7 +11381,7 @@ app.patch('/api/cad/expungements/:id', requireMember(), async (req, res) => {
       }
     }
     await writeAudit(req.userId, 'cad.expunge', 'expungement_request', String(doc._id), { status, characterName: doc.characterName, ...removed }).catch(() => null);
-    await sendDM(doc.discordId, { components: [C.container(C.text(status === 'approved' ? `### <a:checkmark:1482036290022015014> Record expunged\nYour expungement request for **${doc.characterName}** was approved${removed.warrants || removed.sentences ? ` — ${removed.warrants} warrant(s) and ${removed.sentences} jail record(s) removed.` : '.'}` : `### <a:xmark:1482372774684000306> Expungement denied\nYour expungement request for **${doc.characterName}** was denied.${denyReason ? `\n\n**Reason**\n> ${denyReason}` : ''}`))] }).catch(() => null);
+    await sendDM(doc.discordId, { components: [C.container(C.text(status === 'approved' ? `### <a:checkmark:1482036290022015014> Record expunged\nYour expungement request for **${doc.characterName}** was approved${removed.warrants || removed.sentences ? ` - ${removed.warrants} warrant(s) and ${removed.sentences} jail record(s) removed.` : '.'}` : `### <a:xmark:1482372774684000306> Expungement denied\nYour expungement request for **${doc.characterName}** was denied.${denyReason ? `\n\n**Reason**\n> ${denyReason}` : ''}`))] }).catch(() => null);
     res.json({ success: true, request: doc, removed });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -11625,13 +11625,13 @@ app.post('/api/civ-ledger', requireMember(), async (req, res) => {
       // verification record) so it shows in their Bank/Licenses
       // ledger. Previously a fine whose record check returned no
       // character was stored with a null Discord ID under the
-      // officer-typed subject text only — invisible to the civilian.
+      // officer-typed subject text only - invisible to the civilian.
       const resolvedFine = await resolveMoneyTargetId({ discordId: req.body?.targetDiscordId, robloxName });
       discordId = resolvedFine.discordId || null;
       if (resolvedFine.robloxName) robloxName = resolvedFine.robloxName;
     } else {
       const biz = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'business_owner' }).catch(() => 0);
-      if (!biz) return res.status(403).json({ error: 'Only Business Owner job holders can record income/expenses — apply on the Licenses page.' });
+      if (!biz) return res.status(403).json({ error: 'Only Business Owner job holders can record income/expenses - apply on the Licenses page.' });
     }
     const entry = await CivLedger.create({ guildId: GUILD_ID, discordId, robloxName, kind, amount, reason, byId: req.userId, createdAt: new Date() });
     if (kind === 'fine' && discordId) {
@@ -11643,7 +11643,7 @@ app.post('/api/civ-ledger', requireMember(), async (req, res) => {
 });
 async function civLedgerFor(userId) {
   // Match ledger rows attached to this person: by Discord ID, or by
-  // any name the row may have been filed under — their characters'
+  // any name the row may have been filed under - their characters'
   // Roblox usernames AND RP names (fines are issued against the
   // record-check subject, often the RP name), plus their verified
   // Roblox username. Case-insensitive: rows store the name as typed
@@ -11673,7 +11673,7 @@ function ledgerBalance(rows) {
 // mirrors) with that Roblox username on file, a Discord verification
 // under that Roblox username, or a verified account found by mapping
 // the username to a Roblox ID first. Previously only civ-division
-// characters with a non-empty robloxUsername matched — a verified
+// characters with a non-empty robloxUsername matched - a verified
 // person whose characters had no Roblox username recorded (or who
 // only had a department character) could never receive money.
 async function resolveMoneyTargetId({ discordId, robloxName }) {
@@ -11695,12 +11695,12 @@ async function resolveMoneyTargetId({ discordId, robloxName }) {
   }
   // Ledger history: covers people whose CAD character has no Roblox
   // username linked (and no Verification) but who have sent/received
-  // money before — matched by the Roblox name stamped on their
+  // money before - matched by the Roblox name stamped on their
   // entries, or by the display name in past transfer reasons (which
   // is the sender's Discord username, e.g. "Transfer from jeffy_1").
   const led = await CivLedger.findOne({ guildId: GUILD_ID, robloxName: rx }).sort({ createdAt: -1 }).select('discordId robloxName').lean().catch(() => null);
   if (led?.discordId) return { discordId: String(led.discordId), robloxName: led.robloxName || name };
-  const ledTx = await CivLedger.findOne({ guildId: GUILD_ID, reason: new RegExp(`^Transfer (?:from|to) ${escapeRegExp(name)}(?:\\s*—|$)`, 'i') }).sort({ createdAt: -1 }).select('counterpartyDiscordId robloxName').lean().catch(() => null);
+  const ledTx = await CivLedger.findOne({ guildId: GUILD_ID, reason: new RegExp(`^Transfer (?:from|to) ${escapeRegExp(name)}(?:\\s*[-—]|$)`, 'i') }).sort({ createdAt: -1 }).select('counterpartyDiscordId robloxName').lean().catch(() => null);
   if (ledTx?.counterpartyDiscordId) return { discordId: String(ledTx.counterpartyDiscordId), robloxName: ledTx.robloxName || name };
   return { discordId: '', robloxName: name };
 }
@@ -11717,17 +11717,17 @@ app.post('/api/cad/admin/money', requireMember(), async (req, res) => {
     const resolvedTarget = await resolveMoneyTargetId({ discordId: req.body?.discordId, robloxName: String(req.body?.robloxName || '').trim().slice(0, 60) });
     const targetId = resolvedTarget.discordId;
     let robloxName = resolvedTarget.robloxName;
-    if (!targetId) return res.status(400).json({ error: 'No CAD character, verified Roblox account, or past-transfer name found for that username — check the spelling, or use their Discord ID.' });
+    if (!targetId) return res.status(400).json({ error: 'No CAD character, verified Roblox account, or past-transfer name found for that username - check the spelling, or use their Discord ID.' });
     if (!robloxName) {
       const ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: targetId }).lean().catch(() => null);
       robloxName = ch?.robloxUsername || '';
     }
     if (mode === 'remove') {
       const { balance: bal } = ledgerBalance(await civLedgerFor(targetId).catch(() => []));
-      if (amount > bal) return res.status(400).json({ error: `They only have $${bal.toLocaleString()} — you can't remove $${amount.toLocaleString()}.` });
+      if (amount > bal) return res.status(400).json({ error: `They only have $${bal.toLocaleString()} - you can't remove $${amount.toLocaleString()}.` });
     }
     const reasonRaw = String(req.body?.reason || '').trim().slice(0, 200);
-    const reason = reasonRaw ? `Admin ${mode === 'remove' ? 'debit' : 'credit'} — ${reasonRaw}` : `Admin ${mode === 'remove' ? 'debit' : 'credit'}`;
+    const reason = reasonRaw ? `Admin ${mode === 'remove' ? 'debit' : 'credit'} - ${reasonRaw}` : `Admin ${mode === 'remove' ? 'debit' : 'credit'}`;
     const entry = await CivLedger.create({ guildId: GUILD_ID, discordId: targetId, robloxName, kind: mode === 'remove' ? 'expense' : 'income', amount, reason, byId: req.userId, createdAt: new Date() });
     await writeAudit(req.userId, mode === 'remove' ? 'cad.money_remove' : 'cad.money_add', 'civ_ledger', String(entry._id), { amount, discordId: targetId, robloxName, reason: reasonRaw || null });
     const dmText = mode === 'remove'
@@ -11740,7 +11740,7 @@ app.post('/api/cad/admin/money', requireMember(), async (req, res) => {
 });
 // CAD Admin: every created character, grouped by person (Discord
 // identity) so a department character + its linked civilian mirror
-// show as ONE person with all their characters — never twice.
+// show as ONE person with all their characters - never twice.
 // Management/Dept Admin see all divisions; department heads only
 // their own. Each person carries their ledger balance + unpaid
 // fines (same rules as civLedgerFor/ledgerBalance) for money admin.
@@ -11792,7 +11792,7 @@ app.get('/api/cad/admin/characters', requireMember(), async (req, res) => {
       g.displayName = g.characters.find((c) => !c.isMirror)?.name || g.characters[0]?.name || 'Unknown';
     }
     // Linked civilian mirrors are the same person as their department
-    // character — don't also list the mirror as its own character row
+    // character - don't also list the mirror as its own character row
     // (matches the CAD login list + MDT record check, which hide
     // mirrors). A mirror whose department character no longer exists
     // stays listed so the person doesn't vanish entirely.
@@ -11821,7 +11821,7 @@ app.patch('/api/civ-ledger/:id/pay', requireMember(), async (req, res) => {
     const rows = await civLedgerFor(req.userId);
     if (!rows.some((r) => String(r._id) === String(entry._id))) return res.status(403).json({ error: 'This fine is not yours to pay.' });
     const { balance } = ledgerBalance(rows);
-    if (balance < entry.amount) return res.status(400).json({ error: `Not enough money — balance $${balance.toLocaleString()} vs fine $${entry.amount.toLocaleString()}. Be in-game with a job to earn wages (paid every 30 min) or sell through your business first.` });
+    if (balance < entry.amount) return res.status(400).json({ error: `Not enough money - balance $${balance.toLocaleString()} vs fine $${entry.amount.toLocaleString()}. Be in-game with a job to earn wages (paid every 30 min) or sell through your business first.` });
     await CivLedger.updateOne({ _id: entry._id }, { $set: { status: 'paid', paidAt: new Date(), paidById: req.userId } });
     await writeAudit(req.userId, 'ledger.fine_pay', 'civ_ledger', String(entry._id), { amount: entry.amount, robloxName: entry.robloxName }).catch(() => null);
     const after = ledgerBalance(await civLedgerFor(req.userId));
@@ -11835,17 +11835,17 @@ app.post('/api/civ-ledger/transfer', requireMember(), async (req, res) => {
     const resolvedTargetTo = await resolveMoneyTargetId({ discordId: req.body?.targetDiscordId, robloxName: req.body?.robloxName });
     const targetId = resolvedTargetTo.discordId;
     const targetName = resolvedTargetTo.robloxName || String(req.body?.robloxName || '').trim();
-    if (!targetId) return res.status(400).json({ error: 'No CAD character, verified Roblox account, or past-transfer name found for that username — check the spelling, or use their Discord ID.' });
+    if (!targetId) return res.status(400).json({ error: 'No CAD character, verified Roblox account, or past-transfer name found for that username - check the spelling, or use their Discord ID.' });
     if (String(targetId) === String(req.userId)) return res.status(400).json({ error: "You can't send money to yourself." });
     const rows = await civLedgerFor(req.userId);
     const { balance } = ledgerBalance(rows);
-    if (balance < amount) return res.status(400).json({ error: `Not enough money — balance $${balance.toLocaleString()} vs $${amount.toLocaleString()}.` });
+    if (balance < amount) return res.status(400).json({ error: `Not enough money - balance $${balance.toLocaleString()} vs $${amount.toLocaleString()}.` });
     const note = String(req.body?.note || '').trim().slice(0, 200);
     const senderDisplay = (await cadResolveName(req.userId).catch(() => null)) || req.userId;
     const targetDisplay = targetName || (await cadResolveName(targetId).catch(() => null)) || targetId;
     const [outEntry, inEntry] = await Promise.all([
-      CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: req.cadChar?.robloxUsername || '', kind: 'expense', amount, reason: `Transfer to ${targetDisplay}${note ? ` — ${note}` : ''}`, byId: req.userId, counterpartyDiscordId: targetId, transferNote: note || null, createdAt: new Date() }),
-      CivLedger.create({ guildId: GUILD_ID, discordId: targetId, robloxName: targetName || '', kind: 'income', amount, reason: `Transfer from ${senderDisplay}${note ? ` — ${note}` : ''}`, byId: req.userId, counterpartyDiscordId: req.userId, transferNote: note || null, createdAt: new Date() }),
+      CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: req.cadChar?.robloxUsername || '', kind: 'expense', amount, reason: `Transfer to ${targetDisplay}${note ? ` - ${note}` : ''}`, byId: req.userId, counterpartyDiscordId: targetId, transferNote: note || null, createdAt: new Date() }),
+      CivLedger.create({ guildId: GUILD_ID, discordId: targetId, robloxName: targetName || '', kind: 'income', amount, reason: `Transfer from ${senderDisplay}${note ? ` - ${note}` : ''}`, byId: req.userId, counterpartyDiscordId: req.userId, transferNote: note || null, createdAt: new Date() }),
     ]);
     await sendDM(targetId, { components: [C.container(C.text(`### Money received\nYou received **$${amount.toLocaleString()}** from **${senderDisplay}**.${note ? `\n\n**Note**\n> ${note}` : ''}\n\nIt is in your ledger on the Bank page.`))] }).catch(() => null);
     await writeAudit(req.userId, 'ledger.transfer', 'civ_ledger', String(outEntry._id), { amount, targetId, inEntryId: String(inEntry._id) });
@@ -11890,7 +11890,7 @@ async function cadPanicScope(req) {
 app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
-    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline — CAD is paused until it is back.' });
+    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline - CAD is paused until it is back.' });
     if (ch.division === 'civ') return res.status(403).json({ error: 'The panic button is for on-duty division units only.' });
     const location = String(req.body?.location || '').trim().slice(0, 180) || 'Not provided';
     const panic = await CadPanic.create({
@@ -11923,7 +11923,7 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
     let call = null;
     try {
       call = await CadCall.create({
-        guildId: GUILD_ID, division: ch.division, type: 'PANIC — Officer Down', priority: 'P1', status: 'dispatched',
+        guildId: GUILD_ID, division: ch.division, type: 'PANIC - Officer Down', priority: 'P1', status: 'dispatched',
         location, description: `Panic button pressed by ${ch.callsign} · ${ch.name}.${nearestUnits.length ? ` Nearest: ${nearestUnits.map((n) => `${n.callsign} (${n.dist}m)`).join(', ')}.` : ''}`,
         subjectName: '', assignedCharacterId: String(assigned._id), assignedCallsign: assigned.callsign || ch.callsign,
         createdById: req.userId, createdByName: `${ch.callsign} · ${ch.name}`,
@@ -11933,7 +11933,7 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
     } catch {}
     await CadPanic.updateOne({ _id: panic._id }, { $set: { nearestUnits, callId: call ? String(call._id) : null } }).catch(() => null);
     // Panic alerts stay in-CAD only (dispatchers see them via the CAD
-    // panic feed + sound/browser notifications) — nothing is posted to
+    // panic feed + sound/browser notifications) - nothing is posted to
     // Discord. The panic record, P1 call and audit entry above remain.
     await writeAudit(req.userId, 'cad.panic', 'cad_panic', String(panic._id), { callsign: ch.callsign, division: ch.division, location, nearest: nearestUnits.map((n) => n.callsign), callId: call ? String(call._id) : null }).catch(() => null);
     res.status(201).json({ success: true, panic: { ...panic.toObject(), nearestUnits, callId: call ? String(call._id) : null }, call: call ? call.toObject() : null, nearestUnits });
@@ -12004,7 +12004,7 @@ app.patch('/api/businesses/:id/review', requireRole(STAFF_ROLES), async (req, re
       await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.ownerDiscordId, division: 'civ', isMirror: { $ne: true } }, { $set: { job: 'business_owner' } }).catch(() => null);
     }
     const text = decision === 'approved'
-      ? `### Business approved\nYour business **${claimed.businessName}** was approved and is now listed on the Businesses page. Your civilian character(s) now hold the Business Owner job — manage stock and shop info there.`
+      ? `### Business approved\nYour business **${claimed.businessName}** was approved and is now listed on the Businesses page. Your civilian character(s) now hold the Business Owner job - manage stock and shop info there.`
       : `### Business application DENIED\nYour application for **${claimed.businessName}** was denied.${claimed.denyReason ? `\n\n**Reason**\n> ${claimed.denyReason}` : ''}`;
     await sendDM(claimed.ownerDiscordId, { components: [C.container(C.text(text))] }).catch(() => null);
     await writeAudit(req.userId, `business.${decision}`, 'business', String(claimed._id), { name: claimed.businessName });
@@ -12025,7 +12025,7 @@ app.patch('/api/businesses/:id', requireMember(), async (req, res) => {
     if (action) {
       if (!invName) return res.status(400).json({ error: 'Item name is required.' });
       if (action === 'add') {
-        if (findItem()) return res.status(400).json({ error: 'That item is already stocked — restock it instead.' });
+        if (findItem()) return res.status(400).json({ error: 'That item is already stocked - restock it instead.' });
         inv.push({ name: invName, price: Math.max(0, Math.round(Number(req.body?.price || 0))), stock: Math.max(0, Math.round(Number(req.body?.stock || 0))) });
       } else if (action === 'remove') {
         const idx = inv.findIndex((i) => String(i.name || '').toLowerCase() === invName.toLowerCase());
@@ -12136,7 +12136,7 @@ async function checkQueueBacklog() {
   const ageMin = (Date.now() - new Date(oldest.createdAt).getTime()) / 60000;
   if (ageMin >= 5 && Date.now() - lastQueueAlertAt > 3600000) {
     lastQueueAlertAt = Date.now();
-    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## <:hazard:1516053028258451456> ER:LC relay backlog\nThe bot command queue has a command waiting over **${Math.round(ageMin)} minutes**: \`${String(oldest.command || '').slice(0, 120)}\`. The bot may be offline or stuck — ER:LC commands (hints, bans, permissions) will fail until it recovers.`))] }).catch(() => null);
+    await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## <:hazard:1516053028258451456> ER:LC relay backlog\nThe bot command queue has a command waiting over **${Math.round(ageMin)} minutes**: \`${String(oldest.command || '').slice(0, 120)}\`. The bot may be offline or stuck - ER:LC commands (hints, bans, permissions) will fail until it recovers.`))] }).catch(() => null);
   }
 }
 let _lastSweepAt = 0;
@@ -12149,7 +12149,7 @@ async function runCadSweeps() {
   for (const w of hearings) {
     await CadWarrant.updateOne({ _id: w._id }, { $set: { hearingReminded: true } }).catch(() => null);
     const ch = await CadCharacter.findOne({ guildId: GUILD_ID, $or: [{ name: w.subjectName }, { robloxUsername: w.subjectName }] }).lean().catch(() => null);
-    if (ch?.discordId) await sendDM(ch.discordId, { components: [C.container(C.text(`### Court hearing soon\nYour court hearing (${w.subjectName}) is at **${new Date(w.hearingAt).toLocaleString()}** — less than an hour away. Head in-game and be ready.`))] }).catch(() => null);
+    if (ch?.discordId) await sendDM(ch.discordId, { components: [C.container(C.text(`### Court hearing soon\nYour court hearing (${w.subjectName}) is at **${new Date(w.hearingAt).toLocaleString()}** - less than an hour away. Head in-game and be ready.`))] }).catch(() => null);
   }
   const licSoon = new Date(Date.now() + 72 * 3600000);
   const licChars = await CadCharacter.find({ guildId: GUILD_ID, $or: LICENSE_TYPES.map((t) => ({ [`license_${t}Expires`]: { $gte: new Date(), $lte: licSoon } })) }).lean().catch(() => []);
@@ -12184,8 +12184,8 @@ async function sampleStatus() {
         const online = new Set((st?.playerList || []).map((p) => String(p.username).split(':')[0].toLowerCase()));
         const isOn = (w) => w.robloxUsername && online.has(String(w.robloxUsername).toLowerCase());
         const docs = [
-          ...workers.filter(isOn).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: WAGE_RATES[w.job] || 450, reason: `Wage — ${String(w.job).replace(/_/g, ' ')} (30 min in-game)`, byId: 'system', createdAt: new Date() })),
-          ...onDuty.filter(isOn).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: 750, reason: `Duty wage — ${CAD_DIVISION_LABELS[w.division] || w.division} (30 min on duty)`, byId: 'system', createdAt: new Date() })),
+          ...workers.filter(isOn).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: WAGE_RATES[w.job] || 450, reason: `Wage - ${String(w.job).replace(/_/g, ' ')} (30 min in-game)`, byId: 'system', createdAt: new Date() })),
+          ...onDuty.filter(isOn).map((w) => ({ guildId: GUILD_ID, discordId: w.discordId, robloxName: w.robloxUsername, kind: 'income', amount: 750, reason: `Duty wage - ${CAD_DIVISION_LABELS[w.division] || w.division} (30 min on duty)`, byId: 'system', createdAt: new Date() })),
         ];
         if (docs.length) await CivLedger.insertMany(docs).catch(() => null);
       }
@@ -12216,7 +12216,7 @@ async function loaReminderTick() {
   try {
     const now = new Date();
     // NOTE: the "LOA ending soon" DM is sent by the BOT (utils/loa.js
-    // remindEndingSoonLOAs) — the API used to send a duplicate DM minutes
+    // remindEndingSoonLOAs) - the API used to send a duplicate DM minutes
     // later. The API keeps only the staff-channel overstay alerts below.
     const overdueSince = new Date(now.getTime() - 24 * 3600000);
     const overdue = await LeaveOfAbsence.find({
@@ -12228,7 +12228,7 @@ async function loaReminderTick() {
     for (const loa of overdue) {
       const daysOver = Math.max(1, Math.floor((now - new Date(loa.endsAt)) / 86400000));
       await sendChannelMessage(CH.LOA_REQUEST, {
-        components: [C.container(C.text('# <:hazard:1516053028258451456> LOA Overstay Check\n<@' + loa.discordId + '>\'s Leave of Absence ended ' + daysOver + ' day' + (daysOver === 1 ? '' : 's') + ' ago (' + fmtDiscordTs(loa.endsAt) + ') but is still marked approved.\n\nPlease confirm they have returned — if not, follow up or force-end it from Management → LOA.'))],
+        components: [C.container(C.text('# <:hazard:1516053028258451456> LOA Overstay Check\n<@' + loa.discordId + '>\'s Leave of Absence ended ' + daysOver + ' day' + (daysOver === 1 ? '' : 's') + ' ago (' + fmtDiscordTs(loa.endsAt) + ') but is still marked approved.\n\nPlease confirm they have returned - if not, follow up or force-end it from Management → LOA.'))],
         mentionRoles: [ROLES.LOA_REVIEWER],
       }).catch((e) => console.warn('[loa] overstay alert send failed:', e.message));
       await persistFields(LeaveOfAbsence, loa, { overstayNotifiedAt: new Date() }).catch(() => null);
