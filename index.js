@@ -107,6 +107,11 @@ async function ensureApiIndexes() {
     [AuditLog, { timestamp: -1 }],
     [AuditLog, { action: 1, timestamp: -1 }],
     [AuditLog, { actorId: 1, timestamp: -1 }],
+    [QuizAttempt, { guildId: 1, discordId: 1, createdAt: -1 }],
+    [AltLink, { guildId: 1, discordId: 1 }],
+    [AltLink, { guildId: 1, linkedDiscordId: 1 }],
+    [MapSample, { guildId: 1, at: -1 }],
+    [MapSample, { at: 1 }, { expireAfterSeconds: 7 * 86400 }],
   ];
   for (const [Model, keys, opts] of specs) {
     try { await Model.collection.createIndex(keys, opts || {}); }
@@ -9059,7 +9064,7 @@ app.delete('/api/admin/verifications/:discordId', requireRole(['administration',
 
 // ─── Training knowledge quiz (auto-graded; passing awards a Discord role) ───
 const QuizAttempt = mongoose.model('QuizAttempt', new mongoose.Schema({}, { strict: false }));
-QuizAttempt.index({ guildId: 1, discordId: 1, createdAt: -1 });
+// Indexes: see ensureApiIndexes (Model.index is not a Mongoose model API).
 const QUIZ_QUESTIONS = [
   { id: 'rdm', prompt: 'What does RDM stand for?', type: 'exact', accepted: ['random death match', 'random deathmatch'], answerLabel: 'Random Death Match' },
   { id: 'vdm', prompt: 'What does VDM stand for?', type: 'exact', accepted: ['vehicle death match', 'vehicle deathmatch'], answerLabel: 'Vehicle Death Match' },
@@ -9155,8 +9160,7 @@ app.put('/api/admin/quiz-settings', requireRole(['administration', 'ownership'])
 
 // ─── Alt detection (shared-Roblox link graph from Verifications) ───
 const AltLink = mongoose.model('AltLink', new mongoose.Schema({}, { strict: false }));
-AltLink.index({ guildId: 1, discordId: 1 });
-AltLink.index({ guildId: 1, linkedDiscordId: 1 });
+// (AltLink indexes live in ensureApiIndexes.)
 async function altBannedSet(ids) {
   const wanted = [...new Set((ids || []).map(String).filter(Boolean))];
   if (!wanted.length) return new Set();
@@ -10788,8 +10792,7 @@ app.patch('/api/businesses/:id', requireMember(), async (req, res) => {
 
 // ─── Live map history (position sampling + playback/heatmap data) ───
 const MapSample = mongoose.model('MapSample', new mongoose.Schema({}, { strict: false }));
-MapSample.index({ guildId: 1, at: -1 });
-MapSample.index({ at: 1 }, { expireAfterSeconds: 7 * 86400 });
+// (MapSample indexes live in ensureApiIndexes.)
 let mapSampling = false;
 async function sampleMapPositions() {
   if (mapSampling || mongoose.connection.readyState !== 1) return;
@@ -11017,6 +11020,9 @@ app.get('/api/management/funnel', requireRole(MGMT_ROLES), async (req, res) => {
     res.json({ licenses: await funnelFor(LicenseApplication, 'type'), jobs: await funnelFor(JobApplication, 'job') });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+
+// JSON 404 for anything unmatched (keeps the frontend proxy from surfacing raw Express HTML).
+app.use((req, res) => res.status(404).json({ error: 'Not found.' }));
 
 const _httpServer = app.listen(PORT, '0.0.0.0', () => console.log(`API running on port ${PORT}`));
 async function _fp(Model, where) {
