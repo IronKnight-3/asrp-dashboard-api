@@ -8460,6 +8460,15 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
       const open = action === 'quiz-open';
       await StaffTraining.updateOne({ _id: doc._id }, { $set: { quizOpen: open, ...(open ? { quizOpenedAt: new Date() } : {}) } }).catch(() => null);
       await writeAudit(req.userId, open ? 'training_quiz_opened' : 'training_quiz_closed', 'training', doc.trainingId, { attendees: (doc.attendees || []).length }).catch(() => null);
+      // Opening the quiz pings every attendee by DM so it actually
+      // "pops up" for them instead of silently appearing as a tab.
+      if (open) {
+        const epoch = Math.floor(new Date(doc.startAt).getTime() / 1000);
+        const attendeeIds = [...new Set((doc.attendees || []).map((a) => String(a.traineeId)).filter(Boolean))];
+        for (const tid of attendeeIds) {
+          await sendDM(tid, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> Training Quiz Open\n<@${tid}>, your trainer has opened the quiz for your staff training starting <t:${epoch}:R>.\n\nHead to the dashboard **Trainings \u2192 Training Quiz** to take it now. The quiz is one part of your training \u2014 your trainer still records your overall result, and your quiz answers are shared with them.\n\n**Training ID:** \`${doc.trainingId}\``))] }).catch(() => null);
+        }
+      }
       res.json({ ok: true, quizOpen: open });
       return;
     }
