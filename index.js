@@ -8543,6 +8543,40 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
           const recordedBy = String(req.userId) !== String(doc.trainerId) ? `\nRecorded by <@${req.userId}>.` : '';
           await sendDM(doc.trainerId, { components: [C.container(C.text(`# ${mark} Training Result Recorded — ${passed ? 'Passed' : 'Failed'}\nA result has been recorded for <@${traineeId}> on your training.${recordedBy}\n\n${detail}`))] }).catch(() => null);
         }
+        // Mirror the bot: post the result container to the training
+        // results channel. Web-recorded results were DM-only before,
+        // so they never appeared there.
+        try {
+          const banners = await trainingBannersApi().catch(() => null);
+          const scoreFmt = (v) => (v === null || v === undefined ? '—' : `${v}/10`);
+          const rLines = [
+            `## Staff Training Results\n-# CC: <@${traineeId}> | <@${doc.trainerId}>`,
+            `<@${traineeId}>, you have reached the end of this training. Your result and score breakdown are below.`,
+            '<:divider_White:1482034782891147435>'.repeat(8),
+            '**Information**',
+            `> Status: ${passed ? 'Passed' : 'Failed'}`,
+            `> Driving: ${scoreFmt(cleanScores.driving)}`,
+            `> SPaG: ${scoreFmt(cleanScores.spag)}`,
+            `> Modcall handling: ${scoreFmt(cleanScores.modcallHandling)}`,
+            `> Professionalism: ${scoreFmt(cleanScores.professionalism)}`,
+          ];
+          if (cleanChecklist) {
+            const met = TRAINING_CHECKLIST_ITEMS.filter((i) => cleanChecklist[i.key]).length;
+            const missed = TRAINING_CHECKLIST_ITEMS.filter((i) => cleanChecklist[i.key] === false).map((i) => i.label);
+            rLines.push(`> Checklist: ${met}/${TRAINING_CHECKLIST_ITEMS.length} met`);
+            if (missed.length) rLines.push(`> Not met: ${missed.join('; ')}`);
+          }
+          rLines.push(`> Trainer notes: ${notes || 'No additional notes provided.'}`, '');
+          rLines.push(passed
+            ? `Congratulations on passing your **Staff Training**. Head to <#1459609024507940974>, review the handbook, and get started.`
+            : 'You did not pass this session. Please review the trainer notes and arrange another training with the Staff Training Team.');
+          rLines.push('', `**Training ID:** \`${doc.trainingId}\``);
+          const parts = [];
+          if (banners?.top) parts.push(C.mediaGallery([banners.top]));
+          parts.push(C.text(rLines.join('\n')), C.separator(true));
+          if (banners?.bottom) parts.push(C.mediaGallery([banners.bottom]));
+          await sendChannelMessage('1482460045055758367', { components: [C.container(...parts)], mentionUsers: [traineeId, String(doc.trainerId)] });
+        } catch (e) { console.error('[Trainings] results-channel post failed:', e.message); }
       }
       res.json({ ok: true });
       return;
