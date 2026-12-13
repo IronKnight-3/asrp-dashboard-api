@@ -10753,6 +10753,71 @@ app.patch('/api/businesses/:id', requireMember(), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Live map history (position sampling + playback/heatmap data) ───
+const MapSample = mongoose.model('MapSample', new mongoose.Schema({}, { strict: false }));
+MapSample.index({ guildId: 1, at: -1 });
+MapSample.index({ at: 1 }, { expireAfterSeconds: 7 * 86400 });
+let mapSampling = false;
+async function sampleMapPositions() {
+  if (mapSampling || mongoose.connection.readyState !== 1) return;
+  mapSampling = true;
+  try {
+    const live = await _fetchErlcStatusLive().catch(() => null);
+    if (!live || !live.isOnline) return;
+    const points = (live.playerList || [])
+      .filter((p) => p && p.x != null && p.z != null)
+      .slice(0, 120)
+      .map((p) => ({ n: String(p.username || '').slice(0, 40), x: Math.round(Number(p.x)), z: Math.round(Number(p.z)), t: String(p.team || '').slice(0, 20) }));
+    if (points.length) await MapSample.create({ guildId: GUILD_ID, at: new Date(), points }).catch(() => null);
+  } catch { /* sampler is best-effort */ } finally { mapSampling = false; }
+}
+setInterval(() => { sampleMapPositions().catch(() => null); }, 60000);
+async function cadMapAccess(req) {
+  if (await cadIsMgmt(req).catch(() => false)) return true;
+  const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId }).catch(() => 0);
+  return n > 0;
+}
+app.get('/api/cad/map/history', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadMapAccess(req))) return res.status(403).json({ error: 'CAD members only.' });
+    const hours = Math.min(168, Math.max(1, Number(req.query.hours || 24)));
+    const to = new Date();
+    const from = new Date(to.getTime() - hours * 3600000);
+    const rows = await MapSample.find({ guildId: GUILD_ID, at: { $gte: from, $lte: to } }).sort({ at: 1 }).limit(1500).lean().catch(() => []);
+    const gaps = [];
+    for (let i = 1; i < (rows || []).length; i++) {
+      const prev = new Date(rows[i - 1].at).getTime();
+      const cur = new Date(rows[i].at).getTime();
+      if (cur - prev > 5 * 60000) gaps.push({ from: rows[i - 1].at, to: rows[i].at, minutes: Math.round((cur - prev) / 60000) });
+    }
+    res.json({ samples: rows, gaps, from, to, hours });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/map/heatmap', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadMapAccess(req))) return res.status(403).json({ error: 'CAD members only.' });
+    const hours = Math.min(168, Math.max(1, Number(req.query.hours || 72)));
+    const cell = Math.min(500, Math.max(50, Math.round(Number(req.query.cell || 150))));
+    const since = new Date(Date.now() - hours * 3600000);
+    const rows = await MapSample.find({ guildId: GUILD_ID, at: { $gte: since } }).select('points').limit(3000).lean().catch(() => []);
+    const grid = new Map();
+    let max = 0;
+    for (const s of rows || []) {
+      for (const p of s.points || []) {
+        const key = `${Math.floor(Number(p.x) / cell)},${Math.floor(Number(p.z) / cell)}`;
+        const cur = (grid.get(key) || 0) + 1;
+        grid.set(key, cur);
+        if (cur > max) max = cur;
+      }
+    }
+    const cells = [...grid.entries()].map(([key, count]) => {
+      const [cx, cz] = key.split(',').map(Number);
+      return { x: cx * cell + cell / 2, z: cz * cell + cell / 2, count };
+    }).sort((a, b) => b.count - a.count).slice(0, 1200);
+    res.json({ cells, max, cell, hours, samplesUsed: (rows || []).length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── Uptime history sampler (status graph) ───
 const StatusSample = mongoose.model('StatusSample', new mongoose.Schema({}, { strict: false }));
 let sampleTick = 0;
