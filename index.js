@@ -8981,12 +8981,23 @@ app.get('/api/admin/verifications', requireRole(['administration', 'ownership'])
       const n = nameCache.get(r.discordId);
       return n && n !== r.discordId ? n : null;
     }));
+    const altRows = await AltLink.find({ guildId: GUILD_ID, discordId: { $in: rows.map((r) => String(r.discordId)) } }).select('discordId linkedDiscordId').lean().catch(() => []);
+    const altBanned = await altBannedSet((altRows || []).map((r) => r.linkedDiscordId));
+    const altById = new Map();
+    for (const l of altRows || []) {
+      const key = String(l.discordId);
+      const cur = altById.get(key) || { links: 0, bannedLinked: false };
+      cur.links++;
+      if (altBanned.has(String(l.linkedDiscordId))) cur.bannedLinked = true;
+      altById.set(key, cur);
+    }
     res.json({
       verifications: rows.map((r, i) => ({
         discordId: r.discordId,
         discordUsername: resolvedNames[i] || byId.get(r.discordId) || null,
         robloxId: r.robloxId,
         robloxUsername: _robloxNameCache.get(String(r.robloxId)) || null,
+        alt: altById.get(String(r.discordId)) || null,
         verifiedAt: r.verifiedAt || null,
       })),
     });
@@ -9013,6 +9024,102 @@ app.delete('/api/admin/verifications/:discordId', requireRole(['administration',
     try { await discordRest('PATCH', `/guilds/${GUILD_ID}/members/${discordId}`, { nick: null }); } catch {}
     await writeAudit(req.userId, 'verification.remove', 'verification', discordId, { robloxId: doc.robloxId, roleStripped });
     res.json({ success: true, discordId, robloxId: doc.robloxId, roleStripped });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Alt detection (shared-Roblox link graph from Verifications) ───
+const AltLink = mongoose.model('AltLink', new mongoose.Schema({}, { strict: false }));
+AltLink.index({ guildId: 1, discordId: 1 });
+AltLink.index({ guildId: 1, linkedDiscordId: 1 });
+async function altBannedSet(ids) {
+  const wanted = [...new Set((ids || []).map(String).filter(Boolean))];
+  if (!wanted.length) return new Set();
+  const [sb, tb, mc] = await Promise.all([
+    StaffBlacklist.find({ guildId: GUILD_ID, discordId: { $in: wanted }, active: { $ne: false } }).select('discordId').lean().catch(() => []),
+    TicketBlacklist.find({ guildId: GUILD_ID, discordId: { $in: wanted } }).select('discordId').lean().catch(() => []),
+    ModCase.find({ guildId: GUILD_ID, userId: { $in: wanted }, action: 'ban' }).select('userId').lean().catch(() => []),
+  ]);
+  return new Set([...(sb || []).map((x) => String(x.discordId)), ...(tb || []).map((x) => String(x.discordId)), ...(mc || []).map((x) => String(x.userId))]);
+}
+async function runAltScan() {
+  if (mongoose.connection.readyState !== 1) return { links: 0, groups: 0, skipped: true };
+  const rows = await Verification.find({}).select('discordId robloxId').lean().catch(() => []);
+  const byRoblox = new Map();
+  for (const r of rows || []) {
+    const robloxId = String(r.robloxId || '');
+    const discordId = String(r.discordId || '');
+    if (!robloxId || !discordId) continue;
+    if (!byRoblox.has(robloxId)) byRoblox.set(robloxId, new Set());
+    byRoblox.get(robloxId).add(discordId);
+  }
+  const ops = [];
+  let groups = 0;
+  const now = new Date();
+  for (const [robloxId, members] of byRoblox) {
+    const arr = [...members];
+    if (arr.length < 2) continue;
+    groups++;
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = 0; j < arr.length; j++) {
+        if (i === j || ops.length >= 5000) continue;
+        ops.push({
+          updateOne: {
+            filter: { guildId: GUILD_ID, discordId: arr[i], linkedDiscordId: arr[j], robloxId },
+            update: { $set: { guildId: GUILD_ID, discordId: arr[i], linkedDiscordId: arr[j], robloxId, lastSeenAt: now }, $setOnInsert: { firstSeenAt: now } },
+            upsert: true,
+          },
+        });
+      }
+    }
+  }
+  if (ops.length) await AltLink.bulkWrite(ops, { ordered: false }).catch((e) => console.warn('alt scan bulkWrite:', e.message));
+  return { links: ops.length, groups, scanned: (rows || []).length };
+}
+setInterval(() => { runAltScan().catch(() => null); }, 3600000);
+async function altLinksFor(discordId) {
+  const rows = await AltLink.find({ guildId: GUILD_ID, discordId: String(discordId) }).sort({ lastSeenAt: -1 }).limit(50).lean().catch(() => []);
+  if (!rows.length) return { links: [], risk: null };
+  const banned = await altBannedSet(rows.map((r) => r.linkedDiscordId));
+  const links = await Promise.all(rows.map(async (r) => ({
+    discordId: String(r.linkedDiscordId),
+    username: await cadResolveName(String(r.linkedDiscordId)).catch(() => null),
+    robloxId: r.robloxId || null,
+    banned: banned.has(String(r.linkedDiscordId)),
+    firstSeenAt: r.firstSeenAt || null,
+    lastSeenAt: r.lastSeenAt || null,
+  })));
+  return { links, risk: links.some((l) => l.banned) ? 'banned-link' : 'shared-roblox' };
+}
+const ALT_ROLES = ['management', 'ownership', 'administration', 'internal_affairs'];
+app.post('/api/management/alt-scan', requireRole(ALT_ROLES), async (req, res) => {
+  try {
+    const result = await runAltScan();
+    const totalLinks = await AltLink.countDocuments({ guildId: GUILD_ID }).catch(() => 0);
+    await writeAudit(req.userId, 'alt.scan', 'alt_link', GUILD_ID, result);
+    res.json({ success: true, ...result, totalLinks });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/management/alt-links/:discordId', requireRole(ALT_ROLES), async (req, res) => {
+  try {
+    const id = String(req.params.discordId || '');
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Invalid Discord ID.' });
+    const { links, risk } = await altLinksFor(id);
+    const banned = await altBannedSet([id]);
+    res.json({ discordId: id, risk, selfBanned: banned.has(id), links });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/verify-hold', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings').lean().catch(() => null);
+    res.json({ verifyHoldAlt: !!cfg?.settings?.verifyHoldAlt });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.put('/api/admin/verify-hold', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const enabled = req.body?.verifyHoldAlt === true;
+    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.verifyHoldAlt': enabled } }, { upsert: true }).catch(() => null);
+    await writeAudit(req.userId, 'verification.hold_toggle', 'guild_config', GUILD_ID, { verifyHoldAlt: enabled });
+    res.json({ success: true, verifyHoldAlt: enabled });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -9396,6 +9503,17 @@ app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, r
     const verif = await Verification.findOne({ discordId: id }).lean().catch(() => null);
     const robloxUsername = verif ? await verifRobloxName(verif).catch(() => null) : null;
     const robloxId = verif?.robloxId ? String(verif.robloxId) : null;
+    let altInfo = verif ? await altLinksFor(id).catch(() => ({ links: [], risk: null })) : { links: [], risk: null };
+    if (verif && !altInfo.links.length && robloxId) {
+      const sibs = await Verification.find({ robloxId, discordId: { $ne: id } }).select('discordId verifiedAt').lean().catch(() => []);
+      if ((sibs || []).length) {
+        const bannedS = await altBannedSet(sibs.map((s) => s.discordId));
+        altInfo = {
+          links: await Promise.all(sibs.map(async (s) => ({ discordId: String(s.discordId), username: await cadResolveName(String(s.discordId)).catch(() => null), robloxId, banned: bannedS.has(String(s.discordId)), firstSeenAt: s.verifiedAt || null, lastSeenAt: s.verifiedAt || null }))),
+          risk: sibs.some((s) => bannedS.has(String(s.discordId))) ? 'banned-link' : 'shared-roblox',
+        };
+      }
+    }
     const nameRe = robloxUsername ? new RegExp(`^${escapeRegExp(robloxUsername)}$`, 'i') : null;
     const [watchdogAlerts, erlcPunishments, handledTickets] = await Promise.all([
       (robloxId || nameRe) ? WatchdogAlert.find({ guildId: GUILD_ID, $or: [...(robloxId ? [{ targetRobloxId: robloxId }] : []), ...(nameRe ? [{ targetUsername: nameRe }] : [])] }).sort({ createdAt: -1 }).limit(30).lean().catch(() => []) : [],
@@ -9411,6 +9529,7 @@ app.get('/api/management/dossier/:id', requireRole(DOSSIER_ROLES), async (req, r
       tickets: tickets.map(slimTicket), appeals: appeals.map(slimAppeal), loas,
       recentShifts: recentShifts.map(s => ({ startedAt: s.startedAt, endedAt: s.endedAt || null, durationMs: s.durationMs || null, status: s.status })),
       verification: verif ? { robloxId, robloxUsername, verifiedAt: verif.verifiedAt || null } : null,
+      altLinks: altInfo.links, altRisk: altInfo.risk,
       watchdogAlerts: watchdogAlerts.map(a => ({ _id: a._id, type: a.alertType || a.type || 'Alert', status: a.status || 'pending', reason: String(a.aiReason || a.reason || '').slice(0, 240) || null, suggestedPunishment: a.suggestedPunishment || null, repeatWindowCount: a.repeatWindowCount ?? null, kills: Array.isArray(a.recentKills) ? a.recentKills.length : null, createdAt: a.createdAt || null })),
       erlcPunishments: erlcPunishments.map(p => ({ _id: p._id, type: p.type || 'punishment', status: p.status || null, reason: String(p.reason || '').slice(0, 200) || null, punishmentId: p.punishmentId || null, createdAt: p.createdAt || p.timestamp || null })),
       handledTickets: handledTickets.map(slimTicket),
