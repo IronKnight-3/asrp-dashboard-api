@@ -6954,10 +6954,10 @@ app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, 
     const container = C.container(C.text(
       `## Staff Infraction Appeal\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**From:** <@${req.userId}>\n**Case:** #${doc.caseNumber} - ${label}${ageDays !== null ? ` (${ageDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it in the dashboard: Management → Infraction Appeals. Approving lifts the infraction; denying leaves it as-is.`,
     ));
-    const postedAppeal = await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch(() => null);
+    const postedAppeal = await sendChannelMessage(CH.INFRACTION_LOG, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch(() => null);
     if (!postedAppeal) {
-      console.error('[infraction-appeal] management notification did not post to the appeal log channel - retrying in the infraction log channel.');
-      await sendChannelMessage(CH.INFRACTION_LOG, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch((e) => console.error('[infraction-appeal] fallback notification also failed:', e.message));
+      console.error('[infraction-appeal] management notification did not post to the infraction log channel - retrying in the appeal log channel.');
+      await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch((e) => console.error('[infraction-appeal] fallback notification also failed:', e.message));
     }
     res.status(201).json({ success: true, appeal });
   } catch (err) { res.status(500).json({ error: err.message }); }
