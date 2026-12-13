@@ -8967,15 +8967,47 @@ app.get('/api/admin/verifications', requireRole(['administration', 'ownership'])
     await robloxNamesForIds(rows.map((r) => r.robloxId));
     const list = staffCache.data;
     const byId = Array.isArray(list) ? new Map(list.map((s) => [s.discordId, s.username])) : new Map();
+    // The staff cache only covers tracked staff — resolve everyone else
+    // directly from Discord so the list shows usernames, not raw IDs.
+    const nameCache = new Map();
+    const resolvedNames = await Promise.all(rows.map(async (r) => {
+      if (byId.has(r.discordId)) return byId.get(r.discordId);
+      if (!nameCache.has(r.discordId)) nameCache.set(r.discordId, await cadResolveName(r.discordId).catch(() => null));
+      const n = nameCache.get(r.discordId);
+      return n && n !== r.discordId ? n : null;
+    }));
     res.json({
-      verifications: rows.map((r) => ({
+      verifications: rows.map((r, i) => ({
         discordId: r.discordId,
-        discordUsername: byId.get(r.discordId) || null,
+        discordUsername: resolvedNames[i] || byId.get(r.discordId) || null,
         robloxId: r.robloxId,
         robloxUsername: _robloxNameCache.get(String(r.robloxId)) || null,
         verifiedAt: r.verifiedAt || null,
       })),
     });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Verification roles (mirror constants in the bot's commands/verification.js).
+const VERIFIED_ROLE_ID = '1459609014852784439';
+const UNVERIFIED_ROLE_ID = '1459609014806511775';
+
+// Remove a member's verification: delete their Verification record and
+// strip the verified role (back to Unverified, nickname reset) so they
+// must run the verification panel again to regain access.
+app.delete('/api/admin/verifications/:discordId', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const discordId = String(req.params.discordId || '');
+    if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Invalid Discord user ID.' });
+    const doc = await Verification.findOne({ discordId }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'No verification record found for this user.' });
+    await Verification.deleteOne({ discordId });
+    let roleStripped = false;
+    try { await discordRest('DELETE', `/guilds/${GUILD_ID}/members/${discordId}/roles/${VERIFIED_ROLE_ID}`); roleStripped = true; } catch {}
+    try { await discordRest('PUT', `/guilds/${GUILD_ID}/members/${discordId}/roles/${UNVERIFIED_ROLE_ID}`); } catch {}
+    try { await discordRest('PATCH', `/guilds/${GUILD_ID}/members/${discordId}`, { nick: null }); } catch {}
+    await writeAudit(req.userId, 'verification.remove', 'verification', discordId, { robloxId: doc.robloxId, roleStripped });
+    res.json({ success: true, discordId, robloxId: doc.robloxId, roleStripped });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
