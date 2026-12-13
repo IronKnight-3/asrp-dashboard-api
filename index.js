@@ -8058,6 +8058,50 @@ async function cadOwnersToDiscordIds(ownerNames) {
   } catch {}
   return [...ids];
 }
+// Merge record-check characters that belong to one Discord identity
+// (a department character + its linked civilian mirror) into a single
+// entry so the MDT doesn't show the same person twice. The civilian
+// character is primary (its licenses are authoritative); every
+// character's division/callsign rides along in `characters`, records
+// (name-paths are identical by construction) merge de-duplicated.
+function cadGroupCheckCharacters(list) {
+  const groups = new Map();
+  for (const c of list || []) {
+    const key = c.discordId ? `id:${c.discordId}` : `name:${String(c.name || '').toLowerCase()}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+  const out = [];
+  for (const chars of groups.values()) {
+    if (chars.length === 1) {
+      out.push({ ...chars[0], divisions: [chars[0].division], characters: [{ division: chars[0].division, callsign: chars[0].callsign, isMirror: !!chars[0].isMirror }] });
+      continue;
+    }
+    const primary = chars.find((c) => c.division === 'civ') || chars[0];
+    const merged = { ...primary };
+    merged.divisions = CAD_DIVISIONS.filter((d) => chars.some((c) => c.division === d));
+    merged.characters = chars.map((c) => ({ division: c.division, callsign: c.callsign, isMirror: !!c.isMirror }));
+    if (merged.records) {
+      const seen = new Set();
+      const mergedRec = {};
+      for (const k of ['warrants', 'bolos', 'bans', 'sentences', 'calls']) {
+        mergedRec[k] = [];
+        for (const c of chars) {
+          for (const r of c.records?.[k] || []) {
+            const sig = `${r.subjectName || r.name || ''}|${r.reason || r.charge || ''}|${r.createdAt || ''}`;
+            if (seen.has(k + sig)) continue;
+            seen.add(k + sig);
+            mergedRec[k].push(r);
+          }
+        }
+      }
+      merged.records = mergedRec;
+    }
+    out.push(merged);
+  }
+  return out;
+}
+
 app.get('/api/cad/check', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
@@ -8108,11 +8152,12 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
           })).catch(() => empty) : empty;
           return {
             callsign: c.callsign, name: c.name, division: c.division, robloxUsername: c.robloxUsername || null,
-            discordId: c.discordId || null, job: c.job || null,
+            discordId: c.discordId || null, isMirror: !!c.isMirror, job: c.job || null,
             licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') },
             records: rec,
           };
         }));
+        ownerCharacters = cadGroupCheckCharacters(ownerCharacters);
       }
       return res.json({ plateQuery: plateQ, vehicles: matches, ownerCharacters, owners, ownerMatched: ownerCharacters.length > 0, vehiclesTotal: vehicles.length });
     }
@@ -8136,7 +8181,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       }
     } catch {}
     res.json({
-      characters: allChars.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, discordId: c.discordId, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } })),
+      characters: cadGroupCheckCharacters(allChars.map((c) => ({ callsign: c.callsign, name: c.name, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, discordId: c.discordId, isMirror: !!c.isMirror, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } }))),
       bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
@@ -11425,7 +11470,8 @@ app.post('/api/cad/admin/money', requireMember(), async (req, res) => {
   try {
     const heads = await cadHeadsMap().catch(() => ({}));
     const allowed = (await cadIsMgmt(req).catch(() => false)) || (await cadIsDeptAdmin(req).catch(() => false)) || heads.civ === req.userId;
-    if (!allowed) return res.status(403).json({ error: 'Only management, Department Administration, or the Civilian head can add money.' });
+    if (!allowed) return res.status(403).json({ error: 'Only management, Department Administration, or the Civilian head can adjust civilian money.' });
+    const mode = String(req.body?.mode || 'add') === 'remove' ? 'remove' : 'add';
     const amount = Math.round(Number(req.body?.amount || 0));
     if (!(amount >= 1 && amount <= 10000000)) return res.status(400).json({ error: 'Amount must be a whole number between 1 and 10,000,000.' });
     let targetId = String(req.body?.discordId || '').trim();
@@ -11439,15 +11485,79 @@ app.post('/api/cad/admin/money', requireMember(), async (req, res) => {
       const ch = await CadCharacter.findOne({ guildId: GUILD_ID, division: 'civ', discordId: targetId }).lean().catch(() => null);
       robloxName = ch?.robloxUsername || '';
     }
+    if (mode === 'remove') {
+      const { balance: bal } = ledgerBalance(await civLedgerFor(targetId).catch(() => []));
+      if (amount > bal) return res.status(400).json({ error: `They only have $${bal.toLocaleString()} — you can't remove $${amount.toLocaleString()}.` });
+    }
     const reasonRaw = String(req.body?.reason || '').trim().slice(0, 200);
-    const reason = reasonRaw ? `Admin credit — ${reasonRaw}` : 'Admin credit';
-    const entry = await CivLedger.create({ guildId: GUILD_ID, discordId: targetId, robloxName, kind: 'income', amount, reason, byId: req.userId, createdAt: new Date() });
-    await writeAudit(req.userId, 'cad.money_add', 'civ_ledger', String(entry._id), { amount, discordId: targetId, robloxName, reason: reasonRaw || null });
-    await sendDM(targetId, { components: [C.container(C.text(`### Money added\nYou received **$${amount.toLocaleString()}** from a CAD administrator.${reasonRaw ? `\n\n**Reason**\n> ${reasonRaw}` : ''}\n\nIt shows in your ledger on the Licenses page.`))] }).catch(() => null);
+    const reason = reasonRaw ? `Admin ${mode === 'remove' ? 'debit' : 'credit'} — ${reasonRaw}` : `Admin ${mode === 'remove' ? 'debit' : 'credit'}`;
+    const entry = await CivLedger.create({ guildId: GUILD_ID, discordId: targetId, robloxName, kind: mode === 'remove' ? 'expense' : 'income', amount, reason, byId: req.userId, createdAt: new Date() });
+    await writeAudit(req.userId, mode === 'remove' ? 'cad.money_remove' : 'cad.money_add', 'civ_ledger', String(entry._id), { amount, discordId: targetId, robloxName, reason: reasonRaw || null });
+    const dmText = mode === 'remove'
+      ? `### Money removed\n**$${amount.toLocaleString()}** was removed from your CAD balance by an administrator.${reasonRaw ? `\n\n**Reason**\n> ${reasonRaw}` : ''}\n\nIt shows in your ledger on the Licenses page.`
+      : `### Money added\nYou received **$${amount.toLocaleString()}** from a CAD administrator.${reasonRaw ? `\n\n**Reason**\n> ${reasonRaw}` : ''}\n\nIt shows in your ledger on the Licenses page.`;
+    await sendDM(targetId, { components: [C.container(C.text(dmText))] }).catch(() => null);
     const { balance } = ledgerBalance(await civLedgerFor(targetId).catch(() => []));
-    res.status(201).json({ success: true, amount, balance, discordId: targetId, robloxName: robloxName || null });
+    res.status(201).json({ success: true, mode, amount, balance, discordId: targetId, robloxName: robloxName || null });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// CAD Admin: every created character, grouped by person (Discord
+// identity) so a department character + its linked civilian mirror
+// show as ONE person with all their characters — never twice.
+// Management/Dept Admin see all divisions; department heads only
+// their own. Each person carries their ledger balance + unpaid
+// fines (same rules as civLedgerFor/ledgerBalance) for money admin.
+app.get('/api/cad/admin/characters', requireMember(), async (req, res) => {
+  try {
+    const isMgmt = await cadIsMgmt(req).catch(() => false);
+    const isDeptAdmin = await cadIsDeptAdmin(req).catch(() => false);
+    const heads = await cadHeadsMap().catch(() => ({}));
+    const headOf = CAD_DIVISIONS.filter((d) => heads[d] === req.userId);
+    if (!isMgmt && !isDeptAdmin && !headOf.length) return res.status(403).json({ error: 'CAD Admin access required.' });
+    const allowedDivs = (isMgmt || isDeptAdmin) ? CAD_DIVISIONS : headOf;
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const divFilter = String(req.query.division || '');
+    const filter = { guildId: GUILD_ID, division: { $in: allowedDivs } };
+    if (divFilter && allowedDivs.includes(divFilter)) filter.division = divFilter;
+    if (q) {
+      const rx = new RegExp(escapeRegExp(q), 'i');
+      filter.$or = [{ name: rx }, { callsign: rx }, { robloxUsername: rx }, { discordName: rx }, { discordId: rx }];
+    }
+    const chars = await CadCharacter.find(filter).select('name callsign division discordId discordName robloxUsername job isMirror linkedCharacterId licenses createdAt').sort({ name: 1 }).limit(500).lean().catch(() => []);
+    const groups = new Map();
+    for (const c of chars) {
+      const key = c.discordId ? `id:${c.discordId}` : `name:${String(c.robloxUsername || c.name || '').toLowerCase()}`;
+      if (!groups.has(key)) groups.set(key, { discordId: c.discordId || null, characters: [] });
+      groups.get(key).characters.push({
+        _id: String(c._id), name: c.name, callsign: c.callsign, division: c.division,
+        robloxUsername: c.robloxUsername || null, discordName: c.discordName || null, job: c.job || null,
+        isMirror: !!c.isMirror, linkedCharacterId: c.linkedCharacterId ? String(c.linkedCharacterId) : null,
+        licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') },
+        createdAt: c.createdAt || null,
+      });
+    }
+    const groupList = [...groups.values()];
+    const allIds = [...new Set(groupList.map((g) => g.discordId).filter(Boolean))];
+    const allNames = [...new Set(groupList.flatMap((g) => g.characters.map((c) => c.robloxUsername).filter(Boolean)))];
+    let ledgerRows = [];
+    if (allIds.length || allNames.length) {
+      const lor = [];
+      if (allIds.length) lor.push({ discordId: { $in: allIds } });
+      if (allNames.length) lor.push({ robloxName: { $in: allNames } });
+      ledgerRows = await CivLedger.find({ guildId: GUILD_ID, $or: lor }).limit(10000).lean().catch(() => []);
+    }
+    for (const g of groupList) {
+      const names = new Set(g.characters.map((c) => c.robloxUsername).filter(Boolean));
+      const rows = ledgerRows.filter((r) => (g.discordId && String(r.discordId) === String(g.discordId)) || (r.robloxName && names.has(r.robloxName)));
+      const { balance, unpaidTotal } = ledgerBalance(rows);
+      g.balance = balance;
+      g.unpaidTotal = unpaidTotal;
+      g.displayName = g.characters.find((c) => !c.isMirror)?.name || g.characters[0]?.name || 'Unknown';
+    }
+    res.json({ success: true, groups: groupList });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get('/api/civ-ledger/mine', requireMember(), async (req, res) => {
   try {
     const rows = await civLedgerFor(req.userId);
