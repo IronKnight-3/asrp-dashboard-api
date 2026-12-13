@@ -8475,7 +8475,7 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
     if (action === 'cancel' || action === 'complete') {
       if (doc.status !== 'announced') return res.status(409).json({ error: `This training is already ${doc.status}.` });
       const now = new Date();
-      const set = action === 'cancel' ? { status: 'cancelled', cancelledAt: now } : { status: 'completed', completedAt: now };
+      const set = action === 'cancel' ? { status: 'cancelled', cancelledAt: now, quizOpen: false } : { status: 'completed', completedAt: now, quizOpen: false };
       await StaffTraining.updateOne({ _id: doc._id, status: 'announced' }, { $set: set }).catch(() => null);
       await refreshTrainingAnnouncement({ ...doc, ...set }).catch(() => null);
       await writeAudit(req.userId, action === 'cancel' ? 'training_cancelled' : 'training_completed', 'training', doc.trainingId, {}).catch(() => null);
@@ -9362,7 +9362,9 @@ async function quizHostedNow() {
 // training can then see/take the quiz. Replaces the old global
 // "any training hosted" gate for trainees.
 async function quizOpenForUser(userId) {
-  const t = await StaffTraining.findOne({ guildId: GUILD_ID, quizOpen: true, status: { $ne: 'cancelled' }, 'attendees.traineeId': String(userId) }).select('_id trainingId').lean().catch(() => null);
+  // Only while the training is still announced: completing or
+  // cancelling the training closes the quiz for its trainees.
+  const t = await StaffTraining.findOne({ guildId: GUILD_ID, quizOpen: true, status: 'announced', 'attendees.traineeId': String(userId) }).select('_id trainingId').lean().catch(() => null);
   return t ? { trainingId: t.trainingId } : null;
 }
 const QuizAttempt = mongoose.model('QuizAttempt', new mongoose.Schema({}, { strict: false }));
