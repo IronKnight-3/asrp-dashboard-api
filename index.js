@@ -8213,7 +8213,7 @@ async function trainingViewer(req) {
 function trainingRow(r, nm, viewerId, viewerIsMgmt) {
   return {
     _id: String(r._id), trainingId: r.trainingId, trainerId: String(r.trainerId), trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status,
-    visibleToTrainees: r.visibleToTrainees !== false, visibleAt: r.visibleAt || null,
+    visibleToTrainees: r.visibleToTrainees !== false, visibleAt: r.visibleAt || null, quizOpen: !!r.quizOpen, quizOpenedAt: r.quizOpenedAt || null,
     completedAt: r.completedAt || null, cancelledAt: r.cancelledAt || null, capacity: r.capacity, channelId: r.channelId,
     mine: (r.attendees || []).some((a) => String(a.traineeId) === String(viewerId || '')),
     canManage: String(r.trainerId) === String(viewerId || '') || !!viewerIsMgmt,
@@ -8284,7 +8284,7 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
     const reqRoles = v.isTrainee ? [TRAINEE_ROLE_ID] : await memberRoleIdsApi(req.userId).catch(() => []);
     const cooldownDoc = await TrainingRequestCooldown.findOne({ guildId: GUILD_ID, userId: req.userId }).select('lastRequestedAt').lean().catch(() => null);
     const nextReqAt = cooldownDoc?.lastRequestedAt && Date.now() - new Date(cooldownDoc.lastRequestedAt).getTime() < TRAINING_REQUEST_COOLDOWN_MS ? new Date(new Date(cooldownDoc.lastRequestedAt).getTime() + TRAINING_REQUEST_COOLDOWN_MS).toISOString() : null;
-    res.json({ viewer: v, trainingSettings: await trainingSettings(), checklistItems: TRAINING_CHECKLIST_ITEMS, quizHosted: await quizHostedNow(), trainingRequest: { isTraineeRole: reqRoles.includes(TRAINEE_ROLE_ID), sessionActive: await sessionStartupActiveApi(), nextAvailableAt: nextReqAt }, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
+    res.json({ viewer: v, trainingSettings: await trainingSettings(), checklistItems: TRAINING_CHECKLIST_ITEMS, quizHosted: await quizHostedNow(), quizAvailable: v.isTrainer || !!(await quizOpenForUser(req.userId)), trainingRequest: { isTraineeRole: reqRoles.includes(TRAINEE_ROLE_ID), sessionActive: await sessionStartupActiveApi(), nextAvailableAt: nextReqAt }, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings', requireMember(), async (req, res) => {
@@ -8448,6 +8448,14 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
       await StaffTraining.updateOne({ _id: doc._id, visibleToTrainees: false }, { $set: { visibleToTrainees: true, visibleAt, ...(messageId ? { messageId } : {}) } }).catch(() => null);
       await writeAudit(req.userId, 'training_published', 'training', doc.trainingId, { players: playerCount }).catch(() => null);
       res.json({ ok: true, visibleToTrainees: true, visibleAt, messageId });
+      return;
+    }
+    if (action === 'quiz-open' || action === 'quiz-close') {
+      if (doc.status === 'cancelled') return res.status(409).json({ error: 'A cancelled training has no quiz.' });
+      const open = action === 'quiz-open';
+      await StaffTraining.updateOne({ _id: doc._id }, { $set: { quizOpen: open, ...(open ? { quizOpenedAt: new Date() } : {}) } }).catch(() => null);
+      await writeAudit(req.userId, open ? 'training_quiz_opened' : 'training_quiz_closed', 'training', doc.trainingId, { attendees: (doc.attendees || []).length }).catch(() => null);
+      res.json({ ok: true, quizOpen: open });
       return;
     }
     if (action === 'cancel' || action === 'complete') {
@@ -9332,6 +9340,14 @@ async function trainingSettings() {
 async function quizHostedNow() {
   return !!(await StaffTraining.findOne({ guildId: GUILD_ID, status: 'announced', visibleToTrainees: { $ne: false }, startAt: { $gt: new Date(Date.now() - 86400000) } }).select('_id').lean().catch(() => null));
 }
+// Per-training quiz access: a trainer opens the quiz from Manage
+// Trainings (PATCH action quiz-open); only trainees ATTENDING that
+// training can then see/take the quiz. Replaces the old global
+// "any training hosted" gate for trainees.
+async function quizOpenForUser(userId) {
+  const t = await StaffTraining.findOne({ guildId: GUILD_ID, quizOpen: true, status: { $ne: 'cancelled' }, 'attendees.traineeId': String(userId) }).select('_id trainingId').lean().catch(() => null);
+  return t ? { trainingId: t.trainingId } : null;
+}
 const QuizAttempt = mongoose.model('QuizAttempt', new mongoose.Schema({}, { strict: false }));
 // Indexes: see ensureApiIndexes (Model.index is not a Mongoose model API).
 const QUIZ_QUESTIONS = [
@@ -9358,13 +9374,16 @@ app.get('/api/trainings/quiz', requireMember(), async (req, res) => {
     const v = await trainingViewer(req);
     if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'The training quiz is for trainees and the Training Team only.' });
     const ts = await trainingSettings();
+    const canTake = v.isTrainer || !!(await quizOpenForUser(req.userId));
     res.json({
-      questions: QUIZ_QUESTIONS.map((q) => ({ id: q.id, prompt: q.prompt, type: q.type })),
+      // Trainees only receive the questions once their trainer has
+      // opened the quiz for a training they attend.
+      questions: canTake ? QUIZ_QUESTIONS.map((q) => ({ id: q.id, prompt: q.prompt, type: q.type })) : [],
       passScore: ts.quizPassScore,
       total: QUIZ_QUESTIONS.length,
       // Trainers/management can always open the quiz (preview/review);
-      // trainees only while a training is being hosted.
-      hosted: v.isTrainer || (await quizHostedNow()),
+      // trainees only when a trainer opened it for their training.
+      hosted: canTake,
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -9372,7 +9391,7 @@ app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
   try {
     const v = await trainingViewer(req);
     if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'The training quiz is for trainees and the Training Team only.' });
-    if (!v.isTrainer && !(await quizHostedNow())) return res.status(403).json({ error: 'The training quiz is only available while a training is being hosted.' });
+    if (!v.isTrainer && !(await quizOpenForUser(req.userId))) return res.status(403).json({ error: 'The training quiz is not open for you yet — it opens when your trainer starts the quiz for your training in Manage Trainings.' });
     const ts = await trainingSettings();
     const last = await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).select('createdAt').lean().catch(() => null);
     if (last?.createdAt && Date.now() - new Date(last.createdAt).getTime() < 120000) {
