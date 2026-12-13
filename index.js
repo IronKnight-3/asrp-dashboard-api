@@ -6819,29 +6819,52 @@ app.post('/api/management/infractions/:id/resync', requireRole(STAFF_ROLES), req
 
 // ─── STAFF INFRACTION APPEALS ───
 // Staff appeal their own staff infractions from the staff panel.
-// Eligibility: the infraction must still be active AND at least 2
-// weeks old. Submissions go to Management (Management page tab);
-// approving lifts the infraction (full endInfractionCore flow),
-// denying leaves it exactly as it is.
-const INFRACTION_APPEAL_MIN_AGE_MS = 14 * 24 * 3600 * 1000;
-function infractionAppealEligibility(doc, now = new Date()) {
+// Eligibility: the infraction must still be active AND older than the
+// configured wait (Administration → Infraction Appeals,
+// GuildConfig.settings.infractionAppealMinDays, default 14 days).
+// Submissions go to Management (Management page tab); approving lifts
+// the infraction (full endInfractionCore flow), denying leaves it
+// exactly as it is.
+const INFRACTION_APPEAL_DEFAULT_DAYS = 14;
+async function infractionAppealMinDays() {
+  const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.infractionAppealMinDays').lean().catch(() => null);
+  const n = Math.floor(Number(cfg?.settings?.infractionAppealMinDays));
+  return Number.isFinite(n) ? Math.min(365, Math.max(0, n)) : INFRACTION_APPEAL_DEFAULT_DAYS;
+}
+function infractionAppealEligibility(doc, minAgeMs, now = new Date()) {
   const raw = doc?.timestamp || doc?.createdAt;
   const at = raw ? new Date(raw) : null;
   if (!at || Number.isNaN(at.getTime())) return { eligible: false, eligibleAt: null, ageMs: 0 };
-  const eligibleAt = new Date(at.getTime() + INFRACTION_APPEAL_MIN_AGE_MS);
+  const eligibleAt = new Date(at.getTime() + (Number(minAgeMs) || 0));
   return { eligible: now.getTime() >= eligibleAt.getTime(), eligibleAt, ageMs: now.getTime() - at.getTime() };
 }
+app.get('/api/admin/infraction-appeal-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    res.json({ infractionAppealMinDays: await infractionAppealMinDays(), defaults: { infractionAppealMinDays: INFRACTION_APPEAL_DEFAULT_DAYS } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.put('/api/admin/infraction-appeal-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const n = Math.floor(Number((req.body || {}).infractionAppealMinDays));
+    if (!Number.isFinite(n) || n < 0 || n > 365) return res.status(400).json({ error: 'Wait time must be a whole number of days between 0 and 365.' });
+    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.infractionAppealMinDays': n } }, { upsert: true }).catch(() => null);
+    await writeAudit(req.userId, 'infraction_appeal_settings.update', 'guild_config', GUILD_ID, { infractionAppealMinDays: n }).catch(() => null);
+    res.json({ success: true, infractionAppealMinDays: n });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 
 app.get('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const now = new Date();
+    const minDays = await infractionAppealMinDays();
     const [docs, appeals] = await Promise.all([
       StaffInfraction.find({ guildId: GUILD_ID, userId: req.userId, status: 'active' }).sort({ caseNumber: -1 }).limit(50).lean(),
       StaffInfractionAppeal.find({ guildId: GUILD_ID, appellantId: req.userId }).sort({ createdAt: -1 }).limit(20).lean(),
     ]);
     res.json({
+      appealMinDays: minDays,
       infractions: docs.map((d) => {
-        const e = infractionAppealEligibility(d, now);
+        const e = infractionAppealEligibility(d, minDays * 86400000, now);
         return { _id: String(d._id), caseNumber: d.caseNumber, type: d.type, typeLabel: INFRACTION_TYPE_LABELS[d.type] || d.type, reason: d.reason, timestamp: d.timestamp || d.createdAt, eligible: e.eligible, eligibleAt: e.eligibleAt ? e.eligibleAt.toISOString() : null };
       }),
       appeals: appeals.map((a) => ({ ...a, _id: String(a._id) })),
@@ -6859,8 +6882,9 @@ app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, 
     if (!doc) return res.status(404).json({ error: 'Infraction not found.' });
     if (String(doc.userId) !== String(req.userId)) return res.status(403).json({ error: 'You can only appeal infractions issued to you.' });
     if (doc.status !== 'active') return res.status(400).json({ error: `Case #${doc.caseNumber} is no longer active (${doc.status}), so it can't be appealed.` });
-    const elig = infractionAppealEligibility(doc);
-    if (!elig.eligible) return res.status(400).json({ error: `Case #${doc.caseNumber} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} — appeals open 2 weeks after the infraction.` });
+    const minDays = await infractionAppealMinDays();
+    const elig = infractionAppealEligibility(doc, minDays * 86400000);
+    if (!elig.eligible) return res.status(400).json({ error: `Case #${doc.caseNumber} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} — appeals open ${minDays} day${minDays === 1 ? '' : 's'} after the infraction.` });
     const pending = await StaffInfractionAppeal.findOne({ guildId: GUILD_ID, infractionId: String(doc._id), status: 'pending' }).lean().catch(() => null);
     if (pending) return res.status(409).json({ error: `You already have a pending appeal for Case #${doc.caseNumber}. Management will review it.` });
     const appeal = await StaffInfractionAppeal.create({
