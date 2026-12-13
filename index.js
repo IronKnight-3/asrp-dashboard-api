@@ -10523,6 +10523,7 @@ app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
     if (!deny && sentenceMinutes > 0) {
       sentence = await CadSentence.create({ guildId: GUILD_ID, division: claimed.division, subjectName: claimed.subjectName, charge: String(req.body?.charge || claimed.reason || 'Court sentence').trim().slice(0, 200), durationMin: sentenceMinutes, status: 'serving', arrestedById: claimed.issuedById || req.userId, arrestedByName: claimed.issuedByName || signerName, jailedById: req.userId, jailedByName: signerName, expiresAt: new Date(Date.now() + sentenceMinutes * 60000), createdAt: new Date() }).catch(() => null);
     }
+    if (sentence) await payOpenBounties(claimed.subjectName, claimed.issuedById || req.userId, claimed.issuedByName || signerName).catch(() => []);
     if (!deny && ['le', 'fd', 'dot'].includes(claimed.division)) {
       try {
         const existingCase = await CourtCase.findOne({ guildId: GUILD_ID, warrantId: String(claimed._id) }).select('_id').lean().catch(() => null);
@@ -10592,6 +10593,64 @@ app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
 
 // ─── Jail / prison sentences (CAD) ───
 const CadSentence = mongoose.model('CadSentence', new mongoose.Schema({}, { strict: false }));
+// ─── Civilian bounty board ───
+// Civilians escrow bank money against a wanted player's Roblox name;
+// whoever jails them in CAD (direct jail or court sentence) collects.
+// Cancel refunds the poster. Status flips are atomic findOneAndUpdate.
+const Bounty = mongoose.model('Bounty', new mongoose.Schema({}, { strict: false }));
+async function payOpenBounties(subjectName, captorId, captorLabel) {
+  if (!subjectName || !captorId) return [];
+  const open = await Bounty.find({ guildId: GUILD_ID, status: 'open', targetName: new RegExp(`^${escapeRegExp(String(subjectName).trim())}$`, 'i') }).lean().catch(() => []);
+  const paid = [];
+  for (const b of open || []) {
+    if (String(b.posterDiscordId) === String(captorId)) continue; // no self-bounty farming
+    const claimedB = await Bounty.findOneAndUpdate(
+      { _id: b._id, status: 'open' },
+      { $set: { status: 'paid', claimedById: String(captorId), claimedByName: captorLabel || null, paidAt: new Date() } },
+      { new: true },
+    ).lean().catch(() => null);
+    if (!claimedB) continue;
+    await CivLedger.create({ guildId: GUILD_ID, discordId: String(captorId), robloxName: '', kind: 'income', amount: claimedB.amount, reason: `Bounty payout — ${claimedB.targetName}`, byId: String(captorId), createdAt: new Date() }).catch(() => null);
+    await writeAudit(String(captorId), 'bounty.payout', 'bounty', String(claimedB._id), { amount: claimedB.amount, target: claimedB.targetName }).catch(() => null);
+    await sendDM(claimedB.posterDiscordId, { components: [C.container(C.text(`### <a:checkmark:1482036290022015014> Bounty claimed\nYour $${Number(claimedB.amount).toLocaleString()} bounty on **${claimedB.targetName}** was paid out — they were jailed by ${captorLabel || 'an officer'}.`))] }).catch(() => null);
+    paid.push(claimedB);
+  }
+  return paid;
+}
+app.post('/api/cad/bounties', requireMember(), async (req, res) => {
+  try {
+    if (!req.cadChar || req.cadChar.division !== 'civ') return res.status(403).json({ error: 'Log in with a civilian character to post a bounty.' });
+    const targetName = String(req.body?.targetName || '').trim().slice(0, 64);
+    const amount = Math.floor(Number(req.body?.amount));
+    if (!targetName) return res.status(400).json({ error: 'Enter the wanted player\'s Roblox username.' });
+    if (!Number.isFinite(amount) || amount < 10 || amount > 1000000) return res.status(400).json({ error: 'Bounty must be between $10 and $1,000,000.' });
+    const { balance } = ledgerBalance(await civLedgerFor(req.userId));
+    if (balance < amount) return res.status(400).json({ error: `Insufficient funds — your balance is $${balance.toLocaleString()}, bounty needs $${amount.toLocaleString()}.` });
+    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: req.cadChar.robloxUsername || '', kind: 'expense', amount, reason: `Bounty escrow — ${targetName}`, byId: req.userId, createdAt: new Date() });
+    const doc = await Bounty.create({ guildId: GUILD_ID, posterDiscordId: req.userId, posterCharacterId: String(req.cadChar._id), posterName: `${req.cadChar.callsign} · ${req.cadChar.name}`, targetName, amount, status: 'open', createdAt: new Date() });
+    await writeAudit(req.userId, 'bounty.post', 'bounty', String(doc._id), { targetName, amount }).catch(() => null);
+    res.status(201).json({ success: true, bounty: doc.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/bounties', requireMember(), async (req, res) => {
+  try {
+    if (!req.cadChar) return res.status(403).json({ error: 'Log a CAD character in to view bounties.' });
+    const docs = await Bounty.find({ guildId: GUILD_ID, status: 'open' }).sort({ amount: -1, createdAt: -1 }).limit(50).lean().catch(() => []);
+    res.json({ bounties: (docs || []).map((b) => ({ _id: String(b._id), targetName: b.targetName, amount: b.amount, posterName: b.posterName || null, mine: String(b.posterDiscordId) === String(req.userId), createdAt: b.createdAt })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/bounties/:id/cancel', requireMember(), async (req, res) => {
+  try {
+    const doc = await Bounty.findOne({ guildId: GUILD_ID, _id: req.params.id }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Bounty not found.' });
+    if (String(doc.posterDiscordId) !== String(req.userId)) return res.status(403).json({ error: 'Only the poster can cancel this bounty.' });
+    const cancelled = await Bounty.findOneAndUpdate({ _id: doc._id, status: 'open' }, { $set: { status: 'cancelled', cancelledAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!cancelled) return res.status(400).json({ error: 'This bounty is no longer open (already claimed or cancelled).' });
+    await CivLedger.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: '', kind: 'income', amount: doc.amount, reason: `Bounty refund — ${doc.targetName}`, byId: req.userId, createdAt: new Date() }).catch(() => null);
+    await writeAudit(req.userId, 'bounty.cancel', 'bounty', String(doc._id), { amount: doc.amount, target: doc.targetName }).catch(() => null);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.post('/api/cad/jail', requireMember(), async (req, res) => {
   try {
     if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'Only LEO board members can jail.' });
@@ -10600,7 +10659,8 @@ app.post('/api/cad/jail', requireMember(), async (req, res) => {
     const durationMin = Math.min(10080, Math.max(1, Number(req.body?.durationMin || 15)));
     const doc = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge: String(req.body?.charge || '').trim().slice(0, 200), durationMin, status: 'serving', arrestedById: req.userId, arrestedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, jailedById: req.userId, jailedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, expiresAt: new Date(Date.now() + durationMin * 60000), createdAt: new Date() });
     await writeAudit(req.userId, 'cad.jail_create', 'cad_sentence', String(doc._id), { subjectName, durationMin }).catch(() => null);
-    res.status(201).json({ success: true, sentence: doc.toObject() });
+    const paidBounties = await payOpenBounties(subjectName, req.userId, req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null).catch(() => []);
+    res.status(201).json({ success: true, sentence: doc.toObject(), bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/jail', requireMember(), async (req, res) => {
