@@ -11428,7 +11428,8 @@ app.patch('/api/cad/cases/:id/verdict', requireMember(), async (req, res) => {
         if (s) { applied.sentenceId = String(s._id); await CourtCase.updateOne({ _id: c._id }, { $set: { sentenceId: String(s._id) } }).catch(() => null); }
       }
       if (fineAmount > 0) {
-        const f = await CivLedger.create({ guildId: GUILD_ID, discordId: claimed.defendantDiscordId || null, robloxName: claimed.defendantRobloxId || claimed.defendantName, kind: 'fine', amount: fineAmount, reason: `Court fine \u2014 ${(claimed.charges || []).join(', ') || 'court case'}`, byId: req.userId, status: 'unpaid', createdAt: new Date() }).catch(() => null);
+        const fineTarget = await resolveMoneyTargetId({ discordId: claimed.defendantDiscordId, robloxName: claimed.defendantRobloxId || claimed.defendantName }).catch(() => null);
+        const f = await CivLedger.create({ guildId: GUILD_ID, discordId: fineTarget?.discordId || claimed.defendantDiscordId || null, robloxName: fineTarget?.robloxName || claimed.defendantRobloxId || claimed.defendantName, kind: 'fine', amount: fineAmount, reason: `Court fine \u2014 ${(claimed.charges || []).join(', ') || 'court case'}`, byId: req.userId, status: 'unpaid', createdAt: new Date() }).catch(() => null);
         if (f) { applied.fineLedgerId = String(f._id); await CourtCase.updateOne({ _id: c._id }, { $set: { fineLedgerId: String(f._id) } }).catch(() => null); }
       }
       if (licensePoints > 0) {
@@ -11462,14 +11463,21 @@ app.post('/api/civ-ledger', requireMember(), async (req, res) => {
     const amount = Math.round(Number(req.body?.amount || 0));
     if (!(amount >= 1 && amount <= 10000000)) return res.status(400).json({ error: 'Amount must be a whole number between 1 and 10,000,000.' });
     const reason = String(req.body?.reason || '').trim().slice(0, 300);
-    const robloxName = String(req.body?.robloxName || '').trim().slice(0, 60);
+    let robloxName = String(req.body?.robloxName || '').trim().slice(0, 60);
     const isStaff = STAFF_ROLES.includes(req.userRole || '');
     let discordId = req.userId;
     if (kind === 'fine') {
       if (!isStaff) return res.status(403).json({ error: 'Only staff can issue fines. Business owners record income/expenses instead.' });
       if (!robloxName) return res.status(400).json({ error: 'Roblox name is required for a fine.' });
-      const target = String(req.body?.targetDiscordId || '');
-      discordId = /^\d{17,20}$/.test(target) ? target : null;
+      // Attach the fine to the PERSON (Discord ID, when resolvable via
+      // any-division character by Roblox username or RP name, or a
+      // verification record) so it shows in their Bank/Licenses
+      // ledger. Previously a fine whose record check returned no
+      // character was stored with a null Discord ID under the
+      // officer-typed subject text only — invisible to the civilian.
+      const resolvedFine = await resolveMoneyTargetId({ discordId: req.body?.targetDiscordId, robloxName });
+      discordId = resolvedFine.discordId || null;
+      if (resolvedFine.robloxName) robloxName = resolvedFine.robloxName;
     } else {
       const biz = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'business_owner' }).catch(() => 0);
       if (!biz) return res.status(403).json({ error: 'Only Business Owner job holders can record income/expenses — apply on the Licenses page.' });
@@ -11483,9 +11491,21 @@ app.post('/api/civ-ledger', requireMember(), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 async function civLedgerFor(userId) {
-  const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: userId }).select('robloxUsername').lean().catch(() => []);
-  const names = [...new Set(chars.map((c) => c.robloxUsername).filter(Boolean))];
-  return CivLedger.find({ guildId: GUILD_ID, $or: [{ discordId: userId }, ...(names.length ? [{ robloxName: { $in: names } }] : [])] }).sort({ createdAt: -1 }).limit(500).lean().catch(() => []);
+  // Match ledger rows attached to this person: by Discord ID, or by
+  // any name the row may have been filed under — their characters'
+  // Roblox usernames AND RP names (fines are issued against the
+  // record-check subject, often the RP name), plus their verified
+  // Roblox username. Case-insensitive: rows store the name as typed
+  // by whoever issued them.
+  const chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: userId }).select('robloxUsername name').lean().catch(() => []);
+  const names = new Set();
+  for (const c of chars) { if (c.robloxUsername) names.add(c.robloxUsername); if (c.name) names.add(c.name); }
+  const verif = await Verification.findOne({ discordId: userId }).select('robloxUsername').lean().catch(() => null);
+  if (verif?.robloxUsername) names.add(verif.robloxUsername);
+  const or = [{ discordId: userId }];
+  const nameList = [...names].filter(Boolean);
+  if (nameList.length) or.push({ robloxName: new RegExp(`^(${nameList.map(escapeRegExp).join('|')})$`, 'i') });
+  return CivLedger.find({ guildId: GUILD_ID, $or: or }).sort({ createdAt: -1 }).limit(500).lean().catch(() => []);
 }
 function ledgerBalance(rows) {
   let balance = 0, unpaidTotal = 0;
@@ -11513,6 +11533,8 @@ async function resolveMoneyTargetId({ discordId, robloxName }) {
   const rx = new RegExp(`^${escapeRegExp(name)}$`, 'i');
   const ch = await CadCharacter.findOne({ guildId: GUILD_ID, robloxUsername: rx }).select('discordId robloxUsername').lean().catch(() => null);
   if (ch?.discordId) return { discordId: String(ch.discordId), robloxName: ch.robloxUsername || name };
+  const byCharName = await CadCharacter.findOne({ guildId: GUILD_ID, name: rx }).select('discordId robloxUsername name').lean().catch(() => null);
+  if (byCharName?.discordId) return { discordId: String(byCharName.discordId), robloxName: byCharName.robloxUsername || byCharName.name || name };
   const verif = await Verification.findOne({ robloxUsername: rx }).select('discordId robloxUsername robloxId').lean().catch(() => null);
   if (verif?.discordId) return { discordId: String(verif.discordId), robloxName: verif.robloxUsername || name };
   const resolved = await resolveRobloxUsername(name).catch(() => null);
