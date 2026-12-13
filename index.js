@@ -5890,8 +5890,28 @@ const INFRACTION_TYPES = {
   strike: 'Strike',
   suspension: 'Suspension',
   investigation: 'Investigation',
+  termination: 'Termination',
 };
 const INFRACTION_END_STATUSES = ['completed', 'lifted', 'voided'];
+// Bot utils/ranks.js ladder (id+name, senior first) — captures
+// oldRankId/Name on infractions before role-strip, mirroring the
+// bot's titleFromRoleIds.
+const INFRACTION_RANK_LADDER = [
+  ['1482145804440305785', 'Owners'], ['1482023429719724225', 'Ownership/Directive Team'],
+  ['1459609014886338682', 'Director'], ['1459609014873620799', 'Deputy Director'], ['1459609014873620800', 'Assistant Director'],
+  ['1482035269480747250', 'Management Team'], ['1482128498716966972', 'Community Management'], ['1482128426579132536', 'Senior Management'],
+  ['1482128358811631656', 'Management'], ['1482128299479142492', 'Junior Management'], ['1482128227760869397', 'Trial Management'],
+  ['1482033864108150935', 'Internal Affairs Team'], ['1482127770359169045', 'Senior Internal Affairs'], ['1482127446110109788', 'Internal Affairs'],
+  ['1482045796483469444', 'Junior Internal Affairs'], ['1482127069281521815', 'Trial Internal Affairs'],
+  ['1482029595703378031', 'Administration Team'], ['1482030104774184990', 'Head Administrator'], ['1482030032187818126', 'Senior Administrator'],
+  ['1482029919318970570', 'Administrator'], ['1482029777165619401', 'Junior Administrator'],
+  ['1459609014475166025', 'Moderation Team'], ['1482029423518552095', 'Head Moderator'], ['1482029280077676595', 'Senior Moderator'],
+  ['1482028849582706769', 'Moderator'], ['1482028541037252692', 'Junior Moderator'],
+].map(([id, name]) => ({ id, name }));
+const BLACKLIST_ROLE_ID_API = '1459609014840328384'; // bot utils/infractions.js
+const MANAGEMENT_TEAM_ROLE_ID_API = '1482035269480747250';
+const TERMINATION_APPROVAL_CHANNEL_ID_API = '1573316759014871131';
+const LOA_ROLE_ID_API = '1459609014852784442';
 
 function ordinalLabel(n) {
   const v = Number(n) || 0;
@@ -6458,6 +6478,48 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       if (existing) return res.status(400).json({ error: `They're already suspended (Case #${existing.caseNumber}, ends <t:${Math.floor(new Date(existing.endsAt).getTime() / 1000)}:R>).` });
     }
 
+    // Termination parity with the bot /infract flow: the issuer must
+    // answer the blacklist question (yes/no), only one active
+    // termination at a time, and only Management-tier issuers apply
+    // it immediately — High Rank issuers file a Management approval
+    // request in Discord instead (bot buttons approve/deny + apply).
+    let blacklisted = false;
+    if (type === 'termination') {
+      const blRaw = req.body?.blacklisted;
+      if (blRaw === true || blRaw === 'yes' || blRaw === 'y') blacklisted = true;
+      else if (blRaw === false || blRaw === 'no' || blRaw === 'n') blacklisted = false;
+      else return res.status(400).json({ error: 'For a termination, choose whether they are also blacklisted (yes or no).' });
+      const existing = await StaffInfraction.findOne({ guildId: GUILD_ID, userId: String(staffId), type: 'termination', status: 'active' }).lean().catch(() => null);
+      if (existing) return res.status(400).json({ error: `They already have an active termination (Case #${existing.caseNumber}).` });
+      if (!MGMT_ROLES.includes(req.userRole)) {
+        const cleanReason = String(reason).trim().slice(0, 2000);
+        const firstEvidence = (Array.isArray(evidenceUrls) ? evidenceUrls.find((u) => typeof u === 'string' && u.trim()) : '') || '';
+        const approval = await InfractionApproval.create({
+          guildId: GUILD_ID, targetId: String(staffId), issuerId: req.userId, reason: cleanReason, blacklist: blacklisted,
+          evidence: { url: firstEvidence || null, name: null, contentType: null },
+          status: 'pending', timestamp: new Date(),
+        }).catch(() => null);
+        if (!approval) return res.status(500).json({ error: 'Could not save the termination approval request.' });
+        const targetUser = await discordRest('GET', `/users/${staffId}`).catch(() => ({}));
+        const targetName = targetUser?.username ? ` (${targetUser.username})` : '';
+        const container = C.container(
+          C.text(`## Termination Approval Request\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**Target:** <@${staffId}>${targetName}\n**Requested by:** <@${req.userId}>\n**Reason:** ${cleanReason}\n**Blacklist:** ${blacklisted ? 'Yes' : 'No'}\n**Evidence:** ${firstEvidence ? `[Open evidence](${firstEvidence})` : 'No attachment supplied.'}\n\nNo termination action has been taken yet.`),
+          C.actionRow(
+            C.button({ customId: `infraction_approval_approve_${approval._id}`, label: 'Approve', style: C.BTN_STYLE.SUCCESS }),
+            C.button({ customId: `infraction_approval_deny_${approval._id}`, label: 'Deny', style: C.BTN_STYLE.DANGER }),
+          ),
+        );
+        const posted = await sendChannelMessage(TERMINATION_APPROVAL_CHANNEL_ID_API, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [String(staffId), req.userId] }).catch(() => null);
+        if (!posted) {
+          await InfractionApproval.deleteOne({ _id: approval._id }).catch(() => null);
+          return res.status(502).json({ error: 'Could not post the termination request in the Management approval channel. No termination was applied.' });
+        }
+        await InfractionApproval.updateOne({ _id: approval._id }, { $set: { channelId: TERMINATION_APPROVAL_CHANNEL_ID_API, messageId: posted.id } }).catch(() => null);
+        await writeAudit(req.userId, 'infraction.termination_requested', 'infraction_approval', String(approval._id), { staffId: String(staffId), blacklisted }).catch(() => null);
+        return res.json({ success: true, pendingApproval: true, approvalRequestId: String(approval._id) });
+      }
+    }
+
     const caseNumber = await nextInfractionCaseNumber();
     const typeNumber = (await StaffInfraction.countDocuments({
       guildId: GUILD_ID, userId: String(staffId), type, status: { $ne: 'voided' },
@@ -6475,7 +6537,7 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       reason: String(reason).trim().slice(0, 2000),
       durationMs,
       endsAt,
-      blacklisted: false,
+      blacklisted: type === 'termination' ? blacklisted : false,
       evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls.filter(u => typeof u === 'string' && u.trim()).slice(0, 5) : [],
       evidenceRef: (Array.isArray(evidenceUrls) && evidenceUrls.find(u => typeof u === 'string' && u.trim())) || null,
       source: 'dashboard',
@@ -6495,6 +6557,12 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     // and for investigations open the restricted management ticket
     // with the investigated member + the issuer.
     if (INFRACTION_STRIP_TYPES.includes(type)) {
+      // Capture current rank before stripping (bot titleFromRoleIds parity).
+      try {
+        const _ids = await memberRoleIdsApi(doc.userId).catch(() => []);
+        const _r = INFRACTION_RANK_LADDER.find((x) => _ids.includes(x.id));
+        if (_r) { updates.oldRankId = _r.id; updates.oldRankName = _r.name; }
+      } catch {}
       try { await endOpenShiftDocs(doc.userId, { extra: { source: 'infraction_strip', adjustedBy: req.userId, adjustedReason: `Case #${caseNumber}` } }); } catch (e) { console.error('[Infractions] shift end failed:', e.message); }
       try {
         const stripped = await stripStaffRolesApi(doc.userId);
@@ -6510,6 +6578,24 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
           updates.ticketChannelId = t.ticketChannelId;
           delivered.ticket = true;
         } catch (e) { console.error('[Infractions] investigation ticket failed:', e.message); deliveryErrors.push('investigation ticket'); }
+      }
+      if (type === 'termination') {
+        // Bot parity extras: end active LOA, wipe quota streaks, and
+        // staff-blacklist (record + role) when the issuer chose yes.
+        try {
+          const loa = await LeaveOfAbsence.findOne({ guildId: GUILD_ID, discordId: doc.userId, status: 'approved', endsAt: { $gt: new Date() } }).select('_id').lean().catch(() => null);
+          if (loa) {
+            await LeaveOfAbsence.updateOne({ _id: loa._id }, { $set: { endsAt: new Date() } });
+            await removeRole(doc.userId, LOA_ROLE_ID_API, 'LOA ended (termination)').catch(() => null);
+          }
+        } catch (e) { console.error('[Infractions] LOA end (termination) failed:', e.message); }
+        try { await StaffQuotaStreak.deleteMany({ guildId: GUILD_ID, discordId: doc.userId }); } catch {}
+        if (blacklisted) {
+          try {
+            await StaffBlacklist.create({ guildId: GUILD_ID, discordId: doc.userId, caseNumber, reason: String(reason).trim().slice(0, 2000), issuedById: req.userId, active: true });
+            await addRole(doc.userId, BLACKLIST_ROLE_ID_API, `Staff blacklist (Case #${caseNumber})`);
+          } catch (e) { console.error('[Infractions] blacklist failed:', e.message); deliveryErrors.push('blacklist'); }
+        }
       }
     }
     const avatarUrl = await getDiscordAvatarUrl(doc.userId).catch(() => null);
@@ -6999,6 +7085,8 @@ const ApplicationSubmission = mongoose.model('ApplicationSubmission', new mongoo
 const Suggestion = mongoose.model('Suggestion', new mongoose.Schema({}, { strict: false }));
 const PlayerReport = mongoose.model('PlayerReport', new mongoose.Schema({}, { strict: false }));
 const StaffBlacklist = mongoose.model('StaffBlacklist', new mongoose.Schema({}, { strict: false }));
+const InfractionApproval = mongoose.model('InfractionApproval', new mongoose.Schema({}, { strict: false }));
+const StaffQuotaStreak = mongoose.model('StaffQuotaStreak', new mongoose.Schema({}, { strict: false }));
 const PremiumVC = mongoose.model('PremiumVC', new mongoose.Schema({}, { strict: false }));
 
 const HIGH_RANK_ROLE_ID_API = '1482033963781325002'; // bot utils/ranks.js High Rank badge (REVIEW_ROLE_ID in applicationWorkflow)
