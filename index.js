@@ -11586,6 +11586,17 @@ app.get('/api/cad/admin/characters', requireMember(), async (req, res) => {
       g.unpaidTotal = unpaidTotal;
       g.displayName = g.characters.find((c) => !c.isMirror)?.name || g.characters[0]?.name || 'Unknown';
     }
+    // Linked civilian mirrors are the same person as their department
+    // character — don't also list the mirror as its own character row
+    // (matches the CAD login list + MDT record check, which hide
+    // mirrors). A mirror whose department character no longer exists
+    // stays listed so the person doesn't vanish entirely.
+    for (const g of groupList) {
+      if (g.characters.length > 1) {
+        const idsInGroup = new Set(g.characters.map((c) => c._id));
+        g.characters = g.characters.filter((c) => !(c.isMirror && c.linkedCharacterId && idsInGroup.has(String(c.linkedCharacterId))));
+      }
+    }
     res.json({ success: true, groups: groupList });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
