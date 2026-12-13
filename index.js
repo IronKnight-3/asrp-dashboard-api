@@ -6210,20 +6210,82 @@ function buildInfractionLog(doc, announcementUrl, banners) {
   if (_b.bottom) parts.push(C.separator(), C.mediaGallery([_b.bottom]));
   return C.container(...parts);
 }
+// NOTE: edits go through discordRest PATCH with the Components-V2
+// flag (like CAD deployment stand-down edits). The editChannelMessage
+// util omits flags, and Discord rejects/ignores those edits on V2
+// messages — which left infraction embeds stuck on "Active" after a
+// dashboard void/lift. Failures are logged, never swallowed silently.
 async function refreshInfractionMessages(doc) {
   const plain = doc.toObject ? doc.toObject() : doc;
-  try {
-    if (plain.announcementChannelId && plain.announcementMessageId) {
+  if (plain.announcementChannelId && plain.announcementMessageId) {
+    try {
       const avatarUrl = await getDiscordAvatarUrl(plain.userId);
-      await editChannelMessage(plain.announcementChannelId, plain.announcementMessageId, { components: [buildInfractionAnnouncement(plain, avatarUrl, await infractionBanners().catch(() => ({ top: null, bottom: null })))] }).catch(() => {});
-    }
-  } catch {}
-  try {
-    if (plain.logChannelId && plain.logMessageId) {
+      const components = [buildInfractionAnnouncement(plain, avatarUrl, await infractionBanners().catch(() => ({ top: null, bottom: null })))];
+      await discordRest('PATCH', `/channels/${plain.announcementChannelId}/messages/${plain.announcementMessageId}`, { components, flags: C.FLAGS_COMPONENTS_V2, allowed_mentions: { parse: [] } });
+    } catch (e) { console.warn(`[Infractions] announcement re-render failed for Case #${plain.caseNumber}:`, e.message); }
+  }
+  if (plain.logChannelId && plain.logMessageId) {
+    try {
       const announcementUrl = plain.announcementChannelId && plain.announcementMessageId ? infractionMessageUrl(plain.announcementChannelId, plain.announcementMessageId) : null;
-      await editChannelMessage(plain.logChannelId, plain.logMessageId, { components: [buildInfractionLog(plain, announcementUrl, await infractionBanners().catch(() => ({ top: null, bottom: null })))] }).catch(() => {});
+      const components = [buildInfractionLog(plain, announcementUrl, await infractionBanners().catch(() => ({ top: null, bottom: null })))];
+      await discordRest('PATCH', `/channels/${plain.logChannelId}/messages/${plain.logMessageId}`, { components, flags: C.FLAGS_COMPONENTS_V2, allowed_mentions: { parse: [] } });
+    } catch (e) { console.warn(`[Infractions] log re-render failed for Case #${plain.caseNumber}:`, e.message); }
+  }
+}
+
+// ── Investigation ticket unrestrict (bot unrestrictInvestigationTicket parity) ──
+// Flips restrictedOpener off (opener can close/manage again), rewrites
+// the opening panel's "investigation has been opened" sentence so the
+// ticket stops reading as ongoing, and posts the conclusion note.
+// Ticket lookup falls back ticketId → channelId → infractionCase so a
+// mismatched stored id can't silently leave the ticket restricted.
+function investigationPanelConcluded(content, caseNumber, newStatus) {
+  const verdict = newStatus === 'voided' ? 'voided' : 'concluded';
+  return String(content).replace(
+    /A staff investigation \(Case #\d+\) has been opened for <@\d+>\. Please discuss anything regarding it here and remain respectful\. Only staff can close this ticket\./,
+    `The staff investigation (Case #${caseNumber}) has been ${verdict}. Only staff can close this ticket.`,
+  );
+}
+function rewritePanelSentences(components, fn) {
+  let changed = false;
+  const walk = (nodes) => (nodes || []).map((n) => {
+    if (!n || typeof n !== 'object') return n;
+    const copy = { ...n };
+    if (copy.type === 10 && typeof copy.content === 'string') {
+      const next = fn(copy.content);
+      if (next !== copy.content) { copy.content = next; changed = true; }
+    }
+    if (Array.isArray(copy.components)) copy.components = walk(copy.components);
+    if (Array.isArray(copy.items)) copy.items = walk(copy.items);
+    return copy;
+  });
+  return { components: walk(components), changed };
+}
+async function unrestrictInvestigationTicketApi(doc, endedById, newStatus) {
+  if (!doc || doc.type !== 'investigation') return false;
+  let ticket = null;
+  if (doc.ticketId) ticket = await Ticket.findById(doc.ticketId).catch(() => null);
+  if (!ticket && doc.ticketChannelId) ticket = await Ticket.findOne({ guildId: GUILD_ID, channelId: String(doc.ticketChannelId) }).catch(() => null);
+  if (!ticket) ticket = await Ticket.findOne({ guildId: GUILD_ID, infractionCase: doc.caseNumber }).catch(() => null);
+  if (!ticket) return false;
+  let flipped = false;
+  if (ticket.restrictedOpener) {
+    await persistFields(Ticket, ticket, { restrictedOpener: false }).catch(() => null);
+    flipped = ticket.restrictedOpener === false;
+  }
+  try {
+    if (ticket.openingMessageId && ticket.channelId) {
+      const msg = await discordRest('GET', `/channels/${ticket.channelId}/messages/${ticket.openingMessageId}`).catch(() => null);
+      if (msg?.components?.length) {
+        const { components, changed } = rewritePanelSentences(msg.components, (c) => investigationPanelConcluded(c, doc.caseNumber, newStatus));
+        if (changed) await discordRest('PATCH', `/channels/${ticket.channelId}/messages/${ticket.openingMessageId}`, { components, flags: C.FLAGS_COMPONENTS_V2, allowed_mentions: { parse: [] } }).catch((e) => console.warn('[Infractions] ticket panel rewrite failed:', e.message));
+      }
     }
   } catch {}
+  if (flipped && ticket.status !== 'closed' && ticket.channelId) {
+    await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(`### Investigation ${newStatus === 'voided' ? 'voided' : 'concluded'}\nCase #${doc.caseNumber} was ${newStatus === 'voided' ? 'voided' : 'lifted'} by <@${endedById}>. Staff can close this ticket whenever they're ready.`))] }).catch(() => null);
+  }
+  return flipped;
 }
 
 async function nextInfractionCaseNumber() {
@@ -6653,14 +6715,8 @@ async function endInfraction(req, res, status) {
     // Bot parity (releaseStripRecord + unrestrictInvestigationTicket):
     // investigations unrestrict their ticket first (opener can close
     // again + a conclusion note is posted in the ticket channel).
-    if (wasActive && doc.type === 'investigation' && doc.ticketId) {
-      const ticket = await Ticket.findById(doc.ticketId).catch(() => null);
-      if (ticket) {
-        await persistFields(Ticket, ticket, { restrictedOpener: false }).catch(() => {});
-        if (ticket.status !== 'closed') {
-          await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(`### Investigation ${status === 'voided' ? 'voided' : 'concluded'}\nCase #${doc.caseNumber} was ${status === 'voided' ? 'voided' : 'lifted'} by <@${req.userId}>. Staff can close this ticket whenever they're ready.`))] }).catch(() => null);
-        }
-      }
+    if (wasActive && doc.type === 'investigation') {
+      await unrestrictInvestigationTicketApi(doc, req.userId, status).catch(() => null);
     }
     // Restore stripped roles like the bot does — unless another active
     // suspension/investigation/termination case still holds them (the
@@ -6727,6 +6783,23 @@ app.patch('/api/management/infractions/:id', requireRole(STAFF_ROLES), requireMg
 
 app.delete('/api/management/infractions/:id', requireRole(STAFF_ROLES), requireMgmtOrHighRank, (req, res) => {
   endInfraction(req, res, 'voided');
+});
+
+// Re-render the Discord announcement + log embeds from the case's
+// current DB state (repairs embeds left stale by older bugs), and
+// re-run the investigation ticket unrestrict/panel rewrite.
+app.post('/api/management/infractions/:id/resync', requireRole(STAFF_ROLES), requireMgmtOrHighRank, async (req, res) => {
+  try {
+    const doc = await StaffInfraction.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!doc) return res.status(404).json({ error: 'Not found' });
+    await refreshInfractionMessages(doc).catch(() => {});
+    let ticketUnrestricted = false;
+    if (doc.type === 'investigation') {
+      ticketUnrestricted = await unrestrictInvestigationTicketApi(doc, doc.endedById || req.userId, doc.status).catch(() => false);
+    }
+    await writeAudit(req.userId, 'infraction.resync', 'infraction', String(doc._id), { caseNumber: doc.caseNumber, ticketUnrestricted }).catch(() => null);
+    res.json({ success: true, infraction: doc, ticketUnrestricted });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ─── PROMOTIONS (bot Promotion system) ───
