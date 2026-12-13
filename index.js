@@ -9511,7 +9511,7 @@ async function seedChangelog() {
     await ChangelogEntry.create({
       title: 'Welcome to the AKSRP Changelog',
       body: 'This is where we post server updates, events and fixes so everyone can follow along.\n\nRecent additions include the MDT tablet in CAD, watchdog alerts with suggested punishments, LOA coverage warnings and early returns, ticket transcripts, and staff investigation files in the user dossier.',
-      tag: 'announcement', pinned: true, published: true, createdBy: 'system', createdAt: new Date(),
+      tag: 'announcement', pinned: true, published: true, publishedAt: new Date(), createdBy: 'system', createdAt: new Date(),
     });
   } catch {}
 }
@@ -9535,7 +9535,9 @@ app.post('/api/admin/changelog', requireRole(['ownership']), async (req, res) =>
     const tag = CHANGELOG_TAGS.includes(req.body?.tag) ? req.body.tag : 'update';
     if (title.length < 3) return res.status(400).json({ error: 'Give the entry a title (at least 3 characters).' });
     if (body.length < 3) return res.status(400).json({ error: 'Write something in the entry body.' });
-    const doc = await ChangelogEntry.create({ title, body, tag, pinned: !!req.body?.pinned, published: req.body?.published !== false, createdBy: req.userId, createdAt: new Date(), updatedAt: new Date() });
+    const now = new Date();
+    const published = req.body?.published !== false;
+    const doc = await ChangelogEntry.create({ title, body, tag, pinned: !!req.body?.pinned, published, publishedAt: published ? now : null, createdBy: req.userId, createdAt: now, updatedAt: now });
     await writeAudit(req.userId, 'changelog.create', 'changelog', String(doc._id), { title, tag }).catch(() => {});
     res.status(201).json({ entry: doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -9549,7 +9551,7 @@ app.patch('/api/admin/changelog/:id', requireRole(['ownership']), async (req, re
     if (typeof req.body?.body === 'string' && req.body.body.trim().length >= 3) set.body = req.body.body.trim().slice(0, 6000);
     if (CHANGELOG_TAGS.includes(req.body?.tag)) set.tag = req.body.tag;
     if (typeof req.body?.pinned === 'boolean') set.pinned = req.body.pinned;
-    if (typeof req.body?.published === 'boolean') set.published = req.body.published;
+    if (typeof req.body?.published === 'boolean') { set.published = req.body.published; if (req.body.published && doc.published !== true) set.publishedAt = new Date(); }
     await ChangelogEntry.updateOne({ _id: doc._id }, { $set: set });
     await writeAudit(req.userId, 'changelog.update', 'changelog', String(doc._id), { fields: Object.keys(set) }).catch(() => {});
     res.json({ entry: await ChangelogEntry.findById(doc._id).lean() });
