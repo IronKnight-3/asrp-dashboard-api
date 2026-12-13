@@ -11366,7 +11366,7 @@ app.patch('/api/cad/expungements/:id', requireMember(), async (req, res) => {
 app.patch('/api/cad/jail/:id/release', requireMember(), async (req, res) => {
   try {
     if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'No access to the LEO board.' });
-    const claimed = await CadSentence.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'serving' }, { $set: { status: 'released', releasedById: req.userId, releasedAt: new Date(), releaseReason: String(req.body?.reason || 'Released by officer').trim().slice(0, 300) } }, { new: true }).lean().catch(() => null);
+    const claimed = await CadSentence.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'serving' }, { $set: { status: 'released', releasedById: req.userId, releasedByName: req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : null, releasedAt: new Date(), releaseReason: String(req.body?.reason || 'Released by officer').trim().slice(0, 300) } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Sentence not found or already released.' });
     await writeAudit(req.userId, 'cad.jail_release', 'cad_sentence', String(claimed._id), { subjectName: claimed.subjectName }).catch(() => null);
     res.json({ success: true, sentence: claimed });
