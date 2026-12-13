@@ -9235,7 +9235,7 @@ app.put('/api/admin/verify-hold', requireRole(['administration', 'ownership']), 
 });
 
 // ─── Automations (Administration → Automations; executed by the bot) ───
-const AUTOMATION_TRIGGERS = ['ticket.created', 'ticket.unclaimed', 'report.created', 'loa.ending', 'watchdog.alert', 'member.verified', 'session.started', 'erlc.playersAbove', 'court.caseFiled', 'court.hearingSoon', 'court.verdict'];
+const AUTOMATION_TRIGGERS = ['ticket.created', 'ticket.unclaimed', 'ticket.claimed', 'ticket.closed', 'appeal.submitted', 'appeal.decided', 'application.submitted', 'application.decided', 'report.created', 'report.decided', 'infraction.issued', 'modcase.created', 'promotion.recorded', 'loa.ending', 'loa.overdue', 'watchdog.alert', 'member.verified', 'session.started', 'shift.ended', 'training.announced', 'training.completed', 'training.result', 'erlc.playersAbove', 'giveaway.endingSoon', 'marketplace.pending', 'changelog.published', 'court.caseFiled', 'court.hearingSoon', 'court.verdict'];
 const AUTOMATION_ACTIONS = ['message.channel', 'message.dm', 'role.add', 'role.remove'];
 function sanitiseAutomation(body) {
   const triggerType = AUTOMATION_TRIGGERS.includes(body?.triggerType) ? body.triggerType : null;
@@ -9247,6 +9247,7 @@ function sanitiseAutomation(body) {
   if (triggerType === 'court.hearingSoon') triggerParams.hours = Math.min(720, Math.max(1, Math.round(num(tp.hours, 24))));
   if (triggerType === 'erlc.playersAbove') triggerParams.count = Math.min(1000, Math.max(1, Math.round(num(tp.count, 30))));
   if (triggerType === 'ticket.created' && String(tp.typeKey || '').trim()) triggerParams.typeKey = String(tp.typeKey).trim().slice(0, 40);
+  if (triggerType === 'giveaway.endingSoon') triggerParams.hours = Math.min(168, Math.max(1, Math.round(num(tp.hours, 1))));
   const actions = (Array.isArray(body?.actions) ? body.actions : []).slice(0, 10).map((a) => {
     if (!AUTOMATION_ACTIONS.includes(a?.type)) return null;
     const content = String(a.content || '').slice(0, 1500);
