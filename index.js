@@ -1994,9 +1994,13 @@ app.put('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
 // reports, promotions, sessions/shifts + quota, LOA, watchdog alerts,
 // dossier notes, moderation cases, and ALL CAD data (characters,
 // money ledger, businesses, bounties, warrants, court, calls, bodycam,
-// duty spans). Tickets, applications, CAD structure/settings, server
-// settings/config and the audit log are kept (the
-// wipe itself is audit-logged). Same owner password as emergency
+// duty spans), tickets + applications, CAD structure/settings/roster,
+// training/marketplace/partnership records and stats - everything
+// except core settings (GuildConfig/BotControl/WebControl, AI/
+// marketplace/metrics/sticky config, automation rules, handbook
+// content) and member verification links. The audit log itself is
+// wiped too; the wipe is then audit-logged as the first new entry.
+// Same owner password as emergency
 // unlock / Web Developers - SHA-256 hash compare, never plaintext.
 app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), requirePhysicalOwner, async (req, res) => {
   try {
@@ -2046,6 +2050,56 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       ['CAD deployments', CadDeployment],
       ['Expungement requests', ExpungementRequest],
       ['Moderation cases', ModCase],
+      ['Discord Staff promotions', DiscordStaffPromotion],
+      ['Tickets', Ticket],
+      ['Ticket blacklist', TicketBlacklist],
+      ['Ticket counter', TicketCounter],
+      ['Applications', ApplicationSubmission],
+      ['Job applications', JobApplication],
+      ['License applications', LicenseApplication],
+      ['CAD settings', CadConfig],
+      ['CAD department heads', CadDeptHead],
+      ['CAD dispatchers', CadDispatcher],
+      ['CAD ranks', CadRank],
+      ['CAD roster', CadRosterEntry],
+      ['CAD preferences', CadPreference],
+      ['Training records', StaffTraining],
+      ['Quiz attempts', QuizAttempt],
+      ['Training cooldowns', TrainingRequestCooldown],
+      ['Marketplace listings', MarketplaceAd],
+      ['Partnerships', Partnership],
+      ['Suggestions', Suggestion],
+      ['Staff requests', StaffRequest],
+      ['Staff feedback', StaffFeedback],
+      ['Changelog entries', ChangelogEntry],
+      ['Giveaways', Giveaway],
+      ['Premium VCs', PremiumVC],
+      ['Alt links', AltLink],
+      ['Message logs', MessageLog],
+      ['Message stats', MessageStats],
+      ['Daily stats', DailyStats],
+      ['User daily activity', UserDailyActivity],
+      ['Status samples', StatusSample],
+      ['Map samples', MapSample],
+      ['ER:LC hints', ErlcHint],
+      ['ER:LC command queue', ErlcCommandQueue],
+      ['Lockdowns', dynModel('Lockdown')],
+      ['Embed menu responses', EmbedMenuResponse],
+      ['Session panels', SessionPanel],
+      ['User preferences', UserPreference],
+      ['Quota records', Quota],
+      ['Bot deploys', BotDeploy],
+      ['Bot uptime', BotUptime],
+      ['Bot login sessions', BotSessionStore],
+      ['Automation runs', AutomationRun],
+      ['Activity checks', dynModel('ActivityCheck')],
+      ['AFK records', dynModel('Afk')],
+      ['Automod cases', dynModel('AutomodCase')],
+      ['High-rank approvals', dynModel('HRApproval')],
+      ['Auto-backup logs', dynModel('AutoBackupLog')],
+      ['Moderation retention runs', dynModel('ModerationRetentionRun')],
+      ['Web Developer grants', dynModel('WebDeveloper')],
+      ['Audit log', AuditLog],
       ['Infraction case counters', InfractionCounter],
       ['Discord Staff case counters', DsInfractionCounter],
     ];
