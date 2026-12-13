@@ -9605,7 +9605,7 @@ async function seedChangelog() {
 app.get('/api/public/changelog', rateLimit('changelog', 60000, 30), async (req, res) => {
   try {
     await seedChangelog();
-    const rows = await ChangelogEntry.find({ published: true }).sort({ pinned: -1, createdAt: -1 }).limit(50).lean();
+    const rows = await ChangelogEntry.find({ published: true, audience: { $ne: 'staff' } }).sort({ pinned: -1, createdAt: -1 }).limit(50).lean();
     res.json({ entries: rows.map((e) => ({ _id: e._id, title: e.title, body: e.body, tag: e.tag || 'update', pinned: !!e.pinned, createdAt: e.createdAt })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -9624,8 +9624,9 @@ app.post('/api/admin/changelog', requireRole(['ownership']), async (req, res) =>
     if (body.length < 3) return res.status(400).json({ error: 'Write something in the entry body.' });
     const now = new Date();
     const published = req.body?.published !== false;
-    const doc = await ChangelogEntry.create({ title, body, tag, pinned: !!req.body?.pinned, published, publishedAt: published ? now : null, createdBy: req.userId, createdAt: now, updatedAt: now });
-    await writeAudit(req.userId, 'changelog.create', 'changelog', String(doc._id), { title, tag }).catch(() => {});
+    const audience = req.body?.audience === 'staff' ? 'staff' : 'public';
+    const doc = await ChangelogEntry.create({ title, body, tag, audience, pinned: !!req.body?.pinned, published, publishedAt: published ? now : null, createdBy: req.userId, createdAt: now, updatedAt: now });
+    await writeAudit(req.userId, 'changelog.create', 'changelog', String(doc._id), { title, tag, audience }).catch(() => {});
     res.status(201).json({ entry: doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -9638,6 +9639,10 @@ app.patch('/api/admin/changelog/:id', requireRole(['ownership']), async (req, re
     if (typeof req.body?.body === 'string' && req.body.body.trim().length >= 3) set.body = req.body.body.trim().slice(0, 6000);
     if (CHANGELOG_TAGS.includes(req.body?.tag)) set.tag = req.body.tag;
     if (typeof req.body?.pinned === 'boolean') set.pinned = req.body.pinned;
+    if (req.body?.audience === 'staff' || req.body?.audience === 'public') {
+      if (req.body.audience !== (doc.audience === 'staff' ? 'staff' : 'public') && doc.discordRelayedAt) return res.status(400).json({ error: 'This entry is already posted to Discord — its audience (public/staff) can no longer be changed.' });
+      set.audience = req.body.audience;
+    }
     if (typeof req.body?.published === 'boolean') { set.published = req.body.published; if (req.body.published && doc.published !== true) set.publishedAt = new Date(); }
     await ChangelogEntry.updateOne({ _id: doc._id }, { $set: set });
     await writeAudit(req.userId, 'changelog.update', 'changelog', String(doc._id), { fields: Object.keys(set) }).catch(() => {});
