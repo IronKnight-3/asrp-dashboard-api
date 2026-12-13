@@ -8092,7 +8092,7 @@ app.get('/api/management/trainings', requireMember(), async (req, res) => {
     res.json({ trainings: rows.map((r) => ({
       _id: String(r._id), trainerId: r.trainerId, trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status, visibleToTrainees: r.visibleToTrainees !== false,
       completedAt: r.completedAt || null, capacity: r.capacity,
-      attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
+      attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, checklist: a.checklist || null, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
     })) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -8146,7 +8146,7 @@ app.get('/api/management/trainings/user/:discordId', requireMember(), async (req
     res.json({
       trained: asTrainee.some((t) => mine(t).result === 'pass'),
       firstShiftAt: firstShifts[0]?.startedAt || null,
-      asTrainee: asTrainee.map((t) => ({ _id: String(t._id), trainerId: t.trainerId, trainerName: nm(t.trainerId), startAt: t.startAt, status: t.status, result: mine(t).result || null, scores: mine(t).scores || {}, notes: mine(t).trainerNotes || '' })),
+      asTrainee: asTrainee.map((t) => ({ _id: String(t._id), trainerId: t.trainerId, trainerName: nm(t.trainerId), startAt: t.startAt, status: t.status, result: mine(t).result || null, scores: mine(t).scores || {}, checklist: mine(t).checklist || null, notes: mine(t).trainerNotes || '' })),
       asTrainer: asTrainer.map((t) => ({ _id: String(t._id), startAt: t.startAt, status: t.status, attendees: (t.attendees || []).length, results: (t.attendees || []).map((a) => ({ discordId: a.traineeId, name: nm(a.traineeId), result: a.result || null })) })),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -8169,7 +8169,7 @@ function trainingRow(r, nm, viewerId, viewerIsMgmt) {
     completedAt: r.completedAt || null, cancelledAt: r.cancelledAt || null, capacity: r.capacity, channelId: r.channelId,
     mine: (r.attendees || []).some((a) => String(a.traineeId) === String(viewerId || '')),
     canManage: String(r.trainerId) === String(viewerId || '') || !!viewerIsMgmt,
-    attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, isMe: String(a.traineeId) === String(viewerId || ''), name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
+    attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, isMe: String(a.traineeId) === String(viewerId || ''), name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, checklist: a.checklist || null, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
   };
 }
 function trainingAnnouncementContainer(t) {
@@ -8231,7 +8231,7 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
     const reqRoles = v.isTrainee ? [TRAINEE_ROLE_ID] : await memberRoleIdsApi(req.userId).catch(() => []);
     const cooldownDoc = await TrainingRequestCooldown.findOne({ guildId: GUILD_ID, userId: req.userId }).select('lastRequestedAt').lean().catch(() => null);
     const nextReqAt = cooldownDoc?.lastRequestedAt && Date.now() - new Date(cooldownDoc.lastRequestedAt).getTime() < TRAINING_REQUEST_COOLDOWN_MS ? new Date(new Date(cooldownDoc.lastRequestedAt).getTime() + TRAINING_REQUEST_COOLDOWN_MS).toISOString() : null;
-    res.json({ viewer: v, trainingSettings: await trainingSettings(), quizHosted: await quizHostedNow(), trainingRequest: { isTraineeRole: reqRoles.includes(TRAINEE_ROLE_ID), sessionActive: await sessionStartupActiveApi(), nextAvailableAt: nextReqAt }, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
+    res.json({ viewer: v, trainingSettings: await trainingSettings(), checklistItems: TRAINING_CHECKLIST_ITEMS, quizHosted: await quizHostedNow(), trainingRequest: { isTraineeRole: reqRoles.includes(TRAINEE_ROLE_ID), sessionActive: await sessionStartupActiveApi(), nextAvailableAt: nextReqAt }, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings', requireMember(), async (req, res) => {
@@ -8400,9 +8400,17 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
         cleanScores[k] = (n === null || n === '' || n === undefined) ? null : Math.max(0, Math.min(100, Number(n) || 0));
       }
       const cleanResult = ['pass', 'fail'].includes(req.body?.result) ? req.body.result : null;
+      let cleanChecklist = null;
+      if (req.body?.checklist && typeof req.body.checklist === 'object' && !Array.isArray(req.body.checklist)) {
+        cleanChecklist = {};
+        for (const item of TRAINING_CHECKLIST_ITEMS) if (item.key in req.body.checklist) cleanChecklist[item.key] = !!req.body.checklist[item.key];
+        if (!Object.keys(cleanChecklist).length) cleanChecklist = null;
+      }
+      const attendeeSet = { 'attendees.$[a].result': cleanResult, 'attendees.$[a].scores': cleanScores, 'attendees.$[a].trainerNotes': String(req.body?.notes || '').slice(0, 1000), 'attendees.$[a].resultSubmittedAt': new Date() };
+      if (cleanChecklist) attendeeSet['attendees.$[a].checklist'] = cleanChecklist;
       const r = await StaffTraining.updateOne(
         { _id: doc._id, 'attendees.traineeId': traineeId },
-        { $set: { 'attendees.$[a].result': cleanResult, 'attendees.$[a].scores': cleanScores, 'attendees.$[a].trainerNotes': String(req.body?.notes || '').slice(0, 1000), 'attendees.$[a].resultSubmittedAt': new Date() } },
+        { $set: attendeeSet },
         { arrayFilters: [{ 'a.traineeId': traineeId }] },
       ).catch(() => null);
       if (!r?.matchedCount) return res.status(404).json({ error: 'Attendee not found on this training.' });
@@ -9204,6 +9212,17 @@ app.delete('/api/admin/verifications/:discordId', requireRole(['administration',
 // Requirements live in GuildConfig.settings (trainingMinPlayers /
 // trainingQuizPassScore), edited in Administration → Training
 // Requirements and read by both this API and the bot's /training.
+// End-of-training trainer checklist (mirrors bot utils/training.js
+// TRAINING_CHECKLIST_ITEMS). Stored per attendee as {key: bool}.
+const TRAINING_CHECKLIST_ITEMS = [
+  { key: 'ontime', label: 'Arrived on time & stayed for the full training' },
+  { key: 'instructions', label: 'Followed trainer instructions' },
+  { key: 'driving', label: 'Driving met the required standard' },
+  { key: 'spag', label: 'SPaG was acceptable' },
+  { key: 'modcall', label: 'Modcall handling demonstrated' },
+  { key: 'professionalism', label: 'Professionalism & conduct throughout' },
+  { key: 'rules', label: 'Understands key rules (RDM/VDM/SEV, scenes)' },
+];
 async function trainingSettings() {
   const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingMinPlayers settings.trainingQuizPassScore').lean().catch(() => null);
   const s = cfg?.settings || {};
