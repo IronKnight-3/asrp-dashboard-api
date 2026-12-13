@@ -9170,7 +9170,9 @@ app.get('/api/trainings/quiz', requireMember(), async (req, res) => {
       questions: QUIZ_QUESTIONS.map((q) => ({ id: q.id, prompt: q.prompt, type: q.type })),
       passScore: ts.quizPassScore,
       total: QUIZ_QUESTIONS.length,
-      hosted: await quizHostedNow(),
+      // Trainers/management can always open the quiz (preview/review);
+      // trainees only while a training is being hosted.
+      hosted: v.isTrainer || (await quizHostedNow()),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -9178,7 +9180,7 @@ app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
   try {
     const v = await trainingViewer(req);
     if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'The training quiz is for trainees and the Training Team only.' });
-    if (!(await quizHostedNow())) return res.status(403).json({ error: 'The training quiz is only available while a training is being hosted.' });
+    if (!v.isTrainer && !(await quizHostedNow())) return res.status(403).json({ error: 'The training quiz is only available while a training is being hosted.' });
     const ts = await trainingSettings();
     const last = await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).select('createdAt').lean().catch(() => null);
     if (last?.createdAt && Date.now() - new Date(last.createdAt).getTime() < 120000) {
