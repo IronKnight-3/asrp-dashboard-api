@@ -7120,8 +7120,9 @@ app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, 
     const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
     const issuedRaw = doc.timestamp || doc.createdAt;
     const ageDays = issuedRaw ? Math.floor((Date.now() - new Date(issuedRaw).getTime()) / 86400000) : null;
+    const jumpUrl = doc.announcementChannelId && doc.announcementMessageId ? infractionMessageUrl(doc.announcementChannelId, doc.announcementMessageId) : null;
     const container = C.container(C.text(
-      `## Staff Infraction Appeal\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**From:** <@${req.userId}>\n**Case:** #${doc.caseNumber} - ${label}${ageDays !== null ? ` (${ageDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it in the dashboard: Management → Infraction Appeals. Approving lifts the infraction; denying leaves it as-is.`,
+      `## Staff Infraction Appeal\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**From:** <@${req.userId}>\n**Case:** #${doc.caseNumber} - ${label}${ageDays !== null ? ` (${ageDays} days ago)` : ''}${jumpUrl ? `\n**Jump to infraction:** [Case #${doc.caseNumber}](${jumpUrl})` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it in the dashboard: Management → Infraction Appeals. Approving lifts the infraction; denying leaves it as-is.`,
     ));
     const postedAppeal = await sendChannelMessage(CH.INFRACTION_LOG, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch(() => null);
     if (!postedAppeal) {
@@ -7278,8 +7279,9 @@ app.post('/api/staff/discord-infraction-appeals', requireStaffOrDs, async (req, 
     const dsLabel = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
     const dsIssuedRaw = doc.timestamp || doc.createdAt;
     const dsAgeDays = dsIssuedRaw ? Math.floor((Date.now() - new Date(dsIssuedRaw).getTime()) / 86400000) : null;
+    const dsJumpUrl = doc.announcementChannelId && doc.announcementMessageId ? infractionMessageUrl(doc.announcementChannelId, doc.announcementMessageId) : null;
     const dsContainer = C.container(C.text(
-      `## Discord Staff Infraction Appeal\n${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')}\n\n**From:** <@${req.userId}>\n**Case:** ${dsCaseLabel(doc.caseNumber)} - ${dsLabel}${dsAgeDays !== null ? ` (${dsAgeDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it on the dashboard Discord Staff page, Appeals & user reports tab. Approving lifts the infraction; denying leaves it as-is.`,
+      `## Discord Staff Infraction Appeal\n${APPEAL_REVIEWER_ROLE_IDS.map((id) => `<@&${id}>`).join(' ')}\n\n**From:** <@${req.userId}>\n**Case:** ${dsCaseLabel(doc.caseNumber)} - ${dsLabel}${dsAgeDays !== null ? ` (${dsAgeDays} days ago)` : ''}${dsJumpUrl ? `\n**Jump to infraction:** [${dsCaseLabel(doc.caseNumber)}](${dsJumpUrl})` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it on the dashboard Discord Staff page, Appeals & user reports tab. Approving lifts the infraction; denying leaves it as-is.`,
     ));
     const postedDsAppeal = await sendChannelMessage(DS_LOG_CHANNEL_ID, { components: [dsContainer], mentionRoles: APPEAL_REVIEWER_ROLE_IDS, mentionUsers: [req.userId] }).catch(() => null);
     if (!postedDsAppeal) {
