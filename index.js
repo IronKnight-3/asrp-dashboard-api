@@ -11678,7 +11678,7 @@ function ledgerBalance(rows) {
 // only had a department character) could never receive money.
 async function resolveMoneyTargetId({ discordId, robloxName }) {
   const id = String(discordId || '').trim();
-  const name = String(robloxName || '').trim();
+  const name = String(robloxName || '').trim().replace(/^@+/, '');
   if (/^\d{17,20}$/.test(id)) return { discordId: id, robloxName: name };
   if (!name) return { discordId: '', robloxName: name };
   const rx = new RegExp(`^${escapeRegExp(name)}$`, 'i');
@@ -11693,6 +11693,15 @@ async function resolveMoneyTargetId({ discordId, robloxName }) {
     const byId = await Verification.findOne({ robloxId: resolved.id }).select('discordId robloxUsername').lean().catch(() => null);
     if (byId?.discordId) return { discordId: String(byId.discordId), robloxName: byId.robloxUsername || resolved.name || name };
   }
+  // Ledger history: covers people whose CAD character has no Roblox
+  // username linked (and no Verification) but who have sent/received
+  // money before — matched by the Roblox name stamped on their
+  // entries, or by the display name in past transfer reasons (which
+  // is the sender's Discord username, e.g. "Transfer from jeffy_1").
+  const led = await CivLedger.findOne({ guildId: GUILD_ID, robloxName: rx }).sort({ createdAt: -1 }).select('discordId robloxName').lean().catch(() => null);
+  if (led?.discordId) return { discordId: String(led.discordId), robloxName: led.robloxName || name };
+  const ledTx = await CivLedger.findOne({ guildId: GUILD_ID, reason: new RegExp(`^Transfer (?:from|to) ${escapeRegExp(name)}(?:\\s*—|$)`, 'i') }).sort({ createdAt: -1 }).select('counterpartyDiscordId robloxName').lean().catch(() => null);
+  if (ledTx?.counterpartyDiscordId) return { discordId: String(ledTx.counterpartyDiscordId), robloxName: ledTx.robloxName || name };
   return { discordId: '', robloxName: name };
 }
 // CAD Admin: add money to a civilian's balance (income ledger entry).
@@ -11708,7 +11717,7 @@ app.post('/api/cad/admin/money', requireMember(), async (req, res) => {
     const resolvedTarget = await resolveMoneyTargetId({ discordId: req.body?.discordId, robloxName: String(req.body?.robloxName || '').trim().slice(0, 60) });
     const targetId = resolvedTarget.discordId;
     let robloxName = resolvedTarget.robloxName;
-    if (!targetId) return res.status(400).json({ error: 'No CAD character or verified Roblox account found for that username — check the spelling, or use their Discord ID.' });
+    if (!targetId) return res.status(400).json({ error: 'No CAD character, verified Roblox account, or past-transfer name found for that username — check the spelling, or use their Discord ID.' });
     if (!robloxName) {
       const ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: targetId }).lean().catch(() => null);
       robloxName = ch?.robloxUsername || '';
@@ -11826,7 +11835,7 @@ app.post('/api/civ-ledger/transfer', requireMember(), async (req, res) => {
     const resolvedTargetTo = await resolveMoneyTargetId({ discordId: req.body?.targetDiscordId, robloxName: req.body?.robloxName });
     const targetId = resolvedTargetTo.discordId;
     const targetName = resolvedTargetTo.robloxName || String(req.body?.robloxName || '').trim();
-    if (!targetId) return res.status(400).json({ error: 'No CAD character or verified Roblox account found for that username — check the spelling, or use their Discord ID.' });
+    if (!targetId) return res.status(400).json({ error: 'No CAD character, verified Roblox account, or past-transfer name found for that username — check the spelling, or use their Discord ID.' });
     if (String(targetId) === String(req.userId)) return res.status(400).json({ error: "You can't send money to yourself." });
     const rows = await civLedgerFor(req.userId);
     const { balance } = ledgerBalance(rows);
