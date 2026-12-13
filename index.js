@@ -7979,13 +7979,17 @@ async function populateAuth(req, res, next) {
 app.get('/api/management/pending-counts', populateAuth, async (req, res) => {
   try {
     // Management gets the full review queue; Discord-Staff-only viewers get
-    // just the pending USER REPORT count. User reports are DS-owned, so
-    // they never count toward Management's badge/total/notification.
+    // just the DS-owned counts. User reports and ban requests are reviewed
+    // on the Discord Staff page, so they count toward the DS badge —
+    // never toward Management's badge/total/notification.
     const mgmt = MGMT_ROLES.includes(req.role);
     const dsView = discordStaffTierFlags(req.memberRoles, req.userId).canViewDiscordStaff;
     if (!mgmt && !dsView) return res.status(403).json({ error: 'Forbidden' });
     const userReports = await Appeal.countDocuments({ guildId: GUILD_ID, status: 'pending', type: 'other' }).catch(() => 0);
-    if (!mgmt) return res.json({ userReports, total: userReports });
+    let banRequests = 0;
+    try { const scan = await scanBanRequestMessages(); banRequests = [...scan.byCase.values()].filter((e) => e.status === 'pending').length; } catch {}
+    const dsTotal = userReports + banRequests;
+    if (!mgmt) return res.json({ userReports, banRequests, dsTotal, total: userReports });
     const [jobs, licenses, appeals, businesses, loa, expungements] = await Promise.all([
       JobApplication.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
       LicenseApplication.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
@@ -7994,9 +7998,7 @@ app.get('/api/management/pending-counts', populateAuth, async (req, res) => {
       LeaveOfAbsence.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
       ExpungementRequest.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => 0),
     ]);
-    let banRequests = 0;
-    try { const scan = await scanBanRequestMessages(); banRequests = [...scan.byCase.values()].filter((e) => e.status === 'pending').length; } catch {}
-    res.json({ jobs, licenses, appeals, businesses, loa, expungements, banRequests, userReports, total: jobs + licenses + appeals + businesses + loa + expungements + banRequests });
+    res.json({ jobs, licenses, appeals, businesses, loa, expungements, banRequests, userReports, dsTotal, total: jobs + licenses + appeals + businesses + loa + expungements });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // CAD audit trail (warrants, jail, fines, panics, expungements…).
