@@ -6687,7 +6687,11 @@ async function endInfraction(req, res, status) {
 
     // Mirror the bot's ending flow: re-render the announcement + log
     // messages in their new status, post the log note, DM the member.
-    await refreshInfractionMessages(doc).catch(() => {});
+    // Re-fetch before re-rendering: the in-memory doc's status doesn't
+    // reliably reflect the persistFields update, which left edited
+    // embeds still reading "Active" with live Void/Lift buttons.
+    const fresh = await StaffInfraction.findById(doc._id).lean().catch(() => null);
+    await refreshInfractionMessages(fresh || doc).catch(() => {});
     const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
     const labelLower = label.toLowerCase();
     let noteText; let dmText;
