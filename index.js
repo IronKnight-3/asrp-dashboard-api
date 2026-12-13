@@ -5924,7 +5924,8 @@ async function _bannerUsable(url) {
 // the signed CDN URLs baked into the code expire.
 const _bannerUrlCache = new Map();
 async function _findBannerInChannel(filename) {
-  if (_bannerUrlCache.has(filename)) return _bannerUrlCache.get(filename);
+  const cached = _bannerUrlCache.get(filename);
+  if (cached && Date.now() - cached.at < 12 * 3600e3) return cached.url;
   const ch = process.env.DISCORD_BANNER_CHANNEL_ID || '1459609025254527205';
   try {
     // Page backwards through the banner channel — the original uploads
@@ -5936,7 +5937,7 @@ async function _findBannerInChannel(filename) {
       for (const m of msgs) {
         for (const att of (m.attachments || [])) {
           const u = att.proxy_url || att.url;
-          if ((att.filename || att.name) === filename && u) { _bannerUrlCache.set(filename, u); return u; }
+          if ((att.filename || att.name) === filename && u) { _bannerUrlCache.set(filename, { url: u, at: Date.now() }); return u; }
         }
       }
       before = msgs[msgs.length - 1].id;
@@ -8219,7 +8220,7 @@ function trainingRow(r, nm, viewerId, viewerIsMgmt) {
     attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, isMe: String(a.traineeId) === String(viewerId || ''), name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, checklist: a.checklist || null, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
   };
 }
-function trainingAnnouncementContainer(t) {
+function trainingAnnouncementContainer(t, banners) {
   const cancelled = t.status === 'cancelled' || t.status === 'expired';
   const epoch = Math.floor(new Date(t.startAt).getTime() / 1000);
   const accepted = Number(t.capacity) || 0;
@@ -8231,18 +8232,22 @@ function trainingAnnouncementContainer(t) {
       `<@${t.trainerId}> has announced a staff training session. Review the details below. The session takes at least one hour, depending on the number of trainees and server conditions. Join the game within **5 minutes** before training starts.\n\n` +
       `**Information**\n- Trainer: <@${t.trainerId}>\n- Accepted trainees: ${accepted}\n- Spots left: ${spotsLeft}\n- Starts: <t:${epoch}:R>\n\n` +
       `Not attending or arriving late without a valid reason may result in an infraction or removal from the staff team.`;
-  return C.container(
-    C.text(head),
-    C.separator(),
-    C.actionRow(
-      C.button({ customId: `stafftraining_count_${t.trainingId}`, label: `Trainees: ${signedUp}/${accepted}`, disabled: true }),
-      C.button({ customId: `stafftraining_attend_${t.trainingId}`, label: 'Attend Training', style: C.BTN_STYLE.SUCCESS, disabled: cancelled || signedUp >= accepted }),
-    ),
-  );
+  const parts = [];
+  if (banners?.top) parts.push(C.mediaGallery([banners.top]));
+  parts.push(C.section(head, cancelled ? undefined : C.button({ label: 'Join in-game', style: C.BTN_STYLE.LINK, url: TRAINING_QUICK_JOIN_URL })));
+  parts.push(C.separator());
+  parts.push(C.actionRow(
+    C.button({ customId: `stafftraining_count_${t.trainingId}`, label: `Trainees: ${signedUp}/${accepted}`, disabled: true }),
+    C.button({ customId: `stafftraining_attend_${t.trainingId}`, label: 'Attend Training', style: C.BTN_STYLE.SUCCESS, disabled: cancelled || signedUp >= accepted }),
+  ));
+  parts.push(C.separator());
+  if (banners?.bottom) parts.push(C.mediaGallery([banners.bottom]));
+  return C.container(...parts);
 }
 async function postTrainingAnnouncement(t) {
+  const banners = await trainingBannersApi().catch(() => null);
   const msg = await discordRest('POST', `/channels/${TRAINING_NOTICE_CHANNEL_ID}/messages`, {
-    components: [trainingAnnouncementContainer(t)],
+    components: [trainingAnnouncementContainer(t, banners)],
     flags: C.FLAGS_COMPONENTS_V2,
     allowed_mentions: { parse: [], roles: [TRAINEE_ROLE_ID], users: [String(t.trainerId)] },
   });
@@ -8250,8 +8255,9 @@ async function postTrainingAnnouncement(t) {
 }
 async function refreshTrainingAnnouncement(t) {
   if (!t?.messageId || !t?.channelId) return;
+  const banners = await trainingBannersApi().catch(() => null);
   await discordRest('PATCH', `/channels/${t.channelId}/messages/${t.messageId}`, {
-    components: [trainingAnnouncementContainer(t)],
+    components: [trainingAnnouncementContainer(t, banners)],
     allowed_mentions: { parse: [] },
   }).catch(() => null);
 }
@@ -8313,21 +8319,37 @@ const TRAINING_REQUEST_COOLDOWN_MS = 60 * 60 * 1000;
 const TRAINING_TOP_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576574950960144384/Arkansas-training.png?ex=6b0d6b57&is=6b0c19d7&hm=4a65ac31d13ae3576e2df1e95d2597343f8277f4972c10a47253a4e32792897f&';
 const TRAINING_BOTTOM_BANNER_URL = 'https://cdn.discordapp.com/attachments/1459609025254527205/1576582919118655709/Arkansas-footer.png?ex=6b0d72c3&is=6b0c2143&hm=cb41bdd6a8bfbe281e2c4567ea2fc7b3f039b3630223dda25c86ba5814c9545c';
 const TRAINING_QUICK_JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
+// Signed CDN banner URLs expire ~24h after upload; heal them from the
+// banner channel (same pattern as infractionBanners) instead of
+// posting dead galleries. Web trainings previously had NO banners in
+// the API container at all, and API refreshes stripped banners from
+// bot-posted announcements.
+let _trainingBannerCache = { at: 0, top: null, bottom: null };
+async function trainingBannersApi() {
+  if (_trainingBannerCache.at && Date.now() - _trainingBannerCache.at < 3600e3) return _trainingBannerCache;
+  let top = TRAINING_TOP_BANNER_URL, bottom = TRAINING_BOTTOM_BANNER_URL;
+  if (!(await _bannerUsable(top))) top = await _findBannerInChannel('Arkansas-training.png');
+  if (!(await _bannerUsable(bottom))) bottom = await _findBannerInChannel('Arkansas-footer.png');
+  const topOk = await _bannerUsable(top), bottomOk = await _bannerUsable(bottom);
+  _trainingBannerCache = { at: Date.now(), top: topOk ? top : null, bottom: bottomOk ? bottom : null };
+  if (!topOk || !bottomOk) console.error('[Trainings] banner images unavailable (top=%s bottom=%s) — posting without banners.', topOk, bottomOk);
+  return _trainingBannerCache;
+}
 async function sessionStartupActiveApi() {
   const panel = await SessionPanel.findOne({ guildId: GUILD_ID }).select('statusOverride').lean().catch(() => null);
   return panel?.statusOverride === 'online';
 }
-function trainingRequestContainerApi(requesterId, requestedAt) {
+function trainingRequestContainerApi(requesterId, requestedAt, banners) {
   const rel = `<t:${Math.floor(new Date(requestedAt).getTime() / 1000)}:R>`;
-  return C.container(
-    C.mediaGallery([TRAINING_TOP_BANNER_URL]),
-    C.section(
-      `## Staff training request\n-# CC: <@&${TRAINER_ROLE_ID}> | <@${requesterId}>\nRequested ${rel}\n\n<@${requesterId}> has requested staff training. If you are available to host one, use \`/training announce\`.`,
-      C.button({ label: 'Join in-game', style: C.BTN_STYLE.LINK, url: TRAINING_QUICK_JOIN_URL })
-    ),
-    C.separator(true),
-    C.mediaGallery([TRAINING_BOTTOM_BANNER_URL])
-  );
+  const parts = [];
+  if (banners?.top) parts.push(C.mediaGallery([banners.top]));
+  parts.push(C.section(
+    `## Staff training request\n-# CC: <@&${TRAINER_ROLE_ID}> | <@${requesterId}>\nRequested ${rel}\n\n<@${requesterId}> has requested staff training. If you are available to host one, use \`/training announce\`.`,
+    C.button({ label: 'Join in-game', style: C.BTN_STYLE.LINK, url: TRAINING_QUICK_JOIN_URL })
+  ));
+  parts.push(C.separator(true));
+  if (banners?.bottom) parts.push(C.mediaGallery([banners.bottom]));
+  return C.container(...parts);
 }
 app.post('/api/trainings/request', requireMember(), async (req, res) => {
   try {
@@ -8361,8 +8383,9 @@ app.post('/api/trainings/request', requireMember(), async (req, res) => {
     };
     let sent = null;
     try {
+      const banners = await trainingBannersApi().catch(() => null);
       sent = await discordRest('POST', `/channels/${TRAINING_REQUEST_CHANNEL_ID}/messages`, {
-        components: [trainingRequestContainerApi(req.userId, now)],
+        components: [trainingRequestContainerApi(req.userId, now, banners)],
         flags: C.FLAGS_COMPONENTS_V2,
         allowed_mentions: { roles: [TRAINER_ROLE_ID], users: [req.userId], parse: [] },
       });
