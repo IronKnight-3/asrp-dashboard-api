@@ -8210,14 +8210,14 @@ async function trainingViewer(req) {
   const roles = await memberRoleIdsApi(req.userId).catch(() => []);
   return { isTrainer, isMgmt, isTrainee: roles.includes(TRAINEE_ROLE_ID) };
 }
-function trainingRow(r, nm, viewerId, viewerIsMgmt) {
+function trainingRow(r, nm, viewerId, viewerIsMgmt, quizFor) {
   return {
     _id: String(r._id), trainingId: r.trainingId, trainerId: String(r.trainerId), trainerName: nm(r.trainerId), startAt: r.startAt, status: r.status,
     visibleToTrainees: r.visibleToTrainees !== false, visibleAt: r.visibleAt || null, quizOpen: !!r.quizOpen, quizOpenedAt: r.quizOpenedAt || null,
     completedAt: r.completedAt || null, cancelledAt: r.cancelledAt || null, capacity: r.capacity, channelId: r.channelId,
     mine: (r.attendees || []).some((a) => String(a.traineeId) === String(viewerId || '')),
     canManage: String(r.trainerId) === String(viewerId || '') || !!viewerIsMgmt,
-    attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, isMe: String(a.traineeId) === String(viewerId || ''), name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, checklist: a.checklist || null, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null })),
+    attendees: (r.attendees || []).map((a) => ({ discordId: a.traineeId, isMe: String(a.traineeId) === String(viewerId || ''), name: nm(a.traineeId), result: a.result || null, scores: a.scores || {}, checklist: a.checklist || null, notes: a.trainerNotes || '', signedUpAt: a.signedUpAt, resultSubmittedAt: a.resultSubmittedAt || null, quiz: quizFor ? quizFor(r.trainingId, a.traineeId) : null })),
   };
 }
 function trainingAnnouncementContainer(t, banners) {
@@ -8281,10 +8281,15 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
     }
     const nameMap = await trainingNameMap(rows.flatMap((r) => [r.trainerId, ...((r.attendees || []).map((a) => a.traineeId))]));
     const nm = (id) => nameMap.get(String(id)) || null;
+    const attendeeIds = [...new Set((rows || []).flatMap((r) => (r.attendees || []).map((a) => String(a.traineeId))))];
+    const quizRows = attendeeIds.length ? await QuizAttempt.find({ guildId: GUILD_ID, discordId: { $in: attendeeIds } }).sort({ createdAt: -1 }).limit(1000).lean().catch(() => []) : [];
+    const quizByUser = new Map();
+    for (const q of quizRows || []) { const k = String(q.discordId); if (!quizByUser.has(k)) quizByUser.set(k, []); quizByUser.get(k).push(q); }
+    const quizFor = (trainingId, discordId) => { const list = quizByUser.get(String(discordId)) || []; const hit = list.find((q) => q.trainingId && String(q.trainingId) === String(trainingId)) || list[0] || null; return hit ? { score: hit.score, total: hit.total, passed: !!hit.passed, at: hit.createdAt } : null; };
     const reqRoles = v.isTrainee ? [TRAINEE_ROLE_ID] : await memberRoleIdsApi(req.userId).catch(() => []);
     const cooldownDoc = await TrainingRequestCooldown.findOne({ guildId: GUILD_ID, userId: req.userId }).select('lastRequestedAt').lean().catch(() => null);
     const nextReqAt = cooldownDoc?.lastRequestedAt && Date.now() - new Date(cooldownDoc.lastRequestedAt).getTime() < TRAINING_REQUEST_COOLDOWN_MS ? new Date(new Date(cooldownDoc.lastRequestedAt).getTime() + TRAINING_REQUEST_COOLDOWN_MS).toISOString() : null;
-    res.json({ viewer: v, trainingSettings: await trainingSettings(), checklistItems: TRAINING_CHECKLIST_ITEMS, quizHosted: await quizHostedNow(), quizAvailable: v.isTrainer || !!(await quizOpenForUser(req.userId)), trainingRequest: { isTraineeRole: reqRoles.includes(TRAINEE_ROLE_ID), sessionActive: await sessionStartupActiveApi(), nextAvailableAt: nextReqAt }, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
+    res.json({ viewer: v, trainingSettings: await trainingSettings(), checklistItems: TRAINING_CHECKLIST_ITEMS, quizHosted: await quizHostedNow(), quizAvailable: v.isTrainer || !!(await quizOpenForUser(req.userId)), trainingRequest: { isTraineeRole: reqRoles.includes(TRAINEE_ROLE_ID), sessionActive: await sessionStartupActiveApi(), nextAvailableAt: nextReqAt }, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt, quizFor)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings', requireMember(), async (req, res) => {
@@ -9391,7 +9396,8 @@ app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
   try {
     const v = await trainingViewer(req);
     if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'The training quiz is for trainees and the Training Team only.' });
-    if (!v.isTrainer && !(await quizOpenForUser(req.userId))) return res.status(403).json({ error: 'The training quiz is not open for you yet — it opens when your trainer starts the quiz for your training in Manage Trainings.' });
+    const openFor = v.isTrainer ? null : await quizOpenForUser(req.userId);
+    if (!v.isTrainer && !openFor) return res.status(403).json({ error: 'The training quiz is not open for you yet — it opens when your trainer starts the quiz for your training in Manage Trainings.' });
     const ts = await trainingSettings();
     const last = await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).select('createdAt').lean().catch(() => null);
     if (last?.createdAt && Date.now() - new Date(last.createdAt).getTime() < 120000) {
@@ -9402,7 +9408,7 @@ app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
     const score = results.filter((r) => r.correct).length;
     const passed = score >= ts.quizPassScore;
     const attempt = await QuizAttempt.create({
-      guildId: GUILD_ID, discordId: req.userId, score, total: QUIZ_QUESTIONS.length, passed,
+      guildId: GUILD_ID, discordId: req.userId, trainingId: openFor?.trainingId || null, score, total: QUIZ_QUESTIONS.length, passed,
       answers: Object.fromEntries(results.map((r) => [r.id, r.yourAnswer])),
       results: results.map((r) => ({ id: r.id, correct: r.correct })),
       createdAt: new Date(),
@@ -9423,8 +9429,22 @@ app.get('/api/trainings/quiz/mine', requireMember(), async (req, res) => {
 });
 app.get('/api/trainings/quiz/attempts', requireRole(STAFF_ROLES), async (req, res) => {
   try {
-    const rows = await QuizAttempt.find({ guildId: GUILD_ID }).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
-    const attempts = await Promise.all((rows || []).map(async (a) => ({ _id: a._id, discordId: a.discordId, username: await cadResolveName(a.discordId).catch(() => null), score: a.score, total: a.total, passed: !!a.passed, at: a.createdAt })));
+    const v = await trainingViewer(req).catch(() => ({}));
+    let filter = { guildId: GUILD_ID };
+    // Trainers only see attempts from THEIR trainees (attendees of
+    // trainings they host, or attempts made under their training's
+    // open quiz); management sees everything.
+    if (!v.isMgmt) {
+      const mine = await StaffTraining.find({ guildId: GUILD_ID, trainerId: req.userId }).select('trainingId attendees').lean().catch(() => []);
+      const ids = new Set(); const tids = new Set();
+      for (const t of mine || []) { if (t.trainingId) tids.add(String(t.trainingId)); for (const a of t.attendees || []) ids.add(String(a.traineeId)); }
+      filter = { guildId: GUILD_ID, $or: [{ discordId: { $in: [...ids] } }, { trainingId: { $in: [...tids] } }] };
+    }
+    const rows = await QuizAttempt.find(filter).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
+    const attempts = await Promise.all((rows || []).map(async (a) => ({
+      _id: a._id, discordId: a.discordId, username: await cadResolveName(a.discordId).catch(() => null), score: a.score, total: a.total, passed: !!a.passed, at: a.createdAt, trainingId: a.trainingId || null,
+      answers: QUIZ_QUESTIONS.map((q) => ({ id: q.id, prompt: q.prompt, yourAnswer: a.answers?.[q.id] ?? '', correct: (a.results || []).find((r) => r.id === q.id)?.correct ?? null, answerLabel: q.answerLabel })),
+    })));
     res.json({ attempts });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
