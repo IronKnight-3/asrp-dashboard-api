@@ -4398,10 +4398,16 @@ async function cadInGameMatcher() {
     const st = await fetchErlcStatus();
     const list = st.playerList || [];
     if (!st.isOnline || !list.length) return { down: true };
+    const pos = (p) => (typeof p.x === 'number' && typeof p.z === 'number')
+      ? { x: p.x, z: p.z, street: String(p.street || ''), postal: String(p.postal || '') }
+      : null;
     return {
       byDiscord: new Set(list.map((p) => p.discordId).filter(Boolean).map(String)),
       byCallsign: new Set(list.map((p) => String(p.callsign || '').trim().toUpperCase()).filter(Boolean)),
       byRoblox: new Set(list.map((p) => String(p.username || '').trim().toLowerCase()).filter(Boolean)),
+      posByDiscord: new Map(list.filter((p) => p.discordId && pos(p)).map((p) => [String(p.discordId), pos(p)])),
+      posByCallsign: new Map(list.filter((p) => p.callsign && pos(p)).map((p) => [String(p.callsign).trim().toUpperCase(), pos(p)])),
+      posByRoblox: new Map(list.filter((p) => p.username && pos(p)).map((p) => [String(p.username).split(':')[0].trim().toLowerCase(), pos(p)])),
     };
   } catch { return null; }
 }
@@ -4421,24 +4427,58 @@ async function cadUnitMatchesInGame(char, matcher, robloxByDiscord) {
   if (rn && matcher.byRoblox.has(rn)) return true;
   return false;
 }
-async function cadLeastBusyUnit(division) {
+function cadCharPosition(char, matcher, robloxByDiscord) {
+  if (!matcher || matcher.down) return null;
+  if (char?.discordId && matcher.posByDiscord?.get(String(char.discordId))) return matcher.posByDiscord.get(String(char.discordId));
+  const rn = robloxByDiscord?.get(String(char?.discordId || ''));
+  if (rn && matcher.posByRoblox?.get(rn)) return matcher.posByRoblox.get(rn);
+  if (char?.callsign && matcher.posByCallsign?.get(String(char.callsign).trim().toUpperCase())) return matcher.posByCallsign.get(String(char.callsign).trim().toUpperCase());
+  return null;
+}
+// AI assignment scoring: fewest active calls first, then nearest unit to
+// the call origin (creator's in-game position when known; otherwise a
+// street/postal match against the call's location text). Falls back to
+// pure least-busy when no positions are available.
+async function cadLeastBusyUnit(division, opts = {}) {
   const units = await CadCharacter.find({ guildId: GUILD_ID, division, available: true }).lean().catch(() => []);
   if (!units.length) return null;
   let pool = units;
   const matcher = await cadInGameMatcher().catch(() => null);
+  let robloxByDiscord = new Map();
   if (matcher) {
     if (matcher.down) return null; // ER:LC down/empty: nobody can be dispatched in-game
-    const robloxByDiscord = await cadRobloxMapForChars(units).catch(() => new Map());
+    robloxByDiscord = await cadRobloxMapForChars(units).catch(() => new Map());
     pool = [];
     for (const u of units) { if (await cadUnitMatchesInGame(u, matcher, robloxByDiscord)) pool.push(u); }
     if (!pool.length) return null; // on duty in Discord, but none in-game right now
   }
+  let origin = null;
+  if (matcher && !matcher.down && opts.fromChar) {
+    const fromRoblox = await cadRobloxMapForChars([opts.fromChar]).catch(() => new Map());
+    origin = cadCharPosition(opts.fromChar, matcher, fromRoblox);
+  }
+  const locText = String(opts.locationText || '').toLowerCase();
   let best = null;
   for (const u of pool) {
     const active = await CadCall.countDocuments({ guildId: GUILD_ID, assignedCharacterId: String(u._id), status: { $ne: 'closed' } }).catch(() => 0);
-    if (!best || active < best._active) best = { ...u, _active: active };
+    const pos = matcher && !matcher.down ? cadCharPosition(u, matcher, robloxByDiscord) : null;
+    const dist = origin && pos ? Math.round(Math.hypot(origin.x - pos.x, origin.z - pos.z)) : null;
+    const streetMatch = locText && pos && ((pos.street && locText.includes(pos.street.toLowerCase())) || (pos.postal && locText.includes(String(pos.postal).toLowerCase()))) ? 0 : 1;
+    const cand = { ...u, _active: active, _dist: dist, _streetMatch: streetMatch, _nearest: dist !== null || streetMatch === 0 };
+    if (!best
+      || cand._active < best._active
+      || (cand._active === best._active && cand._streetMatch < best._streetMatch)
+      || (cand._active === best._active && cand._streetMatch === best._streetMatch && cand._dist !== null && (best._dist === null || cand._dist < best._dist))) {
+      best = cand;
+    }
   }
   return best;
+}
+function cadAssignWhy(unit, div) {
+  const label = CAD_DIVISION_LABELS[div] || div;
+  if (unit?._dist != null) return `nearest available ${label} unit (~${unit._dist}u away, ${unit._active || 0} active call(s))`;
+  if (unit?._streetMatch === 0) return `nearest available ${label} unit (same street, ${unit._active || 0} active call(s))`;
+  return `least-busy available ${label} unit (${unit?._active || 0} active call(s))`;
 }
 app.get('/api/cad/access', requireMember(), async (req, res) => {
   const mgmt = await cadIsMgmt(req);
@@ -4589,12 +4629,12 @@ app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
       timeline: [{ at: new Date(), by: `${ch.callsign} · ${ch.name}`, text: `Call created (${CAD_STATUS_LABELS.pending})` }],
       createdAt: new Date(), updatedAt: new Date(),
     });
-    // AI Dispatch: auto-assign the least-busy available unit.
+    // AI Dispatch: auto-assign the least-busy / nearest available unit.
     let aiAssigned = null;
-    const unit = await cadLeastBusyUnit(div);
+    const unit = await cadLeastBusyUnit(div, { fromChar: ch, locationText: location });
     if (unit) {
       await CadCall.updateOne({ _id: call._id }, { $set: { assignedCharacterId: String(unit._id), assignedCallsign: unit.callsign, assignedName: unit.name, status: 'dispatched', updatedAt: new Date() } });
-      await cadTimeline(call._id, 'AI Dispatch', `Auto-assigned ${unit.callsign} · ${unit.name} (least-busy available ${CAD_DIVISION_LABELS[div]} unit)`);
+      await cadTimeline(call._id, 'AI Dispatch', `Auto-assigned ${unit.callsign} · ${unit.name} (${cadAssignWhy(unit, div)})`);
       aiAssigned = unit.callsign;
     }
     const out = await CadCall.findById(call._id).lean();
@@ -5268,10 +5308,10 @@ app.post('/api/cad/radio/call', requireMember(), async (req, res) => {
       createdAt: new Date(), updatedAt: new Date(),
     });
     let aiAssigned = null;
-    const unit = await cadLeastBusyUnit(div);
+    const unit = await cadLeastBusyUnit(div, { locationText: location });
     if (unit) {
       await CadCall.updateOne({ _id: call._id }, { $set: { assignedCharacterId: String(unit._id), assignedCallsign: unit.callsign, assignedName: unit.name, status: 'dispatched', updatedAt: new Date() } });
-      await cadTimeline(call._id, 'AI Dispatch', `Auto-assigned ${unit.callsign} · ${unit.name} (least-busy available ${CAD_DIVISION_LABELS[div]} unit)`);
+      await cadTimeline(call._id, 'AI Dispatch', `Auto-assigned ${unit.callsign} · ${unit.name} (${cadAssignWhy(unit, div)})`);
       aiAssigned = unit.callsign;
     }
     res.status(201).json({ success: true, call: await CadCall.findById(call._id).lean(), aiAssigned });
@@ -9250,11 +9290,12 @@ const TRAINING_CHECKLIST_ITEMS = [
   { key: 'rules', label: 'Understands key rules (RDM/VDM/SEV, scenes)' },
 ];
 async function trainingSettings() {
-  const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingMinPlayers settings.trainingQuizPassScore').lean().catch(() => null);
+  const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingMinPlayers settings.trainingQuizPassScore settings.trainingRecertDays').lean().catch(() => null);
   const s = cfg?.settings || {};
   const minPlayers = Number.isFinite(Number(s.trainingMinPlayers)) && s.trainingMinPlayers != null ? Math.max(0, Math.min(500, Math.floor(Number(s.trainingMinPlayers)))) : 30;
   const quizPassScore = Number.isFinite(Number(s.trainingQuizPassScore)) && s.trainingQuizPassScore != null ? Math.max(1, Math.min(QUIZ_QUESTIONS.length, Math.floor(Number(s.trainingQuizPassScore)))) : QUIZ_QUESTIONS.length;
-  return { minPlayers, quizPassScore };
+  const trainingRecertDays = Number.isFinite(Number(s.trainingRecertDays)) && s.trainingRecertDays != null ? Math.max(7, Math.min(3650, Math.floor(Number(s.trainingRecertDays)))) : 90;
+  return { minPlayers, quizPassScore, trainingRecertDays };
 }
 // The quiz is only available while a training is being hosted: a
 // published (visible to trainees) training in 'announced' status.
@@ -9338,6 +9379,104 @@ app.get('/api/trainings/quiz/attempts', requireRole(STAFF_ROLES), async (req, re
     res.json({ attempts });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Training passport: one member's full training history (passes,
+// scores, trainer checklists) + quiz record + recertification status.
+// Visible to the member themselves, trainers, and management.
+app.get('/api/trainings/passport/:discordId', requireMember(), async (req, res) => {
+  try {
+    const paramId = String(req.params.discordId || '');
+    const targetId = paramId === 'me' ? String(req.userId) : paramId;
+    if (!/^\d{17,20}$/.test(targetId)) return res.status(400).json({ error: 'Invalid member ID.' });
+    const v = await trainingViewer(req).catch(() => ({}));
+    if (String(req.userId) !== targetId && !v.isTrainer && !v.isMgmt) return res.status(403).json({ error: 'Trainers, management, or the member themselves only.' });
+    const { trainingRecertDays } = await trainingSettings();
+    const rows = await StaffTraining.find({ guildId: GUILD_ID, 'attendees.traineeId': targetId }).sort({ startAt: -1 }).limit(200).lean().catch(() => []);
+    const nameCache = new Map();
+    const nm = async (id) => {
+      const key = String(id || '');
+      if (!key) return 'Unknown';
+      if (!nameCache.has(key)) nameCache.set(key, (await fetchDiscordUserById(key).catch(() => null))?.username || key);
+      return nameCache.get(key);
+    };
+    const entries = [];
+    for (const r of rows || []) {
+      for (const a of r.attendees || []) {
+        if (String(a.traineeId) !== targetId) continue;
+        entries.push({
+          trainingId: String(r._id),
+          trainerId: String(r.trainerId || ''),
+          trainerName: await nm(r.trainerId),
+          startAt: r.startAt,
+          status: r.status,
+          result: a.result || null,
+          scores: a.scores || {},
+          checklist: a.checklist || null,
+          notes: a.trainerNotes || '',
+          resultSubmittedAt: a.resultSubmittedAt || null,
+        });
+      }
+    }
+    const passed = entries.filter((e) => e.result === 'pass');
+    let lastPassedAt = null;
+    for (const e of passed) {
+      const t = new Date(e.resultSubmittedAt || e.startAt || 0).getTime();
+      if (t && (!lastPassedAt || t > new Date(lastPassedAt).getTime())) lastPassedAt = new Date(t).toISOString();
+    }
+    const attempts = await QuizAttempt.find({ guildId: GUILD_ID, discordId: targetId }).sort({ createdAt: -1 }).lean().catch(() => []);
+    const dueAt = lastPassedAt ? new Date(new Date(lastPassedAt).getTime() + trainingRecertDays * 86400000).toISOString() : null;
+    const now = Date.now();
+    const recertStatus = !lastPassedAt ? 'none' : (new Date(dueAt).getTime() < now ? 'overdue' : (new Date(dueAt).getTime() - now <= 14 * 86400000 ? 'due-soon' : 'current'));
+    res.json({
+      discordId: targetId,
+      entries,
+      passedCount: passed.length,
+      attemptedCount: entries.length,
+      lastPassedAt,
+      quiz: { attempts: (attempts || []).length, passed: (attempts || []).filter((a) => a.passed).length, lastAttemptAt: attempts?.[0]?.createdAt || null },
+      recert: { days: trainingRecertDays, dueAt, status: recertStatus },
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Admin data export: one-click JSON backup of the key collections.
+// Administration/ownership only; every export is audit-logged.
+// Built lazily: some models (e.g. StaffTraining) are declared further
+// down this file, so resolving them at module load would TDZ-crash.
+function exportModelMap() {
+  return {
+    verifications: Verification,
+    infractions: StaffInfraction,
+    appeals: Appeal,
+    trainings: StaffTraining,
+    modCases: ModCase,
+    staffBlacklist: StaffBlacklist,
+    ticketBlacklist: TicketBlacklist,
+    quizAttempts: QuizAttempt,
+    watchdogAlerts: WatchdogAlert,
+    erlcPunishments: ErlcPunishment,
+    auditLog: AuditLog,
+  };
+}
+app.get('/api/admin/export', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const MODELS = exportModelMap();
+    const wanted = String(req.query.collections || '').split(',').map((s) => s.trim()).filter((s) => MODELS[s]);
+    const keys = wanted.length ? [...new Set(wanted)] : Object.keys(MODELS);
+    const data = {};
+    const counts = {};
+    for (const key of keys) {
+      const docs = await MODELS[key].find({}).sort({ _id: 1 }).limit(20000).lean().catch(() => []);
+      data[key] = docs || [];
+      counts[key] = (docs || []).length;
+    }
+    await writeAudit(req.userId, 'data.export', 'data_export', GUILD_ID, counts).catch(() => null);
+    const payload = JSON.stringify({ exportedAt: new Date().toISOString(), exportedBy: req.userId, guildId: GUILD_ID, counts, data });
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="aksrp-export-${new Date().toISOString().slice(0, 10)}.json"`);
+    res.send(payload);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get('/api/admin/training-settings', requireRole(['administration', 'ownership']), async (req, res) => {
   try {
     const ts = await trainingSettings();
@@ -9350,9 +9489,14 @@ app.put('/api/admin/training-settings', requireRole(['administration', 'ownershi
     const quizPassScore = Math.floor(Number(req.body?.quizPassScore));
     if (!Number.isFinite(minPlayers) || minPlayers < 0 || minPlayers > 500) return res.status(400).json({ error: 'Minimum players must be a whole number between 0 and 500.' });
     if (!Number.isFinite(quizPassScore) || quizPassScore < 1 || quizPassScore > QUIZ_QUESTIONS.length) return res.status(400).json({ error: `Quiz pass mark must be between 1 and ${QUIZ_QUESTIONS.length} correct answers.` });
-    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.trainingMinPlayers': minPlayers, 'settings.trainingQuizPassScore': quizPassScore } }, { upsert: true }).catch(() => null);
-    await writeAudit(req.userId, 'training_requirements.update', 'guild_config', GUILD_ID, { minPlayers, quizPassScore });
-    res.json({ success: true, minPlayers, quizPassScore });
+    const recertRaw = req.body?.trainingRecertDays;
+    const trainingRecertDays = recertRaw === undefined || recertRaw === null || recertRaw === '' ? null : Math.floor(Number(recertRaw));
+    if (trainingRecertDays !== null && (!Number.isFinite(trainingRecertDays) || trainingRecertDays < 7 || trainingRecertDays > 3650)) return res.status(400).json({ error: 'Recertification interval must be between 7 and 3650 days.' });
+    const setObj = { 'settings.trainingMinPlayers': minPlayers, 'settings.trainingQuizPassScore': quizPassScore };
+    if (trainingRecertDays !== null) setObj['settings.trainingRecertDays'] = trainingRecertDays;
+    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: setObj }, { upsert: true }).catch(() => null);
+    await writeAudit(req.userId, 'training_requirements.update', 'guild_config', GUILD_ID, { minPlayers, quizPassScore, trainingRecertDays });
+    res.json({ success: true, minPlayers, quizPassScore, trainingRecertDays });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
