@@ -2048,15 +2048,13 @@ async function performRestLockdown(action) {
 }
 app.get('/api/admin/discord/status', requireRole(['ownership']), async (req, res) => {
   try {
-    const [lockedChannels, control, guild, snapDocs] = await Promise.all([
+    const [lockedChannels, control, guild] = await Promise.all([
       LockdownSnapshot.countDocuments({}).catch(() => 0),
       getBotControlDoc(),
       discordRest('GET', `/guilds/${GUILD_ID}`).catch(() => null),
-      LockdownSnapshot.find({}, { channelId: 1 }).lean().catch(() => []),
     ]);
     res.json({
       lockedChannels,
-      snapshotChannelIds: (snapDocs || []).map((d) => d.channelId).filter(Boolean),
       verificationLevel: guild?.verification_level ?? null,
       joinsLocked: (guild?.verification_level ?? 0) >= 3,
       joinLockPrior: control?.joinLock?.priorLevel ?? null,
