@@ -8299,7 +8299,11 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
     const quizRows = attendeeIds.length ? await QuizAttempt.find({ guildId: GUILD_ID, discordId: { $in: attendeeIds } }).sort({ createdAt: -1 }).limit(1000).lean().catch(() => []) : [];
     const quizByUser = new Map();
     for (const q of quizRows || []) { const k = String(q.discordId); if (!quizByUser.has(k)) quizByUser.set(k, []); quizByUser.get(k).push(q); }
-    const quizFor = (trainingId, discordId) => { const list = quizByUser.get(String(discordId)) || []; const hit = list.find((q) => q.trainingId && String(q.trainingId) === String(trainingId)) || list[0] || null; return hit ? { score: hit.score, total: hit.total, passed: !!hit.passed, at: hit.createdAt } : null; };
+    // Chip only for attempts made under THIS training's open quiz
+    // (stamped trainingId). Never fall back to the trainee's latest
+    // attempt overall — that showed the previous training's result
+    // on a new training's attendee row.
+    const quizFor = (trainingId, discordId) => { const list = quizByUser.get(String(discordId)) || []; const hit = list.find((q) => q.trainingId && String(q.trainingId) === String(trainingId)) || null; return hit ? { score: hit.score, total: hit.total, passed: !!hit.passed, at: hit.createdAt } : null; };
     const reqRoles = v.isTrainee ? [TRAINEE_ROLE_ID] : await memberRoleIdsApi(req.userId).catch(() => []);
     const cooldownDoc = await TrainingRequestCooldown.findOne({ guildId: GUILD_ID, userId: req.userId }).select('lastRequestedAt').lean().catch(() => null);
     const nextReqAt = cooldownDoc?.lastRequestedAt && Date.now() - new Date(cooldownDoc.lastRequestedAt).getTime() < TRAINING_REQUEST_COOLDOWN_MS ? new Date(new Date(cooldownDoc.lastRequestedAt).getTime() + TRAINING_REQUEST_COOLDOWN_MS).toISOString() : null;
@@ -8478,9 +8482,10 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
       // "pops up" for them instead of silently appearing as a tab.
       if (open) {
         const epoch = Math.floor(new Date(doc.startAt).getTime() / 1000);
+        const quizUrl = `${String(process.env.FRONTEND_ORIGIN || 'https://aksrp-dashboard-frontend.vercel.app').split(',')[0].trim().replace(/\/+$/, '')}/trainings#quiz`;
         const attendeeIds = [...new Set((doc.attendees || []).map((a) => String(a.traineeId)).filter(Boolean))];
         for (const tid of attendeeIds) {
-          await sendDM(tid, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> Training Quiz Open\n<@${tid}>, your trainer has opened the quiz for your staff training starting <t:${epoch}:R>.\n\nHead to the dashboard **Trainings \u2192 Training Quiz** to take it now. The quiz is one part of your training \u2014 your trainer still records your overall result, and your quiz answers are shared with them.\n\n**Training ID:** \`${doc.trainingId}\``))] }).catch(() => null);
+          await sendDM(tid, { components: [C.container(C.text(`# <a:checkmark:1482036290022015014> Training Quiz Open\n<@${tid}>, your trainer has opened the quiz for your staff training starting <t:${epoch}:R>.\n\nTake it now on the dashboard: **[Training Quiz](${quizUrl})** The quiz is one part of your training \u2014 your trainer still records your overall result, and your quiz answers are shared with them.\n\n**Training ID:** \`${doc.trainingId}\``))] }).catch(() => null);
         }
       }
       res.json({ ok: true, quizOpen: open });
