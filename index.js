@@ -62,8 +62,9 @@ app.use(express.json({ limit: '30mb' }));
 async function connectMongoWithRetry(uri, attempts = 10) {
   for (let i = 1; i <= attempts; i++) {
     try {
-      await mongoose.connect(uri, { serverSelectionTimeoutMS: 15000 });
+      await mongoose.connect(uri, { serverSelectionTimeoutMS: 15000, maxPoolSize: 20 });
       console.log('Connected to MongoDB');
+      await ensureApiIndexes().catch(() => null);
       return;
     } catch (err) {
       console.error(`MongoDB attempt ${i}/${attempts}: ${err.message}`);
@@ -76,6 +77,32 @@ connectMongoWithRetry(process.env.MONGO_URI).catch(err => {
   console.error('API cannot start:', err.message);
   process.exit(1);
 });
+
+// Indexes for API-owned collections. The bot's own models define theirs;
+// these API-side strict:false models have none, and the CAD frontend
+// polls several of them every 10-15s — without indexes every poll is a
+// scan that grows with total data. createIndex is idempotent/safe.
+async function ensureApiIndexes() {
+  const specs = [
+    [CadCall, { guildId: 1, division: 1, status: 1, createdAt: -1 }],
+    [CadCall, { guildId: 1, status: 1, createdAt: -1 }],
+    [CadCharacter, { guildId: 1, discordId: 1 }],
+    [CadCharacter, { guildId: 1, division: 1, available: 1 }],
+    [CadPreference, { guildId: 1, discordId: 1 }, { unique: true }],
+    [CadBolo, { guildId: 1, active: 1, createdAt: -1 }],
+    [CadDeployment, { guildId: 1, status: 1, createdAt: -1 }],
+    [BotDeploy, { guildId: 1, startedAt: -1 }],
+    [BotUptime, { guildId: 1, date: 1 }, { unique: true }],
+    [StatusSample, { at: 1 }],
+    [CadWarrant, { guildId: 1, subjectName: 1 }],
+    [CadSentence, { guildId: 1, subjectName: 1 }],
+  ];
+  for (const [Model, keys, opts] of specs) {
+    try { await Model.collection.createIndex(keys, opts || {}); }
+    catch (e) { console.warn(`[indexes] ${Model.modelName} ${JSON.stringify(keys)} failed: ${e.message}`); }
+  }
+  console.log('[indexes] API-owned collection indexes ensured');
+}
 
 const GUILD_ID = process.env.DISCORD_GUILD_ID;
 const ERLC_API_KEY = process.env.ERLC_API_KEY;
@@ -262,7 +289,7 @@ async function resetCadForServerDown() {
       depCount++;
       await CadDeployment.updateOne({ _id: dep._id }, { $set: { status: 'stood-down', stoodDownAt: now, updatedAt: now } }).catch(() => null);
       if (dep.discordMessageId && dep.discordChannelId) {
-        await discordRest('PATCH', `/channels/${dep.discordChannelId}/messages/${dep.discordMessageId}`, { components: [cadDeploymentContainer({ ...dep, status: 'stood-down' }, dep.emojiToken || '', dep.pingedRoleIds || [])], flags: C.FLAGS_COMPONENTS_V2 }).catch(() => null);
+        await discordRest('PATCH', `/channels/${dep.discordChannelId}/messages/${dep.discordMessageId}`, { components: [cadDeploymentContainer({ ...dep, status: 'stood-down' }, dep.emojiToken || '', dep.pingedRoleIds || [])], flags: C.FLAGS_COMPONENTS_V2 }).catch((e) => console.warn('[cad] deployment stand-down edit failed:', dep._id, e.message));
       }
     }
   } catch {}
@@ -750,7 +777,14 @@ function finalizeShiftDoc(shift, now, extra = {}) {
 // LOA force-end, BOLO approval, ad review, ticket close, suggestion
 // votes…). Always persist via updateOne $set with persistFields().
 async function persistFields(model, doc, fields) {
-  await model.updateOne({ _id: doc._id }, { $set: fields });
+  try {
+    await model.updateOne({ _id: doc._id }, { $set: fields });
+  } catch (e) {
+    // Dashboard edits previously vanished silently on DB hiccups — log it
+    // (and still surface the failure to the caller).
+    console.warn(`[persist] ${model.modelName} ${doc._id} update failed: ${e.message}`);
+    throw e;
+  }
   Object.assign(doc, fields);
   return doc;
 }
@@ -4767,7 +4801,7 @@ app.patch('/api/cad/deployments/:id', requireMember(), async (req, res) => {
     const updated = await CadDeployment.findById(dep._id).lean();
     // Best-effort: reflect the new status on the Discord embed.
     if (updated.discordMessageId && updated.discordChannelId) {
-      try { await discordRest('PATCH', `/channels/${updated.discordChannelId}/messages/${updated.discordMessageId}`, { components: [cadDeploymentContainer(updated, updated.emojiToken || '', updated.pingedRoleIds || [])], flags: C.FLAGS_COMPONENTS_V2 }); } catch {}
+      try { await discordRest('PATCH', `/channels/${updated.discordChannelId}/messages/${updated.discordMessageId}`, { components: [cadDeploymentContainer(updated, updated.emojiToken || '', updated.pingedRoleIds || [])], flags: C.FLAGS_COMPONENTS_V2 }); } catch (e) { console.warn('[cad] deployment edit failed:', updated._id, e.message); }
     }
     await writeAudit(req.userId, 'cad.deployment_status', 'cad_deployment', String(dep._id), { status });
     res.json({ success: true, deployment: updated });
@@ -8897,18 +8931,32 @@ let _statusCache = { at: 0, data: null };
 // was fresh, into a per-day bucket. /api/status turns the last 30 days
 // of buckets into a public uptime % (null until ~30 samples exist).
 const BotUptime = mongoose.model('BotUptime', new mongoose.Schema({}, { strict: false }));
+let _uptimeAcc = { day: null, up: 0, down: 0 };
+async function _flushUptimeAcc() {
+  if (!_uptimeAcc.day || (!_uptimeAcc.up && !_uptimeAcc.down)) return;
+  const { day, up, down } = _uptimeAcc;
+  _uptimeAcc.up = 0;
+  _uptimeAcc.down = 0;
+  await BotUptime.updateOne(
+    { guildId: GUILD_ID, date: day },
+    { $inc: { up, down }, $setOnInsert: { guildId: GUILD_ID, date: day } },
+    { upsert: true }
+  ).catch((e) => console.warn('[uptime] flush failed:', e.message));
+}
 setInterval(async () => {
   try {
-    if (mongoose.connection.readyState !== 1) return;
-    const bc = await BotControl.findOne({ guildId: GUILD_ID }).select('botHeartbeatAt').lean().catch(() => null);
-    const hb = bc?.botHeartbeatAt ? new Date(bc.botHeartbeatAt).getTime() : 0;
-    const fresh = hb > 0 && Date.now() - hb < 180000;
     const day = new Date().toISOString().slice(0, 10);
-    await BotUptime.updateOne(
-      { guildId: GUILD_ID, date: day },
-      { $inc: { [fresh ? 'up' : 'down']: 1 }, $setOnInsert: { guildId: GUILD_ID, date: day } },
-      { upsert: true }
-    ).catch(() => null);
+    if (_uptimeAcc.day !== day) {
+      await _flushUptimeAcc().catch(() => null);
+      _uptimeAcc.day = day;
+    }
+    if (mongoose.connection.readyState === 1) {
+      const bc = await BotControl.findOne({ guildId: GUILD_ID }).select('botHeartbeatAt').lean().catch(() => null);
+      const hb = bc?.botHeartbeatAt ? new Date(bc.botHeartbeatAt).getTime() : 0;
+      if (hb > 0 && Date.now() - hb < 180000) _uptimeAcc.up++;
+      else _uptimeAcc.down++;
+      if (_uptimeAcc.up + _uptimeAcc.down >= 10) await _flushUptimeAcc().catch(() => null);
+    }
   } catch {}
 }, 60000).unref?.();
 app.get('/api/status', async (req, res) => {
@@ -10058,17 +10106,9 @@ async function loaReminderTick() {
   _loaReminderRunning = true;
   try {
     const now = new Date();
-    const in24h = new Date(now.getTime() + 24 * 3600000);
-    const dueSoon = await LeaveOfAbsence.find({
-      guildId: GUILD_ID, status: 'approved',
-      endsAt: { $gt: now, $lte: in24h },
-      reminderBeforeSent: { $ne: true },
-      earlyReturnedAt: { $exists: false }, forceEndedAt: { $exists: false },
-    }).lean().catch(() => []);
-    for (const loa of dueSoon) {
-      await sendDM(loa.discordId, { components: [C.container(C.text('# <:clock_var_2:1515840425628270653> LOA Ending Tomorrow\nYour Leave of Absence is about to end.\n\n> **Ends:** ' + fmtDiscordTs(loa.endsAt) + '\n\nYour LOA role will be removed automatically at the end time — or end it early now from your Dashboard LOA page. If you need more time, submit a new LOA request before it expires.'))] }).catch(() => null);
-      await persistFields(LeaveOfAbsence, loa, { reminderBeforeSent: true, reminderBeforeAt: new Date() }).catch(() => null);
-    }
+    // NOTE: the "LOA ending soon" DM is sent by the BOT (utils/loa.js
+    // remindEndingSoonLOAs) — the API used to send a duplicate DM minutes
+    // later. The API keeps only the staff-channel overstay alerts below.
     const overdueSince = new Date(now.getTime() - 24 * 3600000);
     const overdue = await LeaveOfAbsence.find({
       guildId: GUILD_ID, status: 'approved',
@@ -10081,7 +10121,7 @@ async function loaReminderTick() {
       await sendChannelMessage(CH.LOA_REQUEST, {
         components: [C.container(C.text('# <:hazard:1516053028258451456> LOA Overstay Check\n<@' + loa.discordId + '>\'s Leave of Absence ended ' + daysOver + ' day' + (daysOver === 1 ? '' : 's') + ' ago (' + fmtDiscordTs(loa.endsAt) + ') but is still marked approved.\n\nPlease confirm they have returned — if not, follow up or force-end it from Management → LOA.'))],
         mentionRoles: [ROLES.LOA_REVIEWER],
-      }).catch(() => null);
+      }).catch((e) => console.warn('[loa] overstay alert send failed:', e.message));
       await persistFields(LeaveOfAbsence, loa, { overstayNotifiedAt: new Date() }).catch(() => null);
     }
   } catch (err) {
