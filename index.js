@@ -8227,7 +8227,7 @@ app.get('/api/trainings', requireMember(), async (req, res) => {
     }
     const nameMap = await trainingNameMap(rows.flatMap((r) => [r.trainerId, ...((r.attendees || []).map((a) => a.traineeId))]));
     const nm = (id) => nameMap.get(String(id)) || null;
-    res.json({ viewer: v, trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
+    res.json({ viewer: v, trainingSettings: await trainingSettings(), quizHosted: await quizHostedNow(), trainings: rows.map((r) => trainingRow(r, nm, req.userId, v.isMgmt)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings', requireMember(), async (req, res) => {
@@ -8289,10 +8289,11 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
       if (doc.visibleToTrainees !== false) return res.status(409).json({ error: 'This training is already visible to trainees.' });
       const open = await StaffTraining.findOne({ guildId: GUILD_ID, trainerId: doc.trainerId, status: 'announced', startAt: { $gt: new Date(Date.now() - 86400000) }, visibleToTrainees: { $ne: false }, _id: { $ne: doc._id } }).sort({ startAt: -1 }).lean().catch(() => null);
       if (open) return res.status(409).json({ error: `That trainer already has a published training announcement (starts ${new Date(open.startAt).toLocaleString()}). Cancel or complete it before publishing another.` });
+      const ts = await trainingSettings();
       const st = await fetchErlcStatus().catch(() => null);
       const playerCount = st?.players ?? null;
-      if (playerCount === null) return res.status(502).json({ error: 'The ER:LC API did not return a player list, so the 30-player minimum cannot be verified (same rule as the bot command).' });
-      if (playerCount < 30) return res.status(400).json({ error: `Training announcements require at least 30 players in ER:LC. The server currently has ${playerCount}.` });
+      if (playerCount === null) return res.status(502).json({ error: `The ER:LC API did not return a player list, so the ${ts.minPlayers}-player minimum cannot be verified (same rule as the bot command).` });
+      if (playerCount < ts.minPlayers) return res.status(400).json({ error: `Training announcements require at least ${ts.minPlayers} players in ER:LC. The server currently has ${playerCount}.` });
       let messageId = null;
       try { messageId = await postTrainingAnnouncement(doc); }
       catch (e) { return res.status(502).json({ error: `The training announcement could not be sent: ${e.message}` }); }
@@ -9114,7 +9115,23 @@ app.delete('/api/admin/verifications/:discordId', requireRole(['administration',
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── Training knowledge quiz (auto-graded; passing awards a Discord role) ───
+// ─── Training knowledge quiz (auto-graded; one part of a hosted training —
+// passing awards NO role) + editable training requirements ───
+// Requirements live in GuildConfig.settings (trainingMinPlayers /
+// trainingQuizPassScore), edited in Administration → Training
+// Requirements and read by both this API and the bot's /training.
+async function trainingSettings() {
+  const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingMinPlayers settings.trainingQuizPassScore').lean().catch(() => null);
+  const s = cfg?.settings || {};
+  const minPlayers = Number.isFinite(Number(s.trainingMinPlayers)) && s.trainingMinPlayers != null ? Math.max(0, Math.min(500, Math.floor(Number(s.trainingMinPlayers)))) : 30;
+  const quizPassScore = Number.isFinite(Number(s.trainingQuizPassScore)) && s.trainingQuizPassScore != null ? Math.max(1, Math.min(QUIZ_QUESTIONS.length, Math.floor(Number(s.trainingQuizPassScore)))) : QUIZ_QUESTIONS.length;
+  return { minPlayers, quizPassScore };
+}
+// The quiz is only available while a training is being hosted: a
+// published (visible to trainees) training in 'announced' status.
+async function quizHostedNow() {
+  return !!(await StaffTraining.findOne({ guildId: GUILD_ID, status: 'announced', visibleToTrainees: { $ne: false }, startAt: { $gt: new Date(Date.now() - 86400000) } }).select('_id').lean().catch(() => null));
+}
 const QuizAttempt = mongoose.model('QuizAttempt', new mongoose.Schema({}, { strict: false }));
 // Indexes: see ensureApiIndexes (Model.index is not a Mongoose model API).
 const QUIZ_QUESTIONS = [
@@ -9138,17 +9155,23 @@ function gradeQuiz(answers) {
 }
 app.get('/api/trainings/quiz', requireMember(), async (req, res) => {
   try {
-    const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingQuizRoleId').lean().catch(() => null);
+    const v = await trainingViewer(req);
+    if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'The training quiz is for trainees and the Training Team only.' });
+    const ts = await trainingSettings();
     res.json({
       questions: QUIZ_QUESTIONS.map((q) => ({ id: q.id, prompt: q.prompt, type: q.type })),
-      passScore: QUIZ_PASS_SCORE,
+      passScore: ts.quizPassScore,
       total: QUIZ_QUESTIONS.length,
-      roleAwarded: !!cfg?.settings?.trainingQuizRoleId,
+      hosted: await quizHostedNow(),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
   try {
+    const v = await trainingViewer(req);
+    if (!v.isTrainer && !v.isTrainee) return res.status(403).json({ error: 'The training quiz is for trainees and the Training Team only.' });
+    if (!(await quizHostedNow())) return res.status(403).json({ error: 'The training quiz is only available while a training is being hosted.' });
+    const ts = await trainingSettings();
     const last = await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).select('createdAt').lean().catch(() => null);
     if (last?.createdAt && Date.now() - new Date(last.createdAt).getTime() < 120000) {
       return res.status(429).json({ error: 'Wait a couple of minutes between attempts — read through the corrections first.' });
@@ -9156,28 +9179,18 @@ app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
     const answers = (req.body && typeof req.body.answers === 'object' && req.body.answers !== null) ? req.body.answers : {};
     const results = gradeQuiz(answers);
     const score = results.filter((r) => r.correct).length;
-    const passed = score >= QUIZ_PASS_SCORE;
-    const priorPass = passed ? await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId, passed: true }).select('_id').lean().catch(() => null) : null;
+    const passed = score >= ts.quizPassScore;
     const attempt = await QuizAttempt.create({
-      guildId: GUILD_ID, discordId: req.userId, score, total: QUIZ_QUESTIONS.length, passed, roleAwarded: false,
+      guildId: GUILD_ID, discordId: req.userId, score, total: QUIZ_QUESTIONS.length, passed,
       answers: Object.fromEntries(results.map((r) => [r.id, r.yourAnswer])),
       results: results.map((r) => ({ id: r.id, correct: r.correct })),
       createdAt: new Date(),
     });
-    let roleAwarded = false;
-    if (passed && !priorPass) {
-      const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingQuizRoleId').lean().catch(() => null);
-      const roleId = String(cfg?.settings?.trainingQuizRoleId || '').trim();
-      if (/^\d{17,20}$/.test(roleId)) {
-        roleAwarded = await discordRest('PUT', `/guilds/${GUILD_ID}/members/${req.userId}/roles/${roleId}`).then(() => true).catch(() => false);
-        if (roleAwarded) {
-          await QuizAttempt.updateOne({ _id: attempt._id }, { $set: { roleAwarded: true } }).catch(() => null);
-          await sendDM(req.userId, { components: [C.container(C.text(`### Training quiz passed\nYou scored ${score}/${QUIZ_QUESTIONS.length} on the staff knowledge quiz and have been awarded the trained role. Nice work.`))] }).catch(() => null);
-        }
-      }
-    }
-    await writeAudit(req.userId, passed ? 'training_quiz.pass' : 'training_quiz.attempt', 'quiz_attempt', String(attempt._id), { score, total: QUIZ_QUESTIONS.length, roleAwarded });
-    res.json({ success: true, attemptId: String(attempt._id), score, total: QUIZ_QUESTIONS.length, passed, roleAwarded, alreadyPassed: !!priorPass, results });
+    // The quiz is only one part of a training — passing it awards no
+    // role. Trainers record the real pass/fail per attendee on the
+    // training itself.
+    await writeAudit(req.userId, passed ? 'training_quiz.pass' : 'training_quiz.attempt', 'quiz_attempt', String(attempt._id), { score, total: QUIZ_QUESTIONS.length });
+    res.json({ success: true, attemptId: String(attempt._id), score, total: QUIZ_QUESTIONS.length, passed, results });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/trainings/quiz/mine', requireMember(), async (req, res) => {
@@ -9190,23 +9203,25 @@ app.get('/api/trainings/quiz/mine', requireMember(), async (req, res) => {
 app.get('/api/trainings/quiz/attempts', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const rows = await QuizAttempt.find({ guildId: GUILD_ID }).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
-    const attempts = await Promise.all((rows || []).map(async (a) => ({ _id: a._id, discordId: a.discordId, username: await cadResolveName(a.discordId).catch(() => null), score: a.score, total: a.total, passed: !!a.passed, roleAwarded: !!a.roleAwarded, at: a.createdAt })));
+    const attempts = await Promise.all((rows || []).map(async (a) => ({ _id: a._id, discordId: a.discordId, username: await cadResolveName(a.discordId).catch(() => null), score: a.score, total: a.total, passed: !!a.passed, at: a.createdAt })));
     res.json({ attempts });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.get('/api/admin/quiz-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+app.get('/api/admin/training-settings', requireRole(['administration', 'ownership']), async (req, res) => {
   try {
-    const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingQuizRoleId').lean().catch(() => null);
-    res.json({ roleId: String(cfg?.settings?.trainingQuizRoleId || '') });
+    const ts = await trainingSettings();
+    res.json({ ...ts, defaults: { minPlayers: 30, quizPassScore: QUIZ_QUESTIONS.length }, totalQuestions: QUIZ_QUESTIONS.length });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.put('/api/admin/quiz-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+app.put('/api/admin/training-settings', requireRole(['administration', 'ownership']), async (req, res) => {
   try {
-    const roleId = String(req.body?.roleId || '').trim();
-    if (roleId && !/^\d{17,20}$/.test(roleId)) return res.status(400).json({ error: 'Role ID must be a Discord role ID (or blank to disable the pass role).' });
-    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.trainingQuizRoleId': roleId || null } }, { upsert: true }).catch(() => null);
-    await writeAudit(req.userId, 'training_quiz.settings', 'guild_config', GUILD_ID, { roleId: roleId || null });
-    res.json({ success: true, roleId });
+    const minPlayers = Math.floor(Number(req.body?.minPlayers));
+    const quizPassScore = Math.floor(Number(req.body?.quizPassScore));
+    if (!Number.isFinite(minPlayers) || minPlayers < 0 || minPlayers > 500) return res.status(400).json({ error: 'Minimum players must be a whole number between 0 and 500.' });
+    if (!Number.isFinite(quizPassScore) || quizPassScore < 1 || quizPassScore > QUIZ_QUESTIONS.length) return res.status(400).json({ error: `Quiz pass mark must be between 1 and ${QUIZ_QUESTIONS.length} correct answers.` });
+    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.trainingMinPlayers': minPlayers, 'settings.trainingQuizPassScore': quizPassScore } }, { upsert: true }).catch(() => null);
+    await writeAudit(req.userId, 'training_requirements.update', 'guild_config', GUILD_ID, { minPlayers, quizPassScore });
+    res.json({ success: true, minPlayers, quizPassScore });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
