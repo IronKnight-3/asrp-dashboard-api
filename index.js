@@ -4229,6 +4229,35 @@ async function cadGateDivision(req, res, division) {
 const CadRank = mongoose.model('CadRank', new mongoose.Schema({}, { strict: false }));
 const CadRosterEntry = mongoose.model('CadRosterEntry', new mongoose.Schema({}, { strict: false }));
 const CadDeptHead = mongoose.model('CadDeptHead', new mongoose.Schema({}, { strict: false }));
+const CadDutySpan = mongoose.model('CadDutySpan', new mongoose.Schema({}, { strict: false }));
+// CAD shift expectations (mirrors normal staff quota): a CAD duty span
+// only counts toward the weekly expectation when it meets the minimum
+// shift length, and Department Administration/management can force-end
+// a stuck span at any time. Stored on the CadConfig 'global' doc.
+async function cadShiftSettings() {
+  const c = await CadConfig.findOne({ guildId: GUILD_ID, division: 'global' }).lean().catch(() => null);
+  const rawMin = c?.cadMinShiftMinutes != null ? Number(c.cadMinShiftMinutes) : NaN;
+  const rawWeek = c?.cadWeeklyMinMinutes != null ? Number(c.cadWeeklyMinMinutes) : NaN;
+  return {
+    minShiftMinutes: Number.isFinite(rawMin) ? Math.min(1440, Math.max(0, rawMin)) : 30,
+    weeklyMinMinutes: Number.isFinite(rawWeek) ? Math.min(10080, Math.max(0, rawWeek)) : 120,
+  };
+}
+async function closeCadDutySpan(ch, endedBy, actorId) {
+  if (!ch?.availableSince || !ch?.discordId || ch.division === 'civ') return null;
+  const startedAt = new Date(ch.availableSince);
+  const endedAt = new Date();
+  const durationMs = Math.max(0, endedAt - startedAt);
+  if (durationMs < 1000) return null;
+  const { minShiftMinutes } = await cadShiftSettings();
+  return CadDutySpan.create({
+    guildId: GUILD_ID, discordId: String(ch.discordId), characterId: String(ch._id),
+    division: ch.division, startedAt, endedAt, durationMs,
+    counted: durationMs >= minShiftMinutes * 60000,
+    endedBy: endedBy || 'self', forcedById: endedBy === 'admin' && actorId ? String(actorId) : null,
+    createdAt: endedAt,
+  }).catch(() => null);
+}
 const CAD_ROSTER_STATUSES = ['active', 'leave', 'suspended', 'terminated'];
 async function cadHeadsMap() {
   const rows = await CadDeptHead.find({ guildId: GUILD_ID }).lean().catch(() => []);
@@ -5080,6 +5109,7 @@ app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => 
     if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not take calls.' });
     const available = !!req.body?.available;
     if (!available && ch.available) maybeSendDutySummary(ch).catch(() => null);
+    if (ch.availableSince) await closeCadDutySpan(ch, 'self', req.userId).catch(() => null);
     await CadCharacter.updateOne({ _id: ch._id }, { $set: { available, availableSince: available ? new Date() : null } });
     let autoAssigned = null;
     if (available) {
@@ -5153,7 +5183,84 @@ app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
   const largeTransferThreshold = Math.max(1000, Number(process.env.LARGE_TRANSFER_THRESHOLD) || 50000);
   const largeRows = await CivLedger.find({ guildId: GUILD_ID, $or: [{ amount: { $gte: largeTransferThreshold } }, { amount: { $lte: -largeTransferThreshold } }] }).sort({ createdAt: -1 }).limit(20).select('robloxName amount reason kind createdAt').lean().catch(() => []);
   const largeTransfers = (largeRows || []).map((r) => ({ robloxName: r.robloxName || '', amount: r.amount || 0, reason: r.reason || '', kind: r.kind || '', at: r.createdAt || null }));
-  res.json({ success: true, isMgmt: mgmt, isDeptAdmin: deptAdmin, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId, deploymentChannelId: cadDeploymentChannelId(), deploymentPingRoles, largeTransfers, largeTransferThreshold });
+  // CAD shifts: who is on duty now (force-endable by admins) and who is
+  // below this week's CAD expectation (counted spans only - spans
+  // shorter than the minimum shift time do not count, staff quota
+  // exemptions and approved LOA are honored like normal staff quota).
+  const shiftSettings = await cadShiftSettings();
+  const onDutyChars = await CadCharacter.find({ guildId: GUILD_ID, available: true, division: { $in: ['le', 'fd', 'dot'] } }).select('discordId name callsign division availableSince').lean().catch(() => []);
+  const onDutyNow = [];
+  for (const c of onDutyChars || []) {
+    onDutyNow.push({
+      characterId: String(c._id), discordId: c.discordId, name: c.name, callsign: c.callsign || null,
+      division: c.division, username: c.discordId ? await cadResolveName(c.discordId) : null,
+      sinceMinutes: c.availableSince ? Math.floor((Date.now() - new Date(c.availableSince).getTime()) / 60000) : 0,
+    });
+  }
+  const weekStart = botWeekStart();
+  const deptChars = await CadCharacter.find({ guildId: GUILD_ID, division: { $in: ['le', 'fd', 'dot'] } }).select('discordId division name').lean().catch(() => []);
+  const byUser = new Map();
+  for (const c of deptChars || []) {
+    if (!c.discordId) continue;
+    const id = String(c.discordId);
+    if (!byUser.has(id)) byUser.set(id, { discordId: id, divisions: new Set(), countedMs: 0, shortShifts: 0, totalShifts: 0 });
+    byUser.get(id).divisions.add(c.division);
+  }
+  const spans = await CadDutySpan.find({ guildId: GUILD_ID, startedAt: { $gte: weekStart } }).select('discordId durationMs').lean().catch(() => []);
+  for (const s of spans || []) {
+    const u = byUser.get(String(s.discordId));
+    if (!u) continue;
+    const ms = Math.max(0, Number(s.durationMs) || 0);
+    u.totalShifts++;
+    if (ms >= shiftSettings.minShiftMinutes * 60000) u.countedMs += ms; else u.shortShifts++;
+  }
+  for (const c of onDutyChars || []) {
+    const u = byUser.get(String(c.discordId));
+    if (!u || !c.availableSince) continue;
+    const elapsed = Date.now() - new Date(c.availableSince).getTime();
+    if (elapsed >= shiftSettings.minShiftMinutes * 60000) u.countedMs += elapsed;
+  }
+  const quotaCfg = await getQuotaConfigDoc().catch(() => null);
+  const exemptIds = new Set((quotaCfg?.exemptUserIds || []).map(String));
+  const shiftExpectations = [];
+  for (const u of byUser.values()) {
+    const countedMinutes = Math.floor(u.countedMs / 60000);
+    const exempt = exemptIds.has(u.discordId);
+    const onLoa = exempt ? false : await isOnApprovedLOA(u.discordId).catch(() => false);
+    shiftExpectations.push({
+      discordId: u.discordId, username: await cadResolveName(u.discordId), divisions: [...u.divisions],
+      countedMinutes, targetMinutes: shiftSettings.weeklyMinMinutes,
+      shortShifts: u.shortShifts, totalShifts: u.totalShifts,
+      exempt, onLoa, flagged: !exempt && !onLoa && countedMinutes < shiftSettings.weeklyMinMinutes,
+    });
+  }
+  shiftExpectations.sort((a, b) => (a.flagged === b.flagged ? a.countedMinutes - b.countedMinutes : a.flagged ? -1 : 1));
+  res.json({ success: true, isMgmt: mgmt, isDeptAdmin: deptAdmin, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId, deploymentChannelId: cadDeploymentChannelId(), deploymentPingRoles, largeTransfers, largeTransferThreshold, shiftSettings, onDutyNow, shiftExpectations, weekStart });
+});
+app.post('/api/cad/admin/shift-settings', requireMember(), async (req, res) => {
+  try {
+    const isDeptHead = Object.values(await cadHeadsMap().catch(() => ({}))).map(String).includes(String(req.userId));
+    if (!(await cadIsDeptAdmin(req)) && !isDeptHead) return res.status(403).json({ error: 'Only management, Department Administration, or department heads can change CAD shift expectations.' });
+    const minShiftMinutes = Math.min(1440, Math.max(0, Math.round(Number(req.body?.minShiftMinutes) || 0)));
+    const weeklyMinMinutes = Math.min(10080, Math.max(0, Math.round(Number(req.body?.weeklyMinMinutes) || 0)));
+    await CadConfig.updateOne({ guildId: GUILD_ID, division: 'global' }, { $set: { guildId: GUILD_ID, division: 'global', cadMinShiftMinutes: minShiftMinutes, cadWeeklyMinMinutes: weeklyMinMinutes, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+    await writeAudit(req.userId, 'cad.shift_settings', 'cad_config', 'global', { minShiftMinutes, weeklyMinMinutes }).catch(() => null);
+    res.json({ success: true, shiftSettings: { minShiftMinutes, weeklyMinMinutes } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/admin/force-end-shift', requireMember(), async (req, res) => {
+  try {
+    if (!(await cadIsDeptAdmin(req))) return res.status(403).json({ error: 'Only management or Department Administration can force-end CAD shifts.' });
+    const characterId = String(req.body?.characterId || '');
+    const ch = await CadCharacter.findOne({ _id: characterId, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!ch) return res.status(404).json({ error: 'Character not found.' });
+    if (!ch.available) return res.status(400).json({ error: 'That unit is not on duty right now.' });
+    maybeSendDutySummary(ch).catch(() => null);
+    const span = await closeCadDutySpan(ch, 'admin', req.userId).catch(() => null);
+    await CadCharacter.updateOne({ _id: ch._id }, { $set: { available: false, availableSince: null } });
+    await writeAudit(req.userId, 'cad.shift_force_end', 'cad_character', String(ch._id), { division: ch.division, discordId: ch.discordId, durationMs: span?.durationMs || null, counted: span?.counted ?? null }).catch(() => null);
+    res.json({ success: true, span: span ? { durationMs: span.durationMs, counted: span.counted } : null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.post('/api/cad/admin/heads', requireMember(), async (req, res) => {
   if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can assign department heads.' });
@@ -5412,6 +5519,7 @@ app.post('/api/cad/radio/availability', requireMember(), async (req, res) => {
     if (!ch) return res.status(404).json({ error: 'Unit not found.' });
     if (ch.division === 'civ') return res.status(400).json({ error: 'Civilian characters do not take calls.' });
     if (!(await cadRadioAuthority(req, res, ch.division))) return;
+    if (ch.availableSince) await closeCadDutySpan(ch, 'self', req.userId).catch(() => null);
     await CadCharacter.updateOne({ _id: ch._id }, { $set: { available: !!available, availableSince: available ? new Date() : null } });
     let autoAssigned = null;
     if (available) {
