@@ -8272,6 +8272,21 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
       ).catch(() => null);
       if (!r?.matchedCount) return res.status(404).json({ error: 'Attendee not found on this training.' });
       await writeAudit(req.userId, 'training_result', 'training', doc.trainingId, { traineeId, result: cleanResult }).catch(() => null);
+      if (cleanResult) {
+        const passed = cleanResult === 'pass';
+        const scoreLines = [
+          ['Driving', cleanScores.driving], ['SPaG', cleanScores.spag],
+          ['Modcall handling', cleanScores.modcallHandling], ['Professionalism', cleanScores.professionalism],
+        ].filter(([, v]) => v !== null && v !== undefined).map(([k, v]) => `> **${k}:** ${v}`).join('\n');
+        const notes = String(req.body?.notes || '').trim();
+        const detail = `${scoreLines ? `**Scores**\n${scoreLines}\n` : ''}${notes ? `**Trainer notes**\n> ${notes}\n` : ''}**Training ID:** \`${doc.trainingId}\``;
+        const mark = passed ? '<a:checkmark:1482036290022015014>' : '<a:xmark:1482372774684000306>';
+        await sendDM(traineeId, { components: [C.container(C.text(`# ${mark} Training Result — ${passed ? 'Passed' : 'Failed'}\n<@${traineeId}>, your result for this staff training has been recorded by <@${doc.trainerId}>.\n\n${detail}`))] }).catch(() => null);
+        if (String(doc.trainerId) && String(doc.trainerId) !== String(traineeId)) {
+          const recordedBy = String(req.userId) !== String(doc.trainerId) ? `\nRecorded by <@${req.userId}>.` : '';
+          await sendDM(doc.trainerId, { components: [C.container(C.text(`# ${mark} Training Result Recorded — ${passed ? 'Passed' : 'Failed'}\nA result has been recorded for <@${traineeId}> on your training.${recordedBy}\n\n${detail}`))] }).catch(() => null);
+        }
+      }
       res.json({ ok: true });
       return;
     }
