@@ -11093,7 +11093,7 @@ app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
       await sendDM(claimed.issuedById, { components: [C.container(C.text(text))] }).catch(() => null);
     }
     let sentence = null;
-    const sentenceMinutes = Math.min(10080, Math.max(0, Number(req.body?.sentenceMinutes || 0)));
+    const sentenceMinutes = Math.min(12, Math.max(0, Number(req.body?.sentenceMinutes || 0))); // hard cap: max 12 minutes served
     if (!deny && sentenceMinutes > 0) {
       sentence = await CadSentence.create({ guildId: GUILD_ID, division: claimed.division, subjectName: claimed.subjectName, charge: String(req.body?.charge || claimed.reason || 'Court sentence').trim().slice(0, 200), durationMin: sentenceMinutes, status: 'serving', arrestedById: claimed.issuedById || req.userId, arrestedByName: claimed.issuedByName || signerName, jailedById: req.userId, jailedByName: signerName, expiresAt: new Date(Date.now() + sentenceMinutes * 60000), createdAt: new Date() }).catch(() => null);
     }
@@ -11231,11 +11231,17 @@ app.post('/api/cad/jail', requireMember(), async (req, res) => {
     if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'Only LEO board members can jail.' });
     const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
     if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
-    const durationMin = Math.min(10080, Math.max(1, Number(req.body?.durationMin || 15)));
+    const requestedMin = Math.min(12, Math.max(1, Number(req.body?.durationMin || 15))); // hard cap: max 12 minutes served
+    const resolvedJail = await resolveMoneyTargetId({ robloxName: subjectName }).catch(() => null);
+    const jailTarget = resolvedJail?.robloxName || (!/\s/.test(subjectName) ? subjectName : null);
+    const jailCalls = jailTarget ? Math.min(2, Math.ceil(requestedMin / 5)) : 0;
+    const durationMin = jailTarget ? jailCalls * 5 : requestedMin;
     const doc = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge: String(req.body?.charge || '').trim().slice(0, 200), durationMin, status: 'serving', arrestedById: req.userId, arrestedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, jailedById: req.userId, jailedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, expiresAt: new Date(Date.now() + durationMin * 60000), createdAt: new Date() });
-    await writeAudit(req.userId, 'cad.jail_create', 'cad_sentence', String(doc._id), { subjectName, durationMin }).catch(() => null);
+    let jailQueued = 0;
+    if (jailTarget) { for (let i = 0; i < jailCalls; i++) { await ErlcCommandQueue.create({ guildId: GUILD_ID, command: `:jail ${jailTarget}`, source: 'dashboard', status: 'pending', createdAt: new Date() }).catch(() => null); jailQueued++; } }
+    await writeAudit(req.userId, 'cad.jail_create', 'cad_sentence', String(doc._id), { subjectName, durationMin, requestedMin, jailQueued, jailTarget }).catch(() => null);
     const paidBounties = await payOpenBounties(subjectName, req.userId, req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null).catch(() => []);
-    res.status(201).json({ success: true, sentence: doc.toObject(), bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0) });
+    res.status(201).json({ success: true, sentence: doc.toObject(), bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), jailQueued, jailTarget });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 // MDT "Log arrest": records an arrest against the checked subject.
@@ -11251,7 +11257,7 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
     const charge = String(req.body?.charge || '').trim().slice(0, 200);
     if (!subjectName) return res.status(400).json({ error: 'Run a record check first — the arrest uses that subject.' });
     if (!charge) return res.status(400).json({ error: 'Enter the charge for this arrest.' });
-    const minutes = Math.min(10080, Math.max(0, Math.round(Number(req.body?.minutes || 0)) || 0));
+    const minutes = Math.min(12, Math.max(0, Math.round(Number(req.body?.minutes || 0)) || 0)); // hard cap: max 12 minutes served
     const officerName = req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : null;
     const resolved = await resolveMoneyTargetId({ discordId: req.body?.targetDiscordId, robloxName: subjectName }).catch(() => null);
     const arrest = await CadArrest.create({ guildId: GUILD_ID, division: 'le', subjectName, robloxUsername: resolved?.robloxName || '', discordId: resolved?.discordId || null, charge, minutes, sentenceId: null, arrestedById: req.userId, arrestedByName: officerName, createdAt: new Date() });
@@ -11267,8 +11273,10 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
       // aligned to the in-game total (rounded up to a multiple of 5) so
       // both release together.
       jailTarget = resolved?.robloxName || (!/\s/.test(subjectName) ? subjectName : null);
-      const jailCalls = Math.min(120, Math.ceil(minutes / 5));
-      const sentenceMinutes = jailTarget ? Math.ceil(minutes / 5) * 5 : minutes;
+      // Hard cap: max 12 minutes served \u2014 at most two :jail calls
+      // (10 in-game minutes); CAD sentence aligned to the same total.
+      const jailCalls = Math.min(2, Math.ceil(minutes / 5));
+      const sentenceMinutes = jailTarget ? jailCalls * 5 : minutes;
       sentence = await CadSentence.create({ guildId: GUILD_ID, division: 'le', subjectName, charge, durationMin: sentenceMinutes, status: 'serving', arrestedById: req.userId, arrestedByName: officerName, jailedById: req.userId, jailedByName: officerName, expiresAt: new Date(Date.now() + sentenceMinutes * 60000), createdAt: new Date() }).catch(() => null);
       if (sentence) await CadArrest.updateOne({ _id: arrest._id }, { $set: { sentenceId: String(sentence._id), minutes: sentenceMinutes } }).catch(() => null);
       paidBounties = await payOpenBounties(subjectName, req.userId, officerName).catch(() => []);
@@ -11298,6 +11306,9 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
 app.get('/api/cad/jail', requireMember(), async (req, res) => {
   try {
     if (!(await cadBoardAuthority(req, 'le'))) return res.status(403).json({ error: 'No access to the LEO board.' });
+    // Hard cap: nobody serves more than 12 minutes \u2014 pull any longer
+    // remaining time (sentences created before the cap) down to 12.
+    await CadSentence.updateMany({ guildId: GUILD_ID, status: 'serving', expiresAt: { $gt: new Date(Date.now() + 12 * 60000) } }, { $set: { expiresAt: new Date(Date.now() + 12 * 60000) } }).catch(() => null);
     await CadSentence.updateMany({ guildId: GUILD_ID, status: 'serving', expiresAt: { $lte: new Date() } }, { $set: { status: 'released', releasedAt: new Date(), releaseReason: 'Sentence completed' } }).catch(() => null);
     const [serving, recent] = await Promise.all([
       CadSentence.find({ guildId: GUILD_ID, status: 'serving' }).sort({ expiresAt: 1 }).limit(100).lean(),
@@ -11526,7 +11537,7 @@ app.patch('/api/cad/cases/:id/verdict', requireMember(), async (req, res) => {
     const outcome = String(req.body?.outcome || '');
     if (!['guilty', 'not_guilty', 'dismissed'].includes(outcome)) return res.status(400).json({ error: 'Outcome must be guilty, not guilty, or dismissed.' });
     const clampInt = (v, max) => Math.min(max, Math.max(0, Math.round(Number(v) || 0)));
-    const sentenceMinutes = outcome === 'guilty' ? clampInt(req.body?.sentenceMinutes, 10080) : 0;
+    const sentenceMinutes = outcome === 'guilty' ? clampInt(req.body?.sentenceMinutes, 12) : 0; // hard cap: max 12 minutes served
     const fineAmount = outcome === 'guilty' ? clampInt(req.body?.fineAmount, 10000000) : 0;
     const licensePoints = outcome === 'guilty' ? clampInt(req.body?.licensePoints, 100) : 0;
     const judgeChar = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).lean().catch(() => null);
