@@ -6869,11 +6869,25 @@ app.get('/api/management/audit', requireRole(MGMT_ROLES), async (req, res) => {
 // ─── STAFF REQUEST (dashboard "Request Staff Help" button — route was missing, always 404) ───
 app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
   try {
+    // High Rank+ only — mirrors the bot /staff-request gate.
+    if (!(await userHighRankAccess(req.userId).catch(() => false))) return res.status(403).json({ error: 'Only High Rank and above can request staff help.' });
+    // Universal 20-minute cooldown shared with the bot (manual +
+    // automatic): whoever triggered the last StaffRequest starts the
+    // clock for everyone, on every surface.
+    const CD_MS = 20 * 60 * 1000;
+    const last = await StaffRequest.findOne({ guildId: GUILD_ID }).sort({ _id: -1 }).lean().catch(() => null);
+    const lastRaw = last ? (last.timestamp || last.createdAt) : null;
+    const lastAt = lastRaw ? new Date(lastRaw).getTime() : 0;
+    if (lastAt && Date.now() - lastAt < CD_MS) {
+      const retryAt = new Date(lastAt + CD_MS);
+      const mins = Math.max(1, Math.ceil((retryAt.getTime() - Date.now()) / 60000));
+      return res.status(429).json({ error: `A staff request was already sent recently — try again in ${mins} minute${mins === 1 ? '' : 's'}.`, retryAt });
+    }
     const staffOnDuty = await Shift.countDocuments({ guildId: GUILD_ID, status: 'active' });
     let playerCount = null;
     try { playerCount = (await fetchErlcStatus()).players; } catch {}
     const doc = await StaffRequest.create({
-      guildId: GUILD_ID, discordId: req.userId, type: 'manual', playerCount, staffOnDuty, createdAt: new Date(),
+      guildId: GUILD_ID, discordId: req.userId, type: 'manual', playerCount, staffOnDuty, createdAt: new Date(), timestamp: new Date(),
     }).catch(() => null);
     const sent = await sendChannelMessage(CH.STAFF_REQUEST, {
       components: [C.staffRequestContainer({
