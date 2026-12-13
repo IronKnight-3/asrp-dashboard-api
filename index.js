@@ -7019,6 +7019,7 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
     const uploadedEvidence = [...new Set((Array.isArray(req.body?.evidenceUrls) ? req.body.evidenceUrls : []).map((u) => String(u || '').trim()).filter((u) => /^https:\/\//i.test(u)).slice(0, 5))];
     const evidenceAll = [...new Set([...uploadedEvidence, ...(/^https:\/\//i.test(evidence) ? [evidence] : [])])].slice(0, 5);
     if (!player || !rule || !desc) return res.status(400).json({ error: 'Player, rule and description are required.' });
+    if (!evidenceAll.length) return res.status(400).json({ error: 'Evidence is required — add an evidence link or upload at least one screenshot/clip.' });
     let robloxId = 'Unknown', robloxProfile = 'Unknown';
     try {
       const r = await fetch('https://users.roblox.com/v1/usernames/users', {
@@ -7030,13 +7031,13 @@ app.post('/api/member/report', requireMember(), async (req, res) => {
     } catch {}
     const report = await PlayerReport.create({
       guildId: GUILD_ID, submitterId: req.userId, reportedRobloxId: robloxId, reportedRobloxName: player,
-      reason: `${rule} - ${desc}`, evidence: evidence || 'None provided', evidenceUrls: evidenceAll, status: 'pending',
+      reason: `${rule} - ${desc}`, evidence: evidence || evidenceAll[0] || 'None provided', evidenceUrls: evidenceAll, status: 'pending',
     });
     const container = {
       type: 17,
       components: [
         { type: 12, items: [{ media: { url: 'https://cdn.discordapp.com/attachments/1459609025254527205/1579513889849221170/Arkansas_Banner11.png?ex=6b181c71&is=6b16caf1&hm=ed872ce1880381daf6b19b5effff6acc8c2d61e9f5de4846a15e6327cbcd97f7' } }] },
-        { type: 10, content: `##  <:Arkansas_Logo:1576645425304183095>  AKSRP Player report\n-# CC: <@&1459609014873620795> \nNew player report submitted:\n- Submitted by: <@${req.userId}>\n\n### Report: \n- Reported user: ${player}\n- Roblox account: [${player}](${robloxProfile}) \n- Reported for: **${rule}**\n- Description: ${desc}\n- Proof: ||${evidence || 'None provided'}|| \n-# Submitted via the web dashboard` },
+        { type: 10, content: `##  <:Arkansas_Logo:1576645425304183095>  AKSRP Player report\n-# CC: <@&1459609014873620795> \nNew player report submitted:\n- Submitted by: <@${req.userId}>\n\n### Report: \n- Reported user: ${player}\n- Roblox account: [${player}](${robloxProfile}) \n- Reported for: **${rule}**\n- Description: ${desc}\n- Proof: ||${evidence || evidenceAll[0] || 'None provided'}|| \n-# Submitted via the web dashboard` },
         ...(evidenceAll.length ? [{ type: 12, items: evidenceAll.map((u) => ({ media: { url: u, spoiler: true } })) }] : []),
         sepComp(1),
         { type: 1, components: [
