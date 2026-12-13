@@ -8476,6 +8476,9 @@ app.patch('/api/trainings/:id', requireMember(), async (req, res) => {
     if (action === 'attendee') {
       const traineeId = String(req.body?.traineeId || '');
       if (!traineeId) return res.status(400).json({ error: 'Missing trainee.' });
+      // Nobody records their own result — not even trainer/management
+      // attendees. The host (or another trainer/manager) records it.
+      if (traineeId === String(req.userId)) return res.status(403).json({ error: 'You cannot record your own training result. Ask the trainer hosting this training to record it.' });
       const scoresIn = req.body?.scores || {};
       const cleanScores = {};
       for (const k of ['driving', 'spag', 'modcallHandling', 'professionalism']) {
