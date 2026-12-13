@@ -6552,6 +6552,15 @@ app.post('/api/evidence/upload', requireMemberOrAppealsJwt, rateLimit('evidence'
     const msg = await r.json().catch(() => null);
     const att = msg?.attachments?.[0];
     if (!att?.url) return res.status(502).json({ error: 'Discord did not return the uploaded file.' });
+    // Infraction evidence is posted to the infraction log channel only
+    // to obtain a stable CDN URL for the infraction entry itself \u2014 the
+    // standalone "Evidence upload by\u2026" hosting post must not remain
+    // visible in the log (only the actual infraction entry should show
+    // the evidence). Delete the hosting message right after capturing
+    // the URL; the file stays on Discord's CDN.
+    if (purpose === 'infraction' && msg?.id) {
+      await fetch(`${DISCORD_API}/channels/${targetChannelId}/messages/${msg.id}`, { method: 'DELETE', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } }).catch(() => null);
+    }
     await writeAudit(req.userId, 'evidence.upload', 'evidence', String(att.id), { name, mime, size: buf.length, purpose });
     res.status(201).json({ success: true, url: att.url, proxyUrl: att.proxy_url || null, filename: att.filename || name });
   } catch (err) { res.status(500).json({ error: err.message }); }
