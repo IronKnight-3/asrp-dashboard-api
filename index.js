@@ -1929,7 +1929,7 @@ app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
       Ticket.countDocuments({ guildId: GUILD_ID, status: 'open' }).catch(() => 0),
       BotDeploy.find({ guildId: GUILD_ID }).sort({ startedAt: -1 }).limit(10).lean().catch(() => []),
     ]);
-    const deployList = (deploys || []).map(d => ({ commit: d.commit || null, startedAt: d.startedAt || null }));
+    const deployList = (deploys || []).map(d => ({ commit: d.commit || null, version: d.version || null, buildSeq: d.buildSeq || null, startedAt: d.startedAt || null }));
     let crashLoop = false; let longestGapMs = null;
     if (deployList.length >= 2) {
       const times = deployList.map(d => new Date(d.startedAt).getTime()).filter(Boolean).sort((a, b) => b - a);
@@ -9067,8 +9067,8 @@ app.get('/api/status', async (req, res) => {
     }).sort((a, b) => (a.date < b.date ? -1 : 1));
   } catch { data.uptimeHeatmap = []; }
   try {
-    const deps = await BotDeploy.find({ guildId: GUILD_ID }).sort({ startedAt: -1 }).limit(5).select('startedAt commit').lean().catch(() => []);
-    data.recentDeploys = (deps || []).map((d) => ({ at: d.startedAt, commit: d.commit && d.commit !== 'unknown' ? String(d.commit).slice(0, 7) : null }));
+    const deps = await BotDeploy.find({ guildId: GUILD_ID }).sort({ startedAt: -1 }).limit(5).select('startedAt commit version buildSeq').lean().catch(() => []);
+    data.recentDeploys = (deps || []).map((d) => ({ at: d.startedAt, version: d.version || null, commit: d.commit && d.commit !== 'unknown' ? String(d.commit).slice(0, 7) : null }));
   } catch { data.recentDeploys = []; }
   _statusCache = { at: Date.now(), data };
   res.json(data);
