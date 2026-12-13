@@ -9027,6 +9027,102 @@ app.delete('/api/admin/verifications/:discordId', requireRole(['administration',
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Training knowledge quiz (auto-graded; passing awards a Discord role) ───
+const QuizAttempt = mongoose.model('QuizAttempt', new mongoose.Schema({}, { strict: false }));
+QuizAttempt.index({ guildId: 1, discordId: 1, createdAt: -1 });
+const QUIZ_QUESTIONS = [
+  { id: 'rdm', prompt: 'What does RDM stand for?', type: 'exact', accepted: ['random death match', 'random deathmatch'], answerLabel: 'Random Death Match' },
+  { id: 'vdm', prompt: 'What does VDM stand for?', type: 'exact', accepted: ['vehicle death match', 'vehicle deathmatch'], answerLabel: 'Vehicle Death Match' },
+  { id: 'sev', prompt: 'What does SEV stand for?', type: 'exact', accepted: ['staff evasion'], answerLabel: 'Staff Evasion' },
+  { id: 'chaotic', prompt: 'A mod scene in-game is chaotic and out of control. Walk me through exactly what you do.', type: 'keywords', groups: [['calm'], ['figure out', 'find out', 'investigate', 'what happened', 'figure it out'], ['punish', 'punishment', 'take action', 'enforcement']], answerLabel: 'Calm the scene down by explaining, figure out what happened, then punish accordingly.' },
+  { id: 'avatar', prompt: 'A player has an unrealistic avatar and refuses to change it when asked. What do you do?', type: 'keywords', groups: [['multiple asks', 'asked multiple', 'multiple times', 'after asking', 'warned multiple', 'told multiple', 'ask multiple'], ['kick']], answerLabel: 'Ask them multiple times to change it; if they still refuse, kick them.' },
+];
+const QUIZ_PASS_SCORE = QUIZ_QUESTIONS.length;
+function quizNorm(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^(a|an|the)\s+/, '');
+}
+function gradeQuiz(answers) {
+  return QUIZ_QUESTIONS.map((q) => {
+    const yourAnswer = String(answers?.[q.id] ?? '').slice(0, 1000);
+    const norm = quizNorm(yourAnswer);
+    const correct = q.type === 'exact' ? q.accepted.includes(norm) : q.groups.every((g) => g.some((kw) => norm.includes(kw)));
+    return { id: q.id, prompt: q.prompt, correct, yourAnswer, answerLabel: q.answerLabel };
+  });
+}
+app.get('/api/trainings/quiz', requireMember(), async (req, res) => {
+  try {
+    const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingQuizRoleId').lean().catch(() => null);
+    res.json({
+      questions: QUIZ_QUESTIONS.map((q) => ({ id: q.id, prompt: q.prompt, type: q.type })),
+      passScore: QUIZ_PASS_SCORE,
+      total: QUIZ_QUESTIONS.length,
+      roleAwarded: !!cfg?.settings?.trainingQuizRoleId,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/trainings/quiz/submit', requireMember(), async (req, res) => {
+  try {
+    const last = await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).select('createdAt').lean().catch(() => null);
+    if (last?.createdAt && Date.now() - new Date(last.createdAt).getTime() < 120000) {
+      return res.status(429).json({ error: 'Wait a couple of minutes between attempts — read through the corrections first.' });
+    }
+    const answers = (req.body && typeof req.body.answers === 'object' && req.body.answers !== null) ? req.body.answers : {};
+    const results = gradeQuiz(answers);
+    const score = results.filter((r) => r.correct).length;
+    const passed = score >= QUIZ_PASS_SCORE;
+    const priorPass = passed ? await QuizAttempt.findOne({ guildId: GUILD_ID, discordId: req.userId, passed: true }).select('_id').lean().catch(() => null) : null;
+    const attempt = await QuizAttempt.create({
+      guildId: GUILD_ID, discordId: req.userId, score, total: QUIZ_QUESTIONS.length, passed, roleAwarded: false,
+      answers: Object.fromEntries(results.map((r) => [r.id, r.yourAnswer])),
+      results: results.map((r) => ({ id: r.id, correct: r.correct })),
+      createdAt: new Date(),
+    });
+    let roleAwarded = false;
+    if (passed && !priorPass) {
+      const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingQuizRoleId').lean().catch(() => null);
+      const roleId = String(cfg?.settings?.trainingQuizRoleId || '').trim();
+      if (/^\d{17,20}$/.test(roleId)) {
+        roleAwarded = await discordRest('PUT', `/guilds/${GUILD_ID}/members/${req.userId}/roles/${roleId}`).then(() => true).catch(() => false);
+        if (roleAwarded) {
+          await QuizAttempt.updateOne({ _id: attempt._id }, { $set: { roleAwarded: true } }).catch(() => null);
+          await sendDM(req.userId, { components: [C.container(C.text(`### Training quiz passed\nYou scored ${score}/${QUIZ_QUESTIONS.length} on the staff knowledge quiz and have been awarded the trained role. Nice work.`))] }).catch(() => null);
+        }
+      }
+    }
+    await writeAudit(req.userId, passed ? 'training_quiz.pass' : 'training_quiz.attempt', 'quiz_attempt', String(attempt._id), { score, total: QUIZ_QUESTIONS.length, roleAwarded });
+    res.json({ success: true, attemptId: String(attempt._id), score, total: QUIZ_QUESTIONS.length, passed, roleAwarded, alreadyPassed: !!priorPass, results });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/trainings/quiz/mine', requireMember(), async (req, res) => {
+  try {
+    const attempts = await QuizAttempt.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []);
+    const passedAttempt = (attempts || []).find((a) => a.passed) || null;
+    res.json({ attempts, passed: !!passedAttempt, passedAt: passedAttempt?.createdAt || null, bestScore: (attempts || []).reduce((m, a) => Math.max(m, a.score || 0), 0) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/trainings/quiz/attempts', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const rows = await QuizAttempt.find({ guildId: GUILD_ID }).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
+    const attempts = await Promise.all((rows || []).map(async (a) => ({ _id: a._id, discordId: a.discordId, username: await cadResolveName(a.discordId).catch(() => null), score: a.score, total: a.total, passed: !!a.passed, roleAwarded: !!a.roleAwarded, at: a.createdAt })));
+    res.json({ attempts });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/admin/quiz-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const cfg = await GuildConfig.findOne({ guildId: GUILD_ID }).select('settings.trainingQuizRoleId').lean().catch(() => null);
+    res.json({ roleId: String(cfg?.settings?.trainingQuizRoleId || '') });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.put('/api/admin/quiz-settings', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const roleId = String(req.body?.roleId || '').trim();
+    if (roleId && !/^\d{17,20}$/.test(roleId)) return res.status(400).json({ error: 'Role ID must be a Discord role ID (or blank to disable the pass role).' });
+    await GuildConfig.updateOne({ guildId: GUILD_ID }, { $set: { 'settings.trainingQuizRoleId': roleId || null } }, { upsert: true }).catch(() => null);
+    await writeAudit(req.userId, 'training_quiz.settings', 'guild_config', GUILD_ID, { roleId: roleId || null });
+    res.json({ success: true, roleId });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── Alt detection (shared-Roblox link graph from Verifications) ───
 const AltLink = mongoose.model('AltLink', new mongoose.Schema({}, { strict: false }));
 AltLink.index({ guildId: 1, discordId: 1 });
