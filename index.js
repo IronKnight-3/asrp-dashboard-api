@@ -4136,6 +4136,32 @@ function cadVerifyPin(pin, stored) {
   } catch { return false; }
 }
 function cadPublicChar(c) { if (!c) return c; const { pinHash, ...rest } = c; return rest; }
+// Characters were created without a Roblox username (the signup form
+// never asked and the handler never copied it from the Discord
+// verification record), so duty characters showed "Roblox: \u2014" forever
+// and username-based lookups (record checks, live-map self-dot, fines)
+// missed them. Fill it from the person's Verification record \u2014 at
+// creation (POST /api/cad/characters) and lazily here for
+// pre-existing characters whenever their character list loads.
+async function cadBackfillRobloxUsernames(chars) {
+  try {
+    const missing = (chars || []).filter((c) => c && !c.robloxUsername && c.discordId);
+    if (!missing.length) return;
+    const dids = [...new Set(missing.map((c) => String(c.discordId)))];
+    const vers = await Verification.find({ discordId: { $in: dids } }).select('discordId robloxId').lean().catch(() => []);
+    if (!vers.length) return;
+    await robloxNamesForIds(vers.map((v) => v.robloxId)).catch(() => null);
+    const nameByDiscord = new Map();
+    for (const v of vers) { const n = _robloxNameCache.get(String(v.robloxId)); if (n) nameByDiscord.set(String(v.discordId), n); }
+    for (const c of missing) {
+      const uname = nameByDiscord.get(String(c.discordId));
+      if (uname) {
+        c.robloxUsername = uname;
+        CadCharacter.updateOne({ _id: c._id }, { $set: { robloxUsername: uname } }).catch(() => null);
+      }
+    }
+  } catch {}
+}
 async function cadIsMgmt(req) { return CAD_MGMT_TIERS.includes(req.userRole || ''); }
 // Department Administration access: CAD management tiers, or holders of
 // the Department Administration Discord role (1459609014823424075) — for
@@ -4498,6 +4524,7 @@ app.get('/api/cad/access', requireMember(), async (req, res) => {
     for (const c of needsMirror) await ensureCivilianMirror(c).catch(() => null);
     chars = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: 1 }).lean().catch(() => chars);
   }
+  await cadBackfillRobloxUsernames(chars);
   const myPermissions = {};
   for (const d of CAD_DIVISIONS) {
     const p = await cadUserPermissions(req, d);
@@ -4582,7 +4609,15 @@ app.post('/api/cad/characters', requireMember(), async (req, res) => {
     const cleanName = String(name).trim().replace(/\s+/g, ' ').slice(0, 60);
     const dupeName = await CadCharacter.findOne({ guildId: GUILD_ID, division, name: new RegExp(`^${escapeRegExp(cleanName)}$`, 'i') }).select('_id callsign').lean().catch(() => null);
     if (dupeName) return res.status(409).json({ error: `A character named "${cleanName}" already exists in ${CAD_DIVISION_LABELS[division]} (callsign ${dupeName.callsign}) — character names must be unique per division.` });
-    const ch = await CadCharacter.create({ guildId: GUILD_ID, discordId: req.userId, division, name: cleanName, callsign: cs, pinHash: cadHashPin(String(pin)), available: false, createdAt: new Date() });
+    let robloxUsername = String(req.body?.robloxUsername || '').trim().slice(0, 60) || null;
+    if (!robloxUsername) {
+      const verif = await Verification.findOne({ discordId: req.userId }).select('robloxId').lean().catch(() => null);
+      if (verif?.robloxId) {
+        await robloxNamesForIds([verif.robloxId]).catch(() => null);
+        robloxUsername = _robloxNameCache.get(String(verif.robloxId)) || null;
+      }
+    }
+    const ch = await CadCharacter.create({ guildId: GUILD_ID, discordId: req.userId, division, name: cleanName, callsign: cs, pinHash: cadHashPin(String(pin)), robloxUsername: robloxUsername || undefined, available: false, createdAt: new Date() });
     const out = cadPublicChar(ch.toObject());
     if (division !== 'civ') {
       const mirror = await ensureCivilianMirror(ch.toObject()).catch(() => null);
@@ -4610,6 +4645,7 @@ app.post('/api/cad/character/login', requireMember(), async (req, res) => {
   const ch = await CadCharacter.findOne({ _id: characterId, guildId: GUILD_ID, discordId: req.userId }).lean().catch(() => null);
   if (!(await cadGateDivision(req, res, ch?.division))) return;
   if (!ch || !cadVerifyPin(String(pin || ''), ch.pinHash)) return res.status(401).json({ error: 'Wrong PIN or character not found.' });
+  await cadBackfillRobloxUsernames([ch]);
   const token = jwt.sign({ cid: String(ch._id), div: ch.division, sub: req.userId, type: 'cad' }, process.env.JWT_SECRET, { expiresIn: '12h' });
   res.json({ success: true, token, character: cadPublicChar(ch) });
 });
