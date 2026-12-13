@@ -7830,6 +7830,21 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
     if (action === 'kick' || action === 'ban') {
       const ok = await sendErlcCommand(`:${action} ${alert.targetUsername}`);
       if (!ok) return res.status(502).json({ error: `ER:LC rejected the ${action}; alert left pending` });
+      // Log it like the bot watchdog flow (createPunishment) + the warn
+      // path above: without an ErlcPunishment record + mod-log embed,
+      // approved kick/ban alerts never showed in the punishment logs
+      // (dashboard Recent Logs reads ErlcPunishment).
+      try {
+        const resolvedKb = await resolveRobloxUsername(alert.targetUsername).catch(() => null);
+        const kbReason = String(req.body?.reason || alert.aiReason || 'Flagged by Watchdog').slice(0, 300);
+        const kbDoc = await ErlcPunishment.create({
+          punishmentId: genPunishmentId(action), guildId: GUILD_ID, type: action,
+          robloxUsername: resolvedKb?.name || alert.targetUsername, robloxId: resolvedKb?.id || alert.targetRobloxId || null,
+          reason: `Watchdog (${alert.alertType || 'alert'}): ${kbReason}`,
+          loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'active', timestamp: new Date(),
+        });
+        await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(kbDoc)] }).catch(() => null);
+      } catch (e) { console.error('[Watchdog] kick/ban punishment log failed:', e.message); }
     }
     await persistFields(WatchdogAlert, alert, { status: action === 'dismiss' ? 'dismissed' : 'actioned', actionTaken: action, actionBy: req.userId, actedAt: new Date() });
     await writeAudit(req.userId, 'watchdog.action', 'watchdog', alert._id.toString(), { action, targetUsername: alert.targetUsername });
