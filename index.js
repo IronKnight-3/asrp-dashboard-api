@@ -6396,9 +6396,11 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
   return { ticketId: String(ticket._id), channelId: channel.id };
 }
 
-// Evidence upload (infraction proof from the web): the file is posted to
-// the infraction log channel and the returned Discord CDN URL is stored
-// on the infraction (evidenceUrls) and shown spoilered in the log post.
+// Evidence upload: the file is posted to the channel its purpose
+// belongs to (infraction -> infraction logs, appeal -> appeals log,
+// report -> user reports) and the returned Discord CDN URL is stored
+// on the record. User-report / appeal evidence must NEVER land in
+// the infraction log channel just because that's where hosting happens.
 // Body is JSON { name, mime, dataBase64 } (express.json limit raised above).
 // Dashboard members (session JWT) or signed-in appellants (appeals JWT —
 // same signing key, sub = Discord ID) may upload evidence files.
@@ -6417,15 +6419,17 @@ app.post('/api/evidence/upload', requireMemberOrAppealsJwt, rateLimit('evidence'
     const buf = Buffer.from(dataB64, 'base64');
     if (!buf.length) return res.status(400).json({ error: 'Empty file.' });
     if (buf.length > 25 * 1024 * 1024) return res.status(400).json({ error: 'File is too large (max 25MB).' });
+    const purpose = ['report', 'appeal'].includes(req.body?.purpose) ? req.body.purpose : 'infraction';
+    const targetChannelId = purpose === 'report' ? USER_REPORTS_CHANNEL_ID : purpose === 'appeal' ? APPEAL_LOG_CHANNEL_ID : CH.INFRACTION_LOG;
     const fd = new FormData();
     fd.append('payload_json', JSON.stringify({ content: `Evidence upload by <@${req.userId}>`, allowed_mentions: { parse: [] } }));
     fd.append('files[0]', new Blob([buf], { type: mime }), name);
-    const r = await fetch(`${DISCORD_API}/channels/${CH.INFRACTION_LOG}/messages`, { method: 'POST', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` }, body: fd });
+    const r = await fetch(`${DISCORD_API}/channels/${targetChannelId}/messages`, { method: 'POST', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` }, body: fd });
     if (!r.ok) { const t = await r.text().catch(() => ''); return res.status(502).json({ error: `Discord rejected the upload (${r.status}). ${t.slice(0, 200)}` }); }
     const msg = await r.json().catch(() => null);
     const att = msg?.attachments?.[0];
     if (!att?.url) return res.status(502).json({ error: 'Discord did not return the uploaded file.' });
-    await writeAudit(req.userId, 'evidence.upload', 'evidence', String(att.id), { name, mime, size: buf.length });
+    await writeAudit(req.userId, 'evidence.upload', 'evidence', String(att.id), { name, mime, size: buf.length, purpose });
     res.status(201).json({ success: true, url: att.url, proxyUrl: att.proxy_url || null, filename: att.filename || name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
