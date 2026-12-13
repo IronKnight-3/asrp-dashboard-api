@@ -7020,7 +7020,42 @@ app.post('/api/management/infraction-appeals/:id/review', requireRole(MGMT_ROLES
 
 // ─── DISCORD STAFF INFRACTION APPEALS (web-only: nothing here posts to
 // Discord - submissions and reviews live solely in the dashboard) ───
-app.get('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), async (req, res) => {
+// These endpoints are used from both the staff page and the Discord
+// Staff page, so access accepts either the normal dashboard tier or
+// the matching Discord Staff roster flag. The handlers still restrict
+// submissions to the caller's own cases and block self-review.
+async function authenticateDsAppealRequest(req) {
+  const jwt = require('jsonwebtoken');
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) throw new Error('Not authenticated');
+  const payload = jwt.verify(header.slice(7), process.env.JWT_SECRET);
+  if (payload.type === 'cad') throw new Error('Invalid token');
+  req.userId = payload.sub;
+  const freshTier = await getUserRole(payload.sub).catch(() => undefined);
+  req.userRole = freshTier === undefined ? payload.role : freshTier;
+  req.role = req.userRole;
+  req.memberRoles = await getMemberRoleIds(payload.sub).catch(() => []);
+  return { tier: req.userRole, flags: discordStaffTierFlags(req.memberRoles, req.userId) };
+}
+async function requireStaffOrDs(req, res, next) {
+  try {
+    const { tier, flags } = await authenticateDsAppealRequest(req);
+    if (STAFF_ROLES.includes(tier) || flags.canViewDiscordStaff) return next();
+    return res.status(403).json({ error: 'Staff or Discord Staff access required' });
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
+async function requireMgmtOrDsManager(req, res, next) {
+  try {
+    const { tier, flags } = await authenticateDsAppealRequest(req);
+    if (MGMT_ROLES.includes(tier) || flags.canManageDiscordStaff) return next();
+    return res.status(403).json({ error: 'Management or Discord Staff high ranks only.' });
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
+app.get('/api/staff/discord-infraction-appeals', requireStaffOrDs, async (req, res) => {
   try {
     await completeExpiredDsSuspensions().catch(() => {});
     const now = new Date();
@@ -7040,7 +7075,7 @@ app.get('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), async
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), async (req, res) => {
+app.post('/api/staff/discord-infraction-appeals', requireStaffOrDs, async (req, res) => {
   try {
     const infractionId = String((req.body || {}).infractionId || '');
     const appealReason = String((req.body || {}).reason || '').trim().slice(0, 2000);
@@ -7055,7 +7090,7 @@ app.post('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), asyn
     const elig = infractionAppealEligibility(doc, minDays * 86400000);
     if (!elig.eligible) return res.status(400).json({ error: `${dsCaseLabel(doc.caseNumber)} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} - appeals open ${minDays} day${minDays === 1 ? '' : 's'} after the infraction.` });
     const pending = await DiscordStaffInfractionAppeal.findOne({ guildId: GUILD_ID, infractionId: String(doc._id), status: 'pending' }).lean().catch(() => null);
-    if (pending) return res.status(409).json({ error: `You already have a pending appeal for ${dsCaseLabel(doc.caseNumber)}. Management will review it.` });
+    if (pending) return res.status(409).json({ error: `You already have a pending appeal for ${dsCaseLabel(doc.caseNumber)}. Discord Staff high ranks or Management will review it on the dashboard.` });
     let appeal;
     try {
       appeal = await DiscordStaffInfractionAppeal.create({
@@ -7063,7 +7098,7 @@ app.post('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), asyn
         appellantId: req.userId, reason: appealReason, status: 'pending', createdAt: new Date(),
       });
     } catch (e) {
-      if (e && e.code === 11000) return res.status(409).json({ error: `You already have a pending appeal for ${dsCaseLabel(doc.caseNumber)}. Management will review it.` });
+      if (e && e.code === 11000) return res.status(409).json({ error: `You already have a pending appeal for ${dsCaseLabel(doc.caseNumber)}. Discord Staff high ranks or Management will review it on the dashboard.` });
       throw e;
     }
     await writeAudit(req.userId, 'ds_infraction_appeal.create', 'infraction_appeal', String(appeal._id), { caseNumber: doc.caseNumber }).catch(() => null);
@@ -7072,7 +7107,7 @@ app.post('/api/staff/discord-infraction-appeals', requireRole(STAFF_ROLES), asyn
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.get('/api/management/discord-infraction-appeals', requireRole(MGMT_ROLES), async (req, res) => {
+app.get('/api/management/discord-infraction-appeals', requireMgmtOrDsManager, async (req, res) => {
   try {
     const status = String(req.query.status || '');
     const filter = { guildId: GUILD_ID };
@@ -7100,7 +7135,7 @@ app.get('/api/management/discord-infraction-appeals', requireRole(MGMT_ROLES), a
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/management/discord-infraction-appeals/:id/review', requireRole(MGMT_ROLES), async (req, res) => {
+app.post('/api/management/discord-infraction-appeals/:id/review', requireMgmtOrDsManager, async (req, res) => {
   try {
     const decision = String((req.body || {}).decision || '');
     if (!['approve', 'deny'].includes(decision)) return res.status(400).json({ error: 'Decision must be approve or deny.' });
