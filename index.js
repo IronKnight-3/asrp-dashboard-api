@@ -4610,6 +4610,15 @@ app.post('/api/cad/character/login', requireMember(), async (req, res) => {
   const token = jwt.sign({ cid: String(ch._id), div: ch.division, sub: req.userId, type: 'cad' }, process.env.JWT_SECRET, { expiresIn: '12h' });
   res.json({ success: true, token, character: cadPublicChar(ch) });
 });
+// One character per person: a department character counts as their
+// civilian self whenever they are NOT on duty (available !== true) —
+// civilian call routing/source, bounties, expungement. On duty they
+// are forced to their own board as before. The linked civilian mirror
+// doc still exists back-end (wages/job identity) but is never shown
+// or logged into directly.
+function cadIsCivActor(ch) {
+  return !!ch && (ch.division === 'civ' || ch.available !== true);
+}
 app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
@@ -4618,13 +4627,13 @@ app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
     const typeName = String(callType || type || 'Other').trim().slice(0, 80) || 'Other';
     const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
     let div = known?.division || (CAD_DIVISIONS.includes(division) && division !== 'civ' ? division : null) || cadClassifyDivision(`${typeName} ${description || ''}`);
-    if (ch.division !== 'civ') div = ch.division;
+    if (!cadIsCivActor(ch)) div = ch.division;
     const call = await CadCall.create({
       guildId: GUILD_ID, division: div, type: typeName, code10: known?.code10 || null,
       location: String(location || '').trim() ? cadCleanLocation(location) : 'Not provided',
       description: String(description || '').trim().slice(0, 1000),
       priority: cadSuggestPriority(`${typeName} ${description || ''} ${location || ''}`, priority),
-      status: 'pending', subjectName: String(req.body?.subjectName || '').trim().slice(0, 80) || null, source: ch.division === 'civ' ? 'civilian' : 'manual',
+      status: 'pending', subjectName: String(req.body?.subjectName || '').trim().slice(0, 80) || null, source: cadIsCivActor(ch) ? 'civilian' : 'manual',
       createdByCharacterId: String(ch._id), createdByName: `${ch.callsign} · ${ch.name}`,
       timeline: [{ at: new Date(), by: `${ch.callsign} · ${ch.name}`, text: `Call created (${CAD_STATUS_LABELS.pending})` }],
       createdAt: new Date(), updatedAt: new Date(),
@@ -10619,7 +10628,7 @@ async function payOpenBounties(subjectName, captorId, captorLabel) {
 }
 app.post('/api/cad/bounties', requireMember(), async (req, res) => {
   try {
-    if (!req.cadChar || req.cadChar.division !== 'civ') return res.status(403).json({ error: 'Log in with a civilian character to post a bounty.' });
+    if (!cadIsCivActor(req.cadChar)) return res.status(403).json({ error: 'Log in with a civilian character — or go off duty on your department character — to post a bounty.' });
     const targetName = String(req.body?.targetName || '').trim().slice(0, 64);
     const amount = Math.floor(Number(req.body?.amount));
     if (!targetName) return res.status(400).json({ error: 'Enter the wanted player\'s Roblox username.' });
@@ -10677,7 +10686,7 @@ app.get('/api/cad/jail', requireMember(), async (req, res) => {
 app.post('/api/cad/expungements', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
-    if (ch.division !== 'civ') return res.status(403).json({ error: 'Expungement requests are for civilian characters.' });
+    if (!cadIsCivActor(ch)) return res.status(403).json({ error: 'Expungement requests are for civilian characters (department characters: go off duty first).' });
     const reason = String(req.body?.reason || '').trim().slice(0, 500);
     if (reason.length < 5) return res.status(400).json({ error: 'Explain why your record should be expunged (a paragraph is fine).' });
     const dup = await ExpungementRequest.findOne({ guildId: GUILD_ID, characterId: String(ch._id), status: 'pending' }).catch(() => null);
