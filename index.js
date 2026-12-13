@@ -5113,7 +5113,10 @@ app.get('/api/cad/admin/state', requireMember(), async (req, res) => {
   const bodycamChannelId = await cadBodycamChannelId();
   const deploymentPingRoles = {};
   for (const d of ['le', 'fd', 'dot']) deploymentPingRoles[d] = await cadDeploymentPingRoles(d);
-  res.json({ success: true, isMgmt: mgmt, isDeptAdmin: deptAdmin, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId, deploymentChannelId: cadDeploymentChannelId(), deploymentPingRoles });
+  const largeTransferThreshold = Math.max(1000, Number(process.env.LARGE_TRANSFER_THRESHOLD) || 50000);
+  const largeRows = await CivLedger.find({ guildId: GUILD_ID, $or: [{ amount: { $gte: largeTransferThreshold } }, { amount: { $lte: -largeTransferThreshold } }] }).sort({ createdAt: -1 }).limit(20).select('robloxName amount reason kind createdAt').lean().catch(() => []);
+  const largeTransfers = (largeRows || []).map((r) => ({ robloxName: r.robloxName || '', amount: r.amount || 0, reason: r.reason || '', kind: r.kind || '', at: r.createdAt || null }));
+  res.json({ success: true, isMgmt: mgmt, isDeptAdmin: deptAdmin, headOf, heads: headRows, dispatchers: dispatcherRows, bodycamMinLevels, bodycamChannelId, bodycamConfigured: !!bodycamChannelId, deploymentChannelId: cadDeploymentChannelId(), deploymentPingRoles, largeTransfers, largeTransferThreshold });
 });
 app.post('/api/cad/admin/heads', requireMember(), async (req, res) => {
   if (!(await cadIsMgmt(req))) return res.status(403).json({ error: 'Only management can assign department heads.' });
@@ -11893,14 +11896,15 @@ app.post('/api/cad/panic', requireMember(), cadAuth, async (req, res) => {
     if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline - CAD is paused until it is back.' });
     if (ch.division === 'civ') return res.status(403).json({ error: 'The panic button is for on-duty division units only.' });
     const location = String(req.body?.location || '').trim().slice(0, 180) || 'Not provided';
+    const px = Number(req.body?.x), pz = Number(req.body?.z);
     const panic = await CadPanic.create({
       guildId: GUILD_ID, characterId: String(ch._id), discordId: req.userId,
       callsign: ch.callsign, name: ch.name, division: ch.division, location,
+      x: Number.isFinite(px) ? px : null, z: Number.isFinite(pz) ? pz : null,
       status: 'active', createdAt: new Date(),
     });
     // Nearest on-duty units (live ER:LC coords when the caller sent theirs,
     // else least-busy) + an auto-created P1 call on this board.
-    const px = Number(req.body?.x), pz = Number(req.body?.z);
     const hasCoords = Number.isFinite(px) && Number.isFinite(pz);
     let nearestUnits = [];
     let assigned = ch;
@@ -12139,10 +12143,28 @@ async function checkQueueBacklog() {
     await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## <:hazard:1516053028258451456> ER:LC relay backlog\nThe bot command queue has a command waiting over **${Math.round(ageMin)} minutes**: \`${String(oldest.command || '').slice(0, 120)}\`. The bot may be offline or stuck - ER:LC commands (hints, bans, permissions) will fail until it recovers.`))] }).catch(() => null);
   }
 }
+let _botDownAlerted = false;
+async function checkBotHeartbeat() {
+  const bc = await BotControl.findOne({ guildId: GUILD_ID }).select('botHeartbeatAt botVersion').lean().catch(() => null);
+  const hb = bc?.botHeartbeatAt ? new Date(bc.botHeartbeatAt).getTime() : 0;
+  const fresh = hb > 0 && Date.now() - hb < 4 * 60000;
+  if (fresh) { _botDownAlerted = false; return; }
+  if (_botDownAlerted) return;
+  _botDownAlerted = true;
+  const mins = hb ? Math.round((Date.now() - hb) / 60000) : null;
+  await sendChannelMessage(PANIC_CHANNEL_ID, { components: [C.container(C.text(`## <:hazard:1516053028258451456> Bot heartbeat lost
+The Discord bot has not checked in for ${mins == null ? 'a while (no heartbeat recorded yet)' : `**${mins} minutes**`}. Bot commands, watchdog and queues will fail until it restarts. Last version: \`${bc?.botVersion || 'unknown'}\`.`))] }).catch(() => null);
+}
 let _lastSweepAt = 0;
 async function runCadSweeps() {
   if (Date.now() - _lastSweepAt < 300000) return;
   _lastSweepAt = Date.now();
+  // Stale bodycam sessions: closing the tab without ending the stream
+  // leaves a "live" doc behind - end anything silent for 5 minutes, then
+  // delete ended sessions (and their signal blobs) after 48 hours.
+  await CadLiveSession.updateMany({ guildId: GUILD_ID, status: 'live', updatedAt: { $lt: new Date(Date.now() - 5 * 60000) } }, { $set: { status: 'ended' } }).catch(() => null);
+  await CadLiveSession.deleteMany({ guildId: GUILD_ID, status: 'ended', updatedAt: { $lt: new Date(Date.now() - 48 * 3600000) } }).catch(() => null);
+  await CadPanic.deleteMany({ guildId: GUILD_ID, createdAt: { $lt: new Date(Date.now() - 30 * 86400000) } }).catch(() => null);
   await CadWarrant.updateMany({ guildId: GUILD_ID, status: 'active', expiresAt: { $lt: new Date(), $ne: null } }, { $set: { status: 'expired', expiredAt: new Date() } }).catch(() => null);
   const soon = new Date(Date.now() + 65 * 60000);
   const hearings = await CadWarrant.find({ guildId: GUILD_ID, status: 'active', hearingAt: { $gte: new Date(), $lte: soon }, hearingReminded: { $ne: true } }).limit(20).lean().catch(() => []);
@@ -12201,6 +12223,7 @@ async function sampleStatus() {
     ErlcCommandQueue.deleteMany({ createdAt: { $lt: new Date(Date.now() - 3600000) }, status: { $in: ['done', 'failed'] } }).catch(() => null);
   }
   checkQueueBacklog().catch(() => null);
+  checkBotHeartbeat().catch(() => null);
 }
 setTimeout(sampleStatus, 5000);
 setInterval(sampleStatus, 60000);
