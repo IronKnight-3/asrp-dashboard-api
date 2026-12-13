@@ -6707,16 +6707,27 @@ async function endInfraction(req, res, status) {
     // Same guard as the bot (utils/infractions.js voidInfraction).
     if (status === 'voided' && doc.userId === req.userId) return res.status(400).json({ error: "You can't void an infraction issued to yourself." });
     if (status === 'lifted' && doc.status !== 'active') return res.status(400).json({ error: 'This infraction is not active.' });
-    const from = doc.status;
-    const wasActive = doc.status === 'active';
     const reason = String((req.body || {}).endReason || '').slice(0, 500);
-    await persistFields(StaffInfraction, doc, { status, endedAt: new Date(), endedById: req.userId, endReason: reason || null });
+    await endInfractionCore(doc, { status, actorId: req.userId, reason });
+    res.json({ success: true, infraction: doc });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+}
+
+// Core ending flow shared by the HTTP endpoints and infraction-appeal
+// approvals: status flip + investigation unrestrict + stripped-role
+// restore + audit + embed re-render + log note + DM. Guards (valid
+// status, already-voided, self-void, active-only lift) live in the
+// callers before invoking this.
+async function endInfractionCore(doc, { status, actorId, reason = '' }) {
+  const from = doc.status;
+  const wasActive = doc.status === 'active';
+  await persistFields(StaffInfraction, doc, { status, endedAt: new Date(), endedById: actorId, endReason: reason || null });
 
     // Bot parity (releaseStripRecord + unrestrictInvestigationTicket):
     // investigations unrestrict their ticket first (opener can close
     // again + a conclusion note is posted in the ticket channel).
     if (wasActive && doc.type === 'investigation') {
-      await unrestrictInvestigationTicketApi(doc, req.userId, status).catch(() => null);
+      await unrestrictInvestigationTicketApi(doc, actorId, status).catch(() => null);
     }
     // Restore stripped roles like the bot does — unless another active
     // suspension/investigation/termination case still holds them (the
@@ -6739,7 +6750,7 @@ async function endInfraction(req, res, status) {
       }
     }
 
-    await writeAudit(req.userId, 'infraction.end', 'infraction', doc._id.toString(), { from, to: status, caseNumber: doc.caseNumber });
+    await writeAudit(actorId, 'infraction.end', 'infraction', doc._id.toString(), { from, to: status, caseNumber: doc.caseNumber });
 
     // Mirror the bot's ending flow: re-render the announcement + log
     // messages in their new status, post the log note, DM the member.
@@ -6753,7 +6764,7 @@ async function endInfraction(req, res, status) {
     let noteText; let dmText;
     if (status === 'voided') {
       noteText = `### Case #${doc.caseNumber} voided
-Voided by <@${req.userId}> — ${reason || 'no reason given'}
+Voided by <@${actorId}> — ${reason || 'no reason given'}
 Infraction: ${label} for <@${doc.userId}>`;
       dmText = rolesRestored
         ? `### Infraction voided
@@ -6762,19 +6773,18 @@ Your ${labelLower} (Case #${doc.caseNumber}) was voided. Your staff roles and pe
 Your ${labelLower} (Case #${doc.caseNumber}) was voided and removed from your record.`;
     } else if (status === 'lifted') {
       noteText = `### Case #${doc.caseNumber} lifted
-The ${labelLower} for <@${doc.userId}> was lifted by <@${req.userId}> — ${reason || 'no reason given'}`;
+The ${labelLower} for <@${doc.userId}> was lifted by <@${actorId}> — ${reason || 'no reason given'}`;
       dmText = `### Your infraction has been lifted
 Your ${labelLower} (Case #${doc.caseNumber}) was lifted by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '');
     } else {
       noteText = `### Case #${doc.caseNumber} completed
-The ${labelLower} for <@${doc.userId}> was completed by <@${req.userId}> — ${reason || 'no reason given'}`;
+The ${labelLower} for <@${doc.userId}> was completed by <@${actorId}> — ${reason || 'no reason given'}`;
       dmText = `### Your infraction has been completed
 Your ${labelLower} (Case #${doc.caseNumber}) has been completed by staff.` + (rolesRestored ? ' Your staff roles and permissions have been restored.' : '');
     }
     try { await sendChannelMessage(CH.INFRACTION_LOG, { components: [C.container(C.text(noteText))] }); } catch (e) { console.error('[Infractions] end log note failed:', e.message); }
     try { await sendDM(doc.userId, { components: [C.container(C.text(dmText))] }); } catch (e) { console.error('[Infractions] end DM failed:', e.message); }
-    res.json({ success: true, infraction: doc });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  return { from, rolesRestored };
 }
 
 app.patch('/api/management/infractions/:id', requireRole(STAFF_ROLES), requireMgmtOrHighRank, (req, res) => {
@@ -6799,6 +6809,123 @@ app.post('/api/management/infractions/:id/resync', requireRole(STAFF_ROLES), req
     }
     await writeAudit(req.userId, 'infraction.resync', 'infraction', String(doc._id), { caseNumber: doc.caseNumber, ticketUnrestricted }).catch(() => null);
     res.json({ success: true, infraction: doc, ticketUnrestricted });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── STAFF INFRACTION APPEALS ───
+// Staff appeal their own staff infractions from the staff panel.
+// Eligibility: the infraction must still be active AND at least 2
+// weeks old. Submissions go to Management (Management page tab);
+// approving lifts the infraction (full endInfractionCore flow),
+// denying leaves it exactly as it is.
+const INFRACTION_APPEAL_MIN_AGE_MS = 14 * 24 * 3600 * 1000;
+function infractionAppealEligibility(doc, now = new Date()) {
+  const raw = doc?.timestamp || doc?.createdAt;
+  const at = raw ? new Date(raw) : null;
+  if (!at || Number.isNaN(at.getTime())) return { eligible: false, eligibleAt: null, ageMs: 0 };
+  const eligibleAt = new Date(at.getTime() + INFRACTION_APPEAL_MIN_AGE_MS);
+  return { eligible: now.getTime() >= eligibleAt.getTime(), eligibleAt, ageMs: now.getTime() - at.getTime() };
+}
+
+app.get('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const now = new Date();
+    const [docs, appeals] = await Promise.all([
+      StaffInfraction.find({ guildId: GUILD_ID, userId: req.userId, status: 'active' }).sort({ caseNumber: -1 }).limit(50).lean(),
+      StaffInfractionAppeal.find({ guildId: GUILD_ID, appellantId: req.userId }).sort({ createdAt: -1 }).limit(20).lean(),
+    ]);
+    res.json({
+      infractions: docs.map((d) => {
+        const e = infractionAppealEligibility(d, now);
+        return { _id: String(d._id), caseNumber: d.caseNumber, type: d.type, typeLabel: INFRACTION_TYPE_LABELS[d.type] || d.type, reason: d.reason, timestamp: d.timestamp || d.createdAt, eligible: e.eligible, eligibleAt: e.eligibleAt ? e.eligibleAt.toISOString() : null };
+      }),
+      appeals: appeals.map((a) => ({ ...a, _id: String(a._id) })),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/staff/infraction-appeals', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const infractionId = String((req.body || {}).infractionId || '');
+    const appealReason = String((req.body || {}).reason || '').trim().slice(0, 2000);
+    if (!/^[a-f\d]{24}$/i.test(infractionId)) return res.status(400).json({ error: 'Choose which infraction you are appealing.' });
+    if (appealReason.length < 10) return res.status(400).json({ error: 'Explain why this infraction should be appealed (at least a sentence or two).' });
+    const doc = await StaffInfraction.findOne({ _id: infractionId, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Infraction not found.' });
+    if (String(doc.userId) !== String(req.userId)) return res.status(403).json({ error: 'You can only appeal infractions issued to you.' });
+    if (doc.status !== 'active') return res.status(400).json({ error: `Case #${doc.caseNumber} is no longer active (${doc.status}), so it can't be appealed.` });
+    const elig = infractionAppealEligibility(doc);
+    if (!elig.eligible) return res.status(400).json({ error: `Case #${doc.caseNumber} can be appealed from ${elig.eligibleAt ? elig.eligibleAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'in a few days'} — appeals open 2 weeks after the infraction.` });
+    const pending = await StaffInfractionAppeal.findOne({ guildId: GUILD_ID, infractionId: String(doc._id), status: 'pending' }).lean().catch(() => null);
+    if (pending) return res.status(409).json({ error: `You already have a pending appeal for Case #${doc.caseNumber}. Management will review it.` });
+    const appeal = await StaffInfractionAppeal.create({
+      guildId: GUILD_ID, infractionId: String(doc._id), caseNumber: doc.caseNumber,
+      appellantId: req.userId, reason: appealReason, status: 'pending', createdAt: new Date(),
+    });
+    await writeAudit(req.userId, 'infraction_appeal.create', 'infraction_appeal', String(appeal._id), { caseNumber: doc.caseNumber }).catch(() => null);
+    const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
+    const issuedRaw = doc.timestamp || doc.createdAt;
+    const ageDays = issuedRaw ? Math.floor((Date.now() - new Date(issuedRaw).getTime()) / 86400000) : null;
+    const container = C.container(C.text(
+      `## Staff Infraction Appeal\n<@&${MANAGEMENT_TEAM_ROLE_ID_API}>\n\n**From:** <@${req.userId}>\n**Case:** #${doc.caseNumber} — ${label}${ageDays !== null ? ` (${ageDays} days ago)` : ''}\n**Original reason:** ${String(doc.reason || '').slice(0, 500)}\n**Appeal:** ${appealReason.slice(0, 1200)}\n\nReview it in the dashboard: Management → Infraction Appeals. Approving lifts the infraction; denying leaves it as-is.`,
+    ));
+    await sendChannelMessage(APPEAL_LOG_CHANNEL_ID, { components: [container], mentionRoles: [MANAGEMENT_TEAM_ROLE_ID_API], mentionUsers: [req.userId] }).catch(() => null);
+    res.status(201).json({ success: true, appeal });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/management/infraction-appeals', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const status = String(req.query.status || '');
+    const filter = { guildId: GUILD_ID };
+    if (['pending', 'approved', 'denied'].includes(status)) filter.status = status;
+    const appeals = await StaffInfractionAppeal.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+    const infIds = [...new Set(appeals.map((a) => String(a.infractionId)).filter(Boolean))];
+    const docs = infIds.length ? await StaffInfraction.find({ _id: { $in: infIds } }).select('caseNumber type status userId issuedById timestamp createdAt reason').lean().catch(() => []) : [];
+    const byId = new Map(docs.map((d) => [String(d._id), d]));
+    const rows = await enrichStaffNames(appeals.map((a) => {
+      const d = byId.get(String(a.infractionId)) || {};
+      return {
+        ...a, _id: String(a._id),
+        infractionStatus: d.status || null, infractionType: d.type || null,
+        infractionTypeLabel: d.type ? (INFRACTION_TYPE_LABELS[d.type] || d.type) : null,
+        infractionReason: d.reason || null, issuedById: d.issuedById || null,
+        userId: a.appellantId,
+      };
+    }));
+    rows.sort((x, y) => ((x.status === 'pending' ? 0 : 1) - (y.status === 'pending' ? 0 : 1)) || (new Date(y.createdAt) - new Date(x.createdAt)));
+    res.json({ appeals: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/management/infraction-appeals/:id/review', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const decision = String((req.body || {}).decision || '');
+    if (!['approve', 'deny'].includes(decision)) return res.status(400).json({ error: 'Decision must be approve or deny.' });
+    const reviewReason = String((req.body || {}).reason || '').trim().slice(0, 500);
+    const appeal = await StaffInfractionAppeal.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!appeal) return res.status(404).json({ error: 'Appeal not found.' });
+    if (appeal.status !== 'pending') return res.status(409).json({ error: `This appeal was already ${appeal.status}.` });
+    if (String(appeal.appellantId) === String(req.userId)) return res.status(403).json({ error: "You can't review your own appeal." });
+    const doc = await StaffInfraction.findOne({ _id: appeal.infractionId, guildId: GUILD_ID }).catch(() => null);
+    if (decision === 'approve' && (!doc || doc.status !== 'active')) {
+      return res.status(409).json({ error: `Case #${appeal.caseNumber} is no longer active, so approving would do nothing. Deny the appeal instead.` });
+    }
+    const claimed = await StaffInfractionAppeal.findOneAndUpdate(
+      { _id: appeal._id, guildId: GUILD_ID, status: 'pending' },
+      { $set: { status: decision === 'approve' ? 'approved' : 'denied', reviewedById: req.userId, reviewedAt: new Date(), reviewReason: reviewReason || null } },
+      { new: true },
+    ).lean().catch(() => null);
+    if (!claimed) return res.status(409).json({ error: 'This appeal was just reviewed by someone else.' });
+    await writeAudit(req.userId, 'infraction_appeal.review', 'infraction_appeal', String(claimed._id), { decision, caseNumber: appeal.caseNumber }).catch(() => null);
+    if (decision === 'approve') {
+      await endInfractionCore(doc, { status: 'lifted', actorId: req.userId, reason: reviewReason || 'Infraction appeal approved' });
+    } else {
+      const label = (doc && INFRACTION_TYPE_LABELS[doc.type]) || doc?.type || 'infraction';
+      const dm = `### Infraction appeal denied\nYour appeal of Case #${appeal.caseNumber} (${label}) was denied by management.${reviewReason ? `\n\nReason: ${reviewReason}` : ''}\n\nThe infraction stays on your record as-is.`;
+      await sendDM(appeal.appellantId, { components: [C.container(C.text(dm))] }).catch(() => null);
+    }
+    res.json({ success: true, appeal: claimed });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -7164,6 +7291,7 @@ const PlayerReport = mongoose.model('PlayerReport', new mongoose.Schema({}, { st
 const StaffBlacklist = mongoose.model('StaffBlacklist', new mongoose.Schema({}, { strict: false }));
 const InfractionApproval = mongoose.model('InfractionApproval', new mongoose.Schema({}, { strict: false }));
 const StaffQuotaStreak = mongoose.model('StaffQuotaStreak', new mongoose.Schema({}, { strict: false }));
+const StaffInfractionAppeal = mongoose.model('StaffInfractionAppeal', new mongoose.Schema({}, { strict: false }));
 const PremiumVC = mongoose.model('PremiumVC', new mongoose.Schema({}, { strict: false }));
 
 const HIGH_RANK_ROLE_ID_API = '1482033963781325002'; // bot utils/ranks.js High Rank badge (REVIEW_ROLE_ID in applicationWorkflow)
