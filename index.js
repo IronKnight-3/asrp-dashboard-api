@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const crypto = require('crypto');
 const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache } = require('./middleware/auth');
+const { attachRealtime, mintTicket } = require('./realtime');
 const jwt = require('jsonwebtoken');
 const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages, getLastDiscordError } = require('./utils/discord');
 const C = require('./utils/components');
@@ -78,6 +79,13 @@ connectMongoWithRetry(process.env.MONGO_URI).catch(err => {
   process.exit(1);
 });
 
+// Realtime: single-use ticket clients present on the /ws upgrade.
+// Minted over the normal JWT auth (via the web proxy), 60s expiry —
+// the JWT itself never appears in a URL. See api/realtime.js.
+app.post('/api/realtime/ticket', requireMember(), async (req, res) => {
+  res.json({ ticket: mintTicket(req.userId, req.userRole), expiresInSec: 60 });
+});
+
 // Indexes for API-owned collections. The bot's own models define theirs;
 // these API-side strict:false models have none, and the CAD frontend
 // polls several of them every 10-15s — without indexes every poll is a
@@ -96,6 +104,9 @@ async function ensureApiIndexes() {
     [StatusSample, { at: 1 }],
     [CadWarrant, { guildId: 1, subjectName: 1 }],
     [CadSentence, { guildId: 1, subjectName: 1 }],
+    [AuditLog, { timestamp: -1 }],
+    [AuditLog, { action: 1, timestamp: -1 }],
+    [AuditLog, { actorId: 1, timestamp: -1 }],
   ];
   for (const [Model, keys, opts] of specs) {
     try { await Model.collection.createIndex(keys, opts || {}); }
@@ -613,6 +624,49 @@ app.get('/api/me/role', async (req, res) => {
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
   return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isDeptAdmin, webControl });
+});
+
+// ─── UNIFIED AUDIT LOG (Administration → Audit Log, ownership tier) ───
+app.get('/api/admin/audit', requireRole(['ownership']), async (req, res) => {
+  try {
+    const where = { guildId: GUILD_ID };
+    const q = String(req.query.q || '').trim().slice(0, 100);
+    const actorId = String(req.query.actorId || '').trim();
+    const prefix = String(req.query.action || '').trim();
+    const targetType = String(req.query.targetType || '').trim();
+    if (actorId && /^\d{17,20}$/.test(actorId)) where.actorId = actorId;
+    if (targetType) where.targetType = targetType;
+    if (prefix) where.action = new RegExp(`^${escapeRegExp(prefix)}`);
+    if (q) {
+      const rx = new RegExp(escapeRegExp(q), 'i');
+      const or = [{ action: rx }, { targetId: rx }, { targetType: rx }];
+      if (/^\d{17,20}$/.test(q)) or.push({ actorId: q });
+      where.$or = or;
+    }
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    if ((from && !isNaN(from)) || (to && !isNaN(to))) {
+      where.timestamp = {};
+      if (from && !isNaN(from)) where.timestamp.$gte = from;
+      if (to && !isNaN(to)) where.timestamp.$lte = to;
+    }
+    const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '50', 10) || 50));
+    const [total, rows, allActions] = await Promise.all([
+      AuditLog.countDocuments(where).catch(() => 0),
+      AuditLog.find(where).sort({ timestamp: -1 }).skip((page - 1) * limit).limit(limit).lean().catch(() => []),
+      AuditLog.distinct('action').catch(() => []),
+    ]);
+    const cache = new Map();
+    const out = [];
+    for (const r of rows || []) {
+      let name = cache.get(r.actorId);
+      if (!name) { name = await cadResolveName(r.actorId).catch(() => null); cache.set(r.actorId, name); }
+      out.push({ _id: String(r._id), actorId: r.actorId, actorName: name, action: r.action, targetType: r.targetType, targetId: r.targetId, meta: r.meta || {}, timestamp: r.timestamp });
+    }
+    const actions = [...new Set((allActions || []).map((a) => String(a).split('.')[0]).filter(Boolean))].sort();
+    res.json({ logs: out, total, page, limit, pages: Math.max(1, Math.ceil(total / limit)), actions });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ─── PERSONAL PREFERENCES (Settings page) ───
@@ -8998,8 +9052,98 @@ app.get('/api/status', async (req, res) => {
     const down = (days || []).reduce((a, d) => a + (d.down || 0), 0);
     data.botUptime30d = (up + down) >= 30 ? Math.round((up / (up + down)) * 1000) / 10 : null;
   } catch {}
+  try {
+    const sinceH = new Date(Date.now() - 24 * 3600000);
+    const samples = await StatusSample.find({ at: { $gte: sinceH } }).sort({ at: 1 }).select('at players queue isOnline').lean().catch(() => []);
+    const step = Math.max(1, Math.ceil((samples?.length || 0) / 288));
+    data.playerHistory = (samples || []).filter((_, i) => i % step === 0 || i === samples.length - 1).map((s) => ({ at: s.at, players: s.players || 0, queue: s.queue || 0, online: !!s.isOnline }));
+  } catch { data.playerHistory = []; }
+  try {
+    const since84 = new Date(Date.now() - 84 * 86400000).toISOString().slice(0, 10);
+    const days = await BotUptime.find({ guildId: GUILD_ID, date: { $gte: since84 } }).select('date up down').lean().catch(() => []);
+    data.uptimeHeatmap = (days || []).map((d) => {
+      const t = (d.up || 0) + (d.down || 0);
+      return { date: d.date, pct: t >= 30 ? Math.round((d.up / t) * 1000) / 10 : null };
+    }).sort((a, b) => (a.date < b.date ? -1 : 1));
+  } catch { data.uptimeHeatmap = []; }
+  try {
+    const deps = await BotDeploy.find({ guildId: GUILD_ID }).sort({ startedAt: -1 }).limit(5).select('startedAt commit').lean().catch(() => []);
+    data.recentDeploys = (deps || []).map((d) => ({ at: d.startedAt, commit: d.commit && d.commit !== 'unknown' ? String(d.commit).slice(0, 7) : null }));
+  } catch { data.recentDeploys = []; }
   _statusCache = { at: Date.now(), data };
   res.json(data);
+});
+
+// ─── Public player profile (shareable; RP-public data only) ───
+const _pubPlayerHits = new Map();
+app.get('/api/public/player/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '');
+    if (!/^\d{17,20}$/.test(id)) return res.status(400).json({ error: 'Invalid Discord user ID.' });
+    const ip = req.ip || 'unknown';
+    const now = Date.now();
+    const hits = (_pubPlayerHits.get(ip) || []).filter((t) => now - t < 60000);
+    if (hits.length >= 30) return res.status(429).json({ error: 'Too many lookups — try again in a minute.' });
+    hits.push(now); _pubPlayerHits.set(ip, hits);
+    const characters = await CadCharacter.find({ guildId: GUILD_ID, discordId: id }).select('name division callsign robloxUsername available').lean().catch(() => []);
+    if (!characters.length) return res.status(404).json({ found: false, error: 'No CAD character found for this user.' });
+    const names = characters.map((c) => c.name).filter(Boolean);
+    const nameRx = names.length ? new RegExp(`^(${names.map((n) => escapeRegExp(n)).join('|')})$`, 'i') : null;
+    const ownerKeys = new Set([...names, ...characters.map((c) => c.robloxUsername).filter(Boolean)].map((s) => String(s).toLowerCase()));
+    const [licenses, businesses, sentences, warrantCount, vehiclesAll, user] = await Promise.all([
+      heldLicensesFor(id).catch(() => []),
+      CadBusiness.find({ guildId: GUILD_ID, ownerDiscordId: id, status: 'approved' }).select('businessName type location').sort({ businessName: 1 }).lean().catch(() => []),
+      nameRx ? CadSentence.find({ guildId: GUILD_ID, subjectName: nameRx }).select('subjectName charge durationMin status createdAt').sort({ createdAt: -1 }).limit(10).lean().catch(() => []) : [],
+      nameRx ? CadWarrant.countDocuments({ guildId: GUILD_ID, status: 'active', subjectName: nameRx }).catch(() => 0) : 0,
+      fetchErlcVehicles().catch(() => []),
+      discordRest('GET', `/users/${id}`).catch(() => null),
+    ]);
+    const vehicles = (vehiclesAll || []).filter((v) => v.owner && ownerKeys.has(String(v.owner).toLowerCase())).map((v) => ({ name: v.name, plate: v.plate, colorHex: v.colorHex || null }));
+    res.json({
+      found: true,
+      username: user?.username || await cadResolveName(id).catch(() => null) || id,
+      avatar: user?.avatar ? `https://cdn.discordapp.com/avatars/${id}/${user.avatar}.png?size=128` : null,
+      characters: characters.map((c) => ({ name: c.name, division: c.division, callsign: c.callsign || null, available: !!c.available })),
+      licenses: (licenses || []).map((l) => ({ type: l.type, valid: !!l.valid, expiresAt: l.expiresAt })),
+      vehicles,
+      businesses: (businesses || []).map((b) => ({ name: b.businessName, type: b.type, location: b.location || null })),
+      sentences: (sentences || []).map((s) => ({ subjectName: s.subjectName, charge: s.charge, durationMin: s.durationMin, status: s.status, at: s.createdAt })),
+      activeWarrants: warrantCount || 0,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── CAD quick search (command palette: characters + plates) ───
+app.get('/api/cad/search', requireMember(), async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 60);
+    if (q.length < 2) return res.json({ characters: [], vehicles: [] });
+    const rx = new RegExp(escapeRegExp(q), 'i');
+    const [characters, vehiclesAll] = await Promise.all([
+      CadCharacter.find({ guildId: GUILD_ID, name: rx }).select('name division callsign discordId').sort({ name: 1 }).limit(6).lean().catch(() => []),
+      fetchErlcVehicles().catch(() => []),
+    ]);
+    const key = cadPlateKey(q);
+    const vehicles = key ? (vehiclesAll || []).filter((v) => v.plate && cadPlateKey(v.plate).includes(key)).slice(0, 6) : [];
+    const outVehicles = [];
+    if (vehicles.length) {
+      const owners = [...new Set(vehicles.map((v) => v.owner).filter(Boolean))];
+      const byKey = new Map();
+      if (owners.length) {
+        const ownerRx = new RegExp(`^(${owners.map((o) => escapeRegExp(o)).join('|')})$`, 'i');
+        const rows = await CadCharacter.find({ guildId: GUILD_ID, $or: [{ robloxUsername: ownerRx }, { name: ownerRx }] }).select('name robloxUsername discordId').limit(20).lean().catch(() => []);
+        for (const r of rows || []) { byKey.set(String(r.robloxUsername || '').toLowerCase(), r); byKey.set(String(r.name || '').toLowerCase(), r); }
+      }
+      for (const v of vehicles) {
+        const o = byKey.get(String(v.owner || '').toLowerCase());
+        outVehicles.push({ name: v.name, plate: v.plate, ownerName: v.owner || null, ownerDiscordId: o?.discordId || null, ownerCharacter: o?.name || null });
+      }
+    }
+    res.json({
+      characters: (characters || []).map((c) => ({ name: c.name, division: c.division, callsign: c.callsign || null, discordId: c.discordId })),
+      vehicles: outVehicles,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ─── Public ban-status lookup (rate-limited, minimal disclosure) ───
@@ -10198,4 +10342,18 @@ app.get('/api/management/funnel', requireRole(MGMT_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.listen(PORT, '0.0.0.0', () => console.log(`API running on port ${PORT}`));
+const _httpServer = app.listen(PORT, '0.0.0.0', () => console.log(`API running on port ${PORT}`));
+async function _fp(Model, where) {
+  const [count, latest] = await Promise.all([
+    Model.countDocuments(where).catch(() => null),
+    Model.findOne(where).sort({ updatedAt: -1, createdAt: -1 }).select('updatedAt createdAt').lean().catch(() => null),
+  ]);
+  if (count == null) return null;
+  const ts = latest?.updatedAt || latest?.createdAt;
+  return `${count}:${ts ? new Date(ts).getTime() : 0}`;
+}
+attachRealtime(_httpServer, {
+  cadFingerprint: (div) => _fp(CadCall, { guildId: GUILD_ID, division: div }),
+  ticketFingerprint: () => _fp(Ticket, { guildId: GUILD_ID }),
+  statusFingerprint: async () => { const s = await StatusSample.findOne({}).sort({ at: -1 }).select('at').lean().catch(() => null); return s?.at ? String(new Date(s.at).getTime()) : null; },
+});
