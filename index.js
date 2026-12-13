@@ -360,6 +360,8 @@ const LeaveOfAbsence = mongoose.model('LeaveOfAbsence', new mongoose.Schema({}, 
 const EmbedMenuResponse = mongoose.model('EmbedMenuResponse', new mongoose.Schema({}, { strict: false }));
 const StaffRequest = mongoose.model('StaffRequest', new mongoose.Schema({}, { strict: false }));
 const Verification = mongoose.model('Verification', new mongoose.Schema({}, { strict: false }));
+const AutomationRule = mongoose.model('AutomationRule', new mongoose.Schema({}, { strict: false }));
+const AutomationRun = mongoose.model('AutomationRun', new mongoose.Schema({}, { strict: false }));
 const SessionPanel = mongoose.model('SessionPanel', new mongoose.Schema({}, { strict: false }));
 const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { strict: false }));
 // Staff infractions/promotions use the SAME collections + document shape as
@@ -9012,6 +9014,75 @@ app.delete('/api/admin/verifications/:discordId', requireRole(['administration',
     await writeAudit(req.userId, 'verification.remove', 'verification', discordId, { robloxId: doc.robloxId, roleStripped });
     res.json({ success: true, discordId, robloxId: doc.robloxId, roleStripped });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Automations (Administration → Automations; executed by the bot) ───
+const AUTOMATION_TRIGGERS = ['ticket.created', 'ticket.unclaimed', 'report.created', 'loa.ending', 'watchdog.alert', 'member.verified', 'session.started', 'erlc.playersAbove'];
+const AUTOMATION_ACTIONS = ['message.channel', 'message.dm', 'role.add', 'role.remove'];
+function sanitiseAutomation(body) {
+  const triggerType = AUTOMATION_TRIGGERS.includes(body?.triggerType) ? body.triggerType : null;
+  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
+  const triggerParams = {};
+  const tp = body?.triggerParams || {};
+  if (triggerType === 'ticket.unclaimed') triggerParams.minutes = Math.min(10080, Math.max(1, Math.round(num(tp.minutes, 10))));
+  if (triggerType === 'loa.ending') triggerParams.hours = Math.min(720, Math.max(1, Math.round(num(tp.hours, 24))));
+  if (triggerType === 'erlc.playersAbove') triggerParams.count = Math.min(1000, Math.max(1, Math.round(num(tp.count, 30))));
+  if (triggerType === 'ticket.created' && String(tp.typeKey || '').trim()) triggerParams.typeKey = String(tp.typeKey).trim().slice(0, 40);
+  const actions = (Array.isArray(body?.actions) ? body.actions : []).slice(0, 10).map((a) => {
+    if (!AUTOMATION_ACTIONS.includes(a?.type)) return null;
+    const content = String(a.content || '').slice(0, 1500);
+    if (a.type === 'message.channel') return String(a.channelId || '').trim() ? { type: a.type, channelId: String(a.channelId).trim().slice(0, 32), content } : null;
+    if (a.type === 'message.dm') return { type: a.type, target: a.target === 'explicit' ? 'explicit' : 'actor', userId: a.target === 'explicit' ? String(a.userId || '').trim().slice(0, 32) : null, content };
+    return String(a.roleId || '').trim() ? { type: a.type, roleId: String(a.roleId).trim().slice(0, 32) } : null;
+  }).filter(Boolean);
+  return {
+    name: String(body?.name || 'Untitled rule').trim().slice(0, 80) || 'Untitled rule',
+    enabled: body?.enabled !== false,
+    triggerType,
+    triggerParams,
+    actions,
+    cooldownMinutes: Math.min(1440, Math.max(0, Math.round(num(body?.cooldownMinutes, 0)))),
+  };
+}
+app.get('/api/admin/automations', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const rules = await AutomationRule.find({ guildId: GUILD_ID }).sort({ updatedAt: -1 }).lean();
+    res.json({ rules });
+  } catch (e) { error500(res, 'GET automations', e); }
+});
+app.post('/api/admin/automations', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const v = sanitiseAutomation(req.body);
+    if (!v.triggerType) return res.status(400).json({ error: 'Pick a trigger.' });
+    if (!v.actions.length) return res.status(400).json({ error: 'Add at least one action.' });
+    const rule = await AutomationRule.create({ ...v, guildId: GUILD_ID, createdBy: req.user.discordId });
+    await writeAudit(req, 'automation.create', 'AutomationRule', String(rule._id), { name: v.name, triggerType: v.triggerType });
+    res.json({ rule });
+  } catch (e) { error500(res, 'POST automations', e); }
+});
+app.put('/api/admin/automations/:id', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const v = sanitiseAutomation(req.body);
+    if (!v.triggerType) return res.status(400).json({ error: 'Pick a trigger.' });
+    if (!v.actions.length) return res.status(400).json({ error: 'Add at least one action.' });
+    const rule = await AutomationRule.findOneAndUpdate(
+      { _id: req.params.id, guildId: GUILD_ID },
+      { $set: { ...v, updatedAt: new Date() } },
+      { new: true },
+    ).lean();
+    if (!rule) return res.status(404).json({ error: 'Rule not found.' });
+    await writeAudit(req, 'automation.update', 'AutomationRule', req.params.id, { name: v.name, triggerType: v.triggerType, enabled: v.enabled });
+    res.json({ rule });
+  } catch (e) { error500(res, 'PUT automations/:id', e); }
+});
+app.delete('/api/admin/automations/:id', requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const rule = await AutomationRule.findOneAndDelete({ _id: req.params.id, guildId: GUILD_ID }).lean();
+    if (!rule) return res.status(404).json({ error: 'Rule not found.' });
+    await AutomationRun.deleteMany({ ruleId: req.params.id }).catch(() => null);
+    await writeAudit(req, 'automation.delete', 'AutomationRule', req.params.id, { name: rule.name, triggerType: rule.triggerType });
+    res.json({ success: true });
+  } catch (e) { error500(res, 'DELETE automations/:id', e); }
 });
 
 // ─── Ownership: full data export (Bot Control) ───
