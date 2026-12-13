@@ -617,20 +617,21 @@ app.get('/api/me/role', async (req, res) => {
   const staffFlags = discordStaffTierFlags(memberRoles, discordId);
   const highRankAccess = await userHighRankAccess(discordId, memberRoles).catch(() => false);
   const canAccessTrainings = ['management', 'ownership'].includes(role) || memberRoles.includes(TRAINER_ROLE_ID) || memberRoles.includes(TRAINEE_ROLE_ID);
+  const isTrainer = ['management', 'ownership'].includes(role) || memberRoles.includes(TRAINER_ROLE_ID);
   // Department Administration tab: holders of the Dept Admin Discord role
   // plus CAD management tiers (mirrors cadIsDeptAdmin server-side).
   const isDeptAdmin = ['ownership', 'administration', 'management'].includes(role) || memberRoles.includes(DEPT_ADMIN_ROLE_ID);
   const _wcState = await getWebControlState().catch(() => null);
   const webControl = isServerOwner || isDeveloper || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isDeptAdmin, webControl });
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Community member (in the guild — and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(discordId);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isDeptAdmin, webControl });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isDeptAdmin, webControl });
+  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
 });
 
 // ─── UNIFIED AUDIT LOG (Administration → Audit Log, ownership tier) ───
@@ -8619,6 +8620,13 @@ async function handbookAuth(req, area) {
     return { ok: !!discordStaffTierFlags(roles, payload.sub).canViewDiscordStaff, canEdit };
   }
   if (area === 'administration') return { ok: canEdit, canEdit };
+  // Trainings handbook: Training Team / management only — trainees
+  // (member role + Trainee Discord role) must NOT see it.
+  if (area === 'trainings') {
+    if (canEdit || MGMT_ROLES.includes(role)) return { ok: true, canEdit };
+    const roles = await getMemberRoleIds(payload.sub).catch(() => []);
+    return { ok: roles.includes(TRAINER_ROLE_ID), canEdit };
+  }
   if (!role) return { ok: false };
   if (area === 'staff') return { ok: STAFF_ROLES.includes(role), canEdit };
   if (canEdit || MGMT_ROLES.includes(role)) return { ok: true, canEdit };
