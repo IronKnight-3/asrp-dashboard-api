@@ -4430,6 +4430,9 @@ const CadCharacter = mongoose.model('CadCharacter', new mongoose.Schema({}, { st
 const CadPreference = mongoose.model('CadPreference', new mongoose.Schema({}, { strict: false }));
 const CadCall = mongoose.model('CadCall', new mongoose.Schema({}, { strict: false }));
 const CadVehicle = mongoose.model('CadVehicle', new mongoose.Schema({}, { strict: false }));
+// Voice transcripts + VC chat written by the bot (vcDispatch STT +
+// voice text chat); 30-day TTL lives on the bot-side schema.
+const VcTranscript = mongoose.model('VcTranscript', new mongoose.Schema({}, { strict: false }));
 let _cadStaleSweepRunning = false;
 const CAD_DIVISIONS = ['le', 'fd', 'dot', 'civ'];
 const CAD_DIVISION_LABELS = { le: 'Law Enforcement', fd: 'Fire / EMS', dot: 'DOT', civ: 'Civilian' };
@@ -8123,6 +8126,31 @@ app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
   const alerts = await WatchdogAlert.find({ guildId: GUILD_ID, $or: [{ status: 'pending' }, { status: null }, { status: { $exists: false } }] }).sort({ createdAt: -1 }).limit(25);
   res.json(alerts);
+});
+
+// Searchable VC transcripts (Staff page): spoken CAD-dispatch traffic
+// the bot transcribed while joined to a VC (kind=speech) + voice-
+// channel text chat (kind=voicechat). Staff-gated, 30-day retention.
+app.get('/api/vc-transcripts', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const filter = { guildId: GUILD_ID };
+    const q = String(req.query.q || '').trim();
+    if (q) filter.text = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    if (req.query.userId) filter.userId = String(req.query.userId);
+    if (req.query.channelId) filter.channelId = String(req.query.channelId);
+    if (req.query.kind) filter.kind = req.query.kind === 'voicechat' ? 'voicechat' : 'speech';
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    if (from && !isNaN(from)) filter.createdAt = { ...(filter.createdAt || {}), $gte: from };
+    if (to && !isNaN(to)) filter.createdAt = { ...(filter.createdAt || {}), $lte: to };
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '100', 10) || 100));
+    const skip = Math.max(0, parseInt(req.query.skip || '0', 10) || 0);
+    const [entries, total] = await Promise.all([
+      VcTranscript.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      VcTranscript.countDocuments(filter),
+    ]);
+    res.json({ entries, total });
+  } catch (e) { res.status(500).json({ error: 'Failed to load voice transcripts' }); }
 });
 
 // Watchdog stats for Administration → Overview (last 30 days).
@@ -13483,4 +13511,5 @@ attachRealtime(_httpServer, {
     _fp(MarketplaceAd, { guildId: GUILD_ID }),
     _fp(Partnership, { guildId: GUILD_ID }),
   ]),
+  vcTranscriptsFingerprint: () => _fp(VcTranscript, { guildId: GUILD_ID }),
 });
