@@ -2250,6 +2250,7 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       ['CAD arrests', CadArrest],
       ['CAD BOLOs', CadBolo],
       ['CAD calls', CadCall],
+      ['CAD vehicles', CadVehicle],
       ['CAD call reports', CadCallReport],
       ['CAD bounties', Bounty],
       ['CAD bodycam recordings', CadBodycam],
@@ -4408,6 +4409,7 @@ const CadCharacter = mongoose.model('CadCharacter', new mongoose.Schema({}, { st
 // page reopens where the user left off. PIN is still required each login.
 const CadPreference = mongoose.model('CadPreference', new mongoose.Schema({}, { strict: false }));
 const CadCall = mongoose.model('CadCall', new mongoose.Schema({}, { strict: false }));
+const CadVehicle = mongoose.model('CadVehicle', new mongoose.Schema({}, { strict: false }));
 let _cadStaleSweepRunning = false;
 const CAD_DIVISIONS = ['le', 'fd', 'dot', 'civ'];
 const CAD_DIVISION_LABELS = { le: 'Law Enforcement', fd: 'Fire / EMS', dot: 'DOT', civ: 'Civilian' };
@@ -5155,6 +5157,29 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
       serverUp = !cadServerDownConfirmed();
     } catch {}
     res.json({ calls, isMgmt: mgmt, myDivisions: [...myDivs], serverUp });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/calls/:id/assign-nearest', requireMember(), async (req, res) => {
+  try {
+    const call = await CadCall.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!call) return res.status(404).json({ error: 'Call not found' });
+    if (call.status === 'closed') return res.status(400).json({ error: 'That call is closed.' });
+    const mgmt = await cadIsMgmt(req).catch(() => false);
+    let ch = null;
+    const tok = req.headers['x-cad-token'];
+    if (tok) { try { const p = jwt.verify(tok, process.env.JWT_SECRET); if (p.type === 'cad') ch = await CadCharacter.findOne({ _id: p.cid, guildId: GUILD_ID }).lean(); } catch {} }
+    const heads = await cadHeadsMap().catch(() => ({}));
+    const isHead = heads[call.division] === req.userId || await cadIsDispatcherOf(req, call.division).catch(() => false);
+    const sameDiv = !!ch && ch.division === call.division && !cadIsCivActor(ch);
+    if (!mgmt && !isHead && !sameDiv) return res.status(403).json({ error: 'Only dispatch (management, department head) or same-division units can AI-assign.' });
+    const unit = await cadLeastBusyUnit(call.division, { locationText: call.location, fromChar: ch && !cadIsCivActor(ch) && ch.division === call.division ? ch : null });
+    if (!unit) return res.status(400).json({ error: 'No available in-game unit to assign right now (ER:LC may be offline or empty).' });
+    const by = ch ? `${ch.callsign} \u00b7 ${ch.name}` : 'Management';
+    await CadCall.updateOne({ _id: call._id }, { $set: { assignedCharacterId: String(unit._id), assignedCallsign: unit.callsign, assignedName: unit.name, status: call.status === 'pending' ? 'dispatched' : call.status, updatedAt: new Date() } });
+    await cadTimeline(call._id, by, `AI-assigned ${unit.callsign} \u00b7 ${unit.name} (${cadAssignWhy(unit, call.division)})`).catch(() => null);
+    await writeAudit(req.userId, 'cad.call_assign_nearest', 'cad_call', String(call._id), { unit: unit.callsign });
+    const out = await CadCall.findById(call._id).lean();
+    res.json({ success: true, call: out, assigned: unit.callsign });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.patch('/api/cad/calls/:id', requireMember(), async (req, res) => {
@@ -9022,9 +9047,10 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
     if (plateQ) {
       const key = cadPlateKey(plateQ);
       if (!key) return res.status(400).json({ error: 'Enter a license plate (e.g. ABC-123).' });
+      const registryVehicle = await CadVehicle.findOne({ guildId: GUILD_ID, plateKey: key, status: { $ne: 'sold' } }).lean().catch(() => null);
       const vehicles = await fetchErlcVehicles().catch(() => null);
-      if (!vehicles) return res.status(502).json({ error: 'Could not reach the ER:LC API to look up plates right now.' });
-      const matches = vehicles.filter((v) => { const n = cadPlateKey(v.plate); return n && (n === key || (key.length >= 4 && n.startsWith(key))); }).slice(0, 10);
+      if (!vehicles && !registryVehicle) return res.status(502).json({ error: 'Could not reach the ER:LC API to look up plates right now.' });
+      const matches = (vehicles || []).filter((v) => { const n = cadPlateKey(v.plate); return n && (n === key || (key.length >= 4 && n.startsWith(key))); }).slice(0, 10);
       const owners = [...new Set(matches.map((v) => v.owner).filter(Boolean))];
       let ownerCharacters = [];
       if (owners.length) {
@@ -9059,7 +9085,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
             bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
             bans: [],
             sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt })),
-            arrests: arrests.map((a) => ({ subjectName: a.subjectName, charge: a.charge, minutes: a.minutes || 0, arrestedByName: a.arrestedByName || null, createdAt: a.createdAt })),
+            arrests: arrests.map((a) => ({ subjectName: a.subjectName, charge: a.charge, minutes: a.minutes || 0, arrestedByName: a.arrestedByName || null, mugshotUrl: a.mugshotUrl || null, createdAt: a.createdAt })),
             calls: calls.map((call) => ({ _id: String(call._id), type: call.type, status: call.status, division: call.division, location: call.location, subjectName: call.subjectName || '', createdAt: call.createdAt })),
           })).catch(() => empty) : empty;
           return {
@@ -9072,7 +9098,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
         }));
         ownerCharacters = cadGroupCheckCharacters(ownerCharacters);
       }
-      return res.json({ plateQuery: plateQ, vehicles: matches, ownerCharacters, owners, ownerMatched: ownerCharacters.length > 0, vehiclesTotal: vehicles.length });
+      return res.json({ plateQuery: plateQ, vehicles: matches, ownerCharacters, owners, ownerMatched: ownerCharacters.length > 0, vehiclesTotal: vehicles ? vehicles.length : 0, registryVehicle: registryVehicle || null });
     }
     const rx = new RegExp(escapeRegExp(q), 'i');
     const [characters, bolos, warrants, calls, sentences, arrests] = await Promise.all([
@@ -9109,7 +9135,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       warrants: warrants.map((w) => ({ subjectName: w.subjectName, reason: w.reason, issuedByName: w.issuedByName, createdAt: w.createdAt })),
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
       sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt, releasedAt: s.releasedAt || null })),
-      arrests: arrestRows.map((a) => ({ subjectName: a.subjectName, charge: a.charge, minutes: a.minutes || 0, arrestedByName: a.arrestedByName || null, createdAt: a.createdAt })),
+      arrests: arrestRows.map((a) => ({ subjectName: a.subjectName, charge: a.charge, minutes: a.minutes || 0, arrestedByName: a.arrestedByName || null, mugshotUrl: a.mugshotUrl || null, createdAt: a.createdAt })),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -12135,6 +12161,108 @@ app.post('/api/cad/jail', requireMember(), async (req, res) => {
     res.status(201).json({ success: true, sentence: doc.toObject(), bountiesPaid: paidBounties.length, bountyAmount: paidBounties.reduce((s, b) => s + Number(b.amount || 0), 0), jailQueued, jailTarget, jailSkippedSelf });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// ===== Civilian vehicle registry (plate -> registered owner) =====
+app.get('/api/cad/vehicles/mine', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    if (!ch || !cadIsCivActor(ch)) return res.status(403).json({ error: 'Log in with a civilian character to view your vehicles.' });
+    const vehicles = await CadVehicle.find({ guildId: GUILD_ID, ownerCharacterId: String(ch._id), status: { $ne: 'sold' } }).sort({ createdAt: -1 }).limit(25).lean().catch(() => []);
+    res.json({ vehicles });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/vehicles', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    if (!ch || !cadIsCivActor(ch)) return res.status(403).json({ error: 'Log in with a civilian character to register a vehicle.' });
+    const plateKey = cadPlateKey(req.body?.plate);
+    if (plateKey.length < 2 || plateKey.length > 10) return res.status(400).json({ error: 'Enter a plate like ABC-123 (2-10 characters).' });
+    const dupe = await CadVehicle.findOne({ guildId: GUILD_ID, plateKey, status: { $ne: 'sold' } }).lean().catch(() => null);
+    if (dupe) return res.status(409).json({ error: 'That plate is already registered to another vehicle.' });
+    const mine = await CadVehicle.countDocuments({ guildId: GUILD_ID, ownerCharacterId: String(ch._id), status: { $ne: 'sold' } }).catch(() => 0);
+    if (mine >= 10) return res.status(400).json({ error: 'You already have 10 registered vehicles - sell one first.' });
+    const v = await CadVehicle.create({
+      guildId: GUILD_ID, plate: String(req.body?.plate || '').trim().toUpperCase().slice(0, 16), plateKey,
+      ownerCharacterId: String(ch._id), ownerDiscordId: ch.discordId || req.userId, ownerName: ch.name,
+      robloxUsername: ch.robloxUsername || null,
+      year: String(req.body?.year || '').trim().slice(0, 8), make: String(req.body?.make || '').trim().slice(0, 40),
+      model: String(req.body?.model || '').trim().slice(0, 40), color: String(req.body?.color || '').trim().slice(0, 30),
+      insured: req.body?.insured === true, status: 'registered', createdAt: new Date(), updatedAt: new Date(),
+    });
+    await writeAudit(req.userId, 'cad.vehicle_register', 'cad_vehicle', String(v._id), { plate: v.plate });
+    res.status(201).json({ success: true, vehicle: v.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/vehicles/:id', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    if (!ch || !cadIsCivActor(ch)) return res.status(403).json({ error: 'Log in with your civilian character first.' });
+    const v = await CadVehicle.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!v) return res.status(404).json({ error: 'Vehicle not found.' });
+    if (String(v.ownerCharacterId) !== String(ch._id)) return res.status(403).json({ error: 'That is not your vehicle.' });
+    const upd = { updatedAt: new Date() };
+    if (req.body?.plate !== undefined) {
+      const plateKey = cadPlateKey(req.body.plate);
+      if (plateKey.length < 2 || plateKey.length > 10) return res.status(400).json({ error: 'Enter a plate like ABC-123 (2-10 characters).' });
+      const dupe = await CadVehicle.findOne({ guildId: GUILD_ID, plateKey, status: { $ne: 'sold' }, _id: { $ne: v._id } }).lean().catch(() => null);
+      if (dupe) return res.status(409).json({ error: 'That plate is already registered to another vehicle.' });
+      upd.plate = String(req.body.plate).trim().toUpperCase().slice(0, 16); upd.plateKey = plateKey;
+    }
+    if (req.body?.year !== undefined) upd.year = String(req.body.year).trim().slice(0, 8);
+    if (req.body?.make !== undefined) upd.make = String(req.body.make).trim().slice(0, 40);
+    if (req.body?.model !== undefined) upd.model = String(req.body.model).trim().slice(0, 40);
+    if (req.body?.color !== undefined) upd.color = String(req.body.color).trim().slice(0, 30);
+    if (req.body?.insured !== undefined) upd.insured = req.body.insured === true;
+    await CadVehicle.updateOne({ _id: v._id }, { $set: upd });
+    res.json({ success: true, vehicle: await CadVehicle.findById(v._id).lean() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/vehicles/:id/sell', requireMember(), cadAuth, async (req, res) => {
+  try {
+    const ch = req.cadChar;
+    if (!ch || !cadIsCivActor(ch)) return res.status(403).json({ error: 'Log in with your civilian character first.' });
+    const v = await CadVehicle.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!v) return res.status(404).json({ error: 'Vehicle not found.' });
+    if (String(v.ownerCharacterId) !== String(ch._id)) return res.status(403).json({ error: 'That is not your vehicle.' });
+    if (v.status === 'impounded') return res.status(400).json({ error: 'Impounded vehicles cannot be sold until released.' });
+    await CadVehicle.updateOne({ _id: v._id }, { $set: { status: 'sold', soldAt: new Date(), updatedAt: new Date() } });
+    await writeAudit(req.userId, 'cad.vehicle_sold', 'cad_vehicle', String(v._id), { plate: v.plate });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/vehicles/lookup', requireMember(), async (req, res) => {
+  try {
+    const key = cadPlateKey(req.query.plate);
+    if (!key) return res.status(400).json({ error: 'Enter a plate to look up.' });
+    const mgmt = await cadIsMgmt(req).catch(() => false);
+    if (!mgmt && !(await cadBoardAuthority(req, 'le').catch(() => false))) return res.status(403).json({ error: 'Plate lookups need LE access.' });
+    const vehicle = await CadVehicle.findOne({ guildId: GUILD_ID, plateKey: key, status: { $ne: 'sold' } }).lean().catch(() => null);
+    res.json({ vehicle });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/vehicles/:id/impound', requireMember(), cadAuth, async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le').catch(() => false)) && !(await cadIsMgmt(req).catch(() => false))) return res.status(403).json({ error: 'Only LE can impound vehicles.' });
+    const v = await CadVehicle.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!v) return res.status(404).json({ error: 'Vehicle not found.' });
+    if (v.status === 'sold') return res.status(400).json({ error: 'That vehicle was sold.' });
+    const by = req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : req.userId;
+    await CadVehicle.updateOne({ _id: v._id }, { $set: { status: 'impounded', impoundReason: String(req.body?.reason || 'Impounded via MDT').trim().slice(0, 300), impoundedAt: new Date(), impoundedByName: by, updatedAt: new Date() } });
+    await writeAudit(req.userId, 'cad.vehicle_impound', 'cad_vehicle', String(v._id), { plate: v.plate, reason: String(req.body?.reason || '') });
+    res.json({ success: true, vehicle: await CadVehicle.findById(v._id).lean() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/vehicles/:id/release', requireMember(), cadAuth, async (req, res) => {
+  try {
+    if (!(await cadBoardAuthority(req, 'le').catch(() => false)) && !(await cadIsMgmt(req).catch(() => false))) return res.status(403).json({ error: 'Only LE can release impounded vehicles.' });
+    const v = await CadVehicle.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!v) return res.status(404).json({ error: 'Vehicle not found.' });
+    const by = req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : req.userId;
+    await CadVehicle.updateOne({ _id: v._id }, { $set: { status: 'registered', releasedAt: new Date(), releasedByName: by, updatedAt: new Date() } });
+    await writeAudit(req.userId, 'cad.vehicle_release', 'cad_vehicle', String(v._id), { plate: v.plate });
+    res.json({ success: true, vehicle: await CadVehicle.findById(v._id).lean() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // MDT "Log arrest": records an arrest against the checked subject.
 // With jail minutes > 0 the subject is jailed immediately (same
 // CadSentence flow as POST /api/cad/jail, incl. bounty payout);
@@ -12151,7 +12279,9 @@ app.post('/api/cad/arrest', requireMember(), async (req, res) => {
     const minutes = Math.min(12, Math.max(0, Math.round(Number(req.body?.minutes || 0)) || 0)); // hard cap: max 12 minutes served
     const officerName = req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : null;
     const resolved = await resolveMoneyTargetId({ discordId: req.body?.targetDiscordId, robloxName: subjectName }).catch(() => null);
-    const arrest = await CadArrest.create({ guildId: GUILD_ID, division: 'le', subjectName, robloxUsername: resolved?.robloxName || '', discordId: resolved?.discordId || null, charge, minutes, sentenceId: null, arrestedById: req.userId, arrestedByName: officerName, createdAt: new Date() });
+    const mugResolved = await resolveRobloxUsername(subjectName).catch(() => null);
+    const mugshotUrl = mugResolved?.id ? ((await robloxAvatarUrls([mugResolved.id]).catch(() => null))?.get(String(mugResolved.id)) || null) : null;
+    const arrest = await CadArrest.create({ guildId: GUILD_ID, division: 'le', subjectName, robloxUsername: resolved?.robloxName || '', discordId: resolved?.discordId || null, mugshotUrl, charge, minutes, sentenceId: null, arrestedById: req.userId, arrestedByName: officerName, createdAt: new Date() });
     let sentence = null;
     let paidBounties = [];
     let jailQueued = 0;
@@ -12313,11 +12443,13 @@ app.post('/api/cad/cases', requireMember(), async (req, res) => {
     const rawCharges = Array.isArray(req.body?.charges) ? req.body.charges : String(req.body?.charges || '').split(',');
     const charges = rawCharges.map((ch) => String(ch).trim().slice(0, 120)).filter(Boolean).slice(0, 10);
     const resolved = await resolveDefendant(defendantName, String(req.body?.robloxId || '').trim());
+    const mugResolved = await resolveRobloxUsername(String(req.body?.robloxId || '').trim() || defendantName).catch(() => null);
+    const mugshotUrl = mugResolved?.id ? ((await robloxAvatarUrls([mugResolved.id]).catch(() => null))?.get(String(mugResolved.id)) || null) : null;
     const created = await CourtCase.create({
       guildId: GUILD_ID, division, defendantName,
       defendantRobloxId: String(req.body?.robloxId || '').trim().slice(0, 60) || resolved.robloxUsername || null,
       defendantDiscordId: resolved.discordId || (String(req.body?.defendantDiscordId || '').trim() || null),
-      charges, reason: String(req.body?.reason || '').trim().slice(0, 1000),
+      mugshotUrl, charges, reason: String(req.body?.reason || '').trim().slice(0, 1000),
       warrantId: String(req.body?.warrantId || '').trim() || null,
       createdById: req.userId, createdByName: req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : (await cadResolveName(req.userId).catch(() => null) || req.userId),
       judgeId: null, judgeName: null, lawyerId: null, lawyerName: null,
