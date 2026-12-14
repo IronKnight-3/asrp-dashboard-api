@@ -987,13 +987,11 @@ app.get('/api/staff/quota/me', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const weekStart = botWeekStart();
     const now = new Date();
-    const [config, override] = await Promise.all([
-      getQuotaConfigDoc().catch(() => null),
-      Quota.findOne({ guildId: GUILD_ID, discordId: req.userId }).lean().catch(() => null),
-    ]);
+    const config = await getQuotaConfigDoc().catch(() => null);
     const exempt = (config?.exemptUserIds || []).map(String).includes(String(req.userId));
     const onLoa = await isOnApprovedLOA(req.userId).catch(() => false);
-    const targetMinutes = override?.targetMinutes ?? (config?.weeklyQuotaMs > 0 ? Math.round(config.weeklyQuotaMs / 60000) : 120);
+    // Quota is uniform for all staff - the single global target only.
+    const targetMinutes = config?.weeklyQuotaMs > 0 ? Math.round(config.weeklyQuotaMs / 60000) : 120;
     const shifts = await Shift.find({
       guildId: GUILD_ID, discordId: req.userId, startedAt: { $gte: weekStart },
       status: { $in: ['ended', 'active', 'break'] },
@@ -8014,8 +8012,7 @@ app.get('/api/management/quotas', requireRole(MGMT_ROLES), async (req, res) => {
     if (period === 'weekly') { periodStart.setDate(now.getDate() - now.getDay()); periodStart.setHours(0, 0, 0, 0); }
     else if (period === 'monthly') { periodStart.setDate(1); periodStart.setHours(0, 0, 0, 0); }
     else { periodStart.setHours(0, 0, 0, 0); }
-    const [staff, overrides, config] = await Promise.all([getAllStaffCached().catch(() => []), Quota.find({ guildId: GUILD_ID }).catch(() => []), getQuotaConfigDoc().catch(() => null)]);
-    const byOverride = Object.fromEntries(overrides.map(q => [q.discordId, q]));
+    const [staff, config] = await Promise.all([getAllStaffCached().catch(() => []), getQuotaConfigDoc().catch(() => null)]);
     const configTarget = config?.weeklyQuotaMs > 0 ? Math.round(config.weeklyQuotaMs / 60000) : 120;
     const exempt = new Set((config?.exemptUserIds || []).map(String));
     const ids = staff.map(s => s.discordId);
@@ -8035,7 +8032,7 @@ app.get('/api/management/quotas', requireRole(MGMT_ROLES), async (req, res) => {
     const result = staff.map(s => {
       const r = byId[s.discordId] || { minutes: 0, count: 0, lastShiftAt: null };
       const completed = Math.round(r.minutes);
-      const target = byOverride[s.discordId]?.targetMinutes ?? (period === 'weekly' ? configTarget : 120);
+      const target = period === 'weekly' ? configTarget : 120;
       const percent = target > 0 ? Math.min(100, Math.round((completed / target) * 100)) : 0;
       let flag = 'behind';
       if (exempt.has(s.discordId)) flag = 'exempt';
@@ -8047,18 +8044,10 @@ app.get('/api/management/quotas', requireRole(MGMT_ROLES), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Quota is the same for everyone - per-member targets are not editable.
+// The single global quota is configured in Administration (ownership).
 app.patch('/api/management/quotas/:discordId', requireRole(MGMT_ROLES), async (req, res) => {
-  try {
-    const { targetMinutes } = req.body;
-    if (typeof targetMinutes !== 'number' || targetMinutes < 0) return res.status(400).json({ error: 'targetMinutes required' });
-    const doc = await Quota.findOneAndUpdate(
-      { guildId: GUILD_ID, discordId: req.params.discordId },
-      { $set: { targetMinutes, updatedAt: new Date(), updatedBy: req.userId } },
-      { upsert: true, new: true }
-    );
-    await writeAudit(req.userId, 'quota.update', 'quota', req.params.discordId, { targetMinutes });
-    res.json({ success: true, quota: doc });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  return res.status(403).json({ error: 'Quotas are the same for everyone and cannot be edited per member. The single quota is set in Administration \u2192 Quotas.' });
 });
 
 // ─── AUDIT ───
@@ -8322,7 +8311,7 @@ app.get('/api/me/staff-summary', requireRole(STAFF_ROLES), async (req, res) => {
         { $match: { guildId: GUILD_ID, discordId: meId, status: 'ended', startedAt: { $gte: weekStart } } },
         { $group: { _id: '$discordId', totalMs: { $sum: '$durationMs' }, shifts: { $sum: 1 } } },
       ]).catch(() => []),
-      Quota.findOne({ guildId: GUILD_ID, discordId: meId }).lean().catch(() => null),
+      getQuotaConfigDoc().catch(() => null),
       Shift.findOne({ guildId: GUILD_ID, discordId: meId, status: { $in: ['active', 'break'] } }).sort({ startedAt: -1 }).lean().catch(() => null),
       LeaveOfAbsence.findOne({ guildId: GUILD_ID, discordId: meId, $or: [{ status: 'pending' }, { status: 'approved', endsAt: { $gte: now } }] }).sort({ requestedAt: -1 }).lean().catch(() => null),
       StaffInfraction.countDocuments({ guildId: GUILD_ID, userId: meId, status: 'active' }).catch(() => 0),
@@ -8346,7 +8335,7 @@ app.get('/api/me/staff-summary', requireRole(STAFF_ROLES), async (req, res) => {
       timestamp: r.timestamp || r.createdAt || null,
     })));
     const completedMinutes = agg[0] ? Math.floor((agg[0].totalMs || 0) / 60000) : 0;
-    const targetMinutes = quotaDoc?.targetMinutes ?? 120;
+    const targetMinutes = quotaDoc?.weeklyQuotaMs > 0 ? Math.round(quotaDoc.weeklyQuotaMs / 60000) : 120;
     res.json({
       weekStart,
       completedMinutes, targetMinutes,
