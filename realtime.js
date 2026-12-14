@@ -41,6 +41,10 @@ function topicAllowed(client, topic) {
   // the ping carries no data - clients refetch their normal
   // access-checked REST endpoints. Any signed-in user may subscribe.
   if (topic === 'staff-ops') return true;
+  // Data-list topics (economy, court, loa, ...): same deal - the
+  // ping carries no data, clients refetch their access-checked REST
+  // endpoints, so any signed-in user may subscribe.
+  if (['economy', 'court', 'loa', 'suggestions', 'giveaways', 'trainings', 'appeals', 'leaderboard', 'activity', 'highranks', 'promotions', 'audit', 'marketplace'].includes(topic)) return true;
   if (topic === 'tickets') return STAFF_TIERS.includes(client.role || '');
   return false;
 }
@@ -72,6 +76,19 @@ async function fingerprintWatcher(deps) {
       await check('status', await deps.statusFingerprint().catch(() => null));
       if (deps.infractionFingerprint) await check('infractions', await deps.infractionFingerprint().catch(() => null));
       if (deps.staffOpsFingerprint) await check('staff-ops', await deps.staffOpsFingerprint().catch(() => null));
+      if (deps.economyFingerprint) await check('economy', await deps.economyFingerprint().catch(() => null));
+      if (deps.courtFingerprint) await check('court', await deps.courtFingerprint().catch(() => null));
+      if (deps.loaFingerprint) await check('loa', await deps.loaFingerprint().catch(() => null));
+      if (deps.suggestionsFingerprint) await check('suggestions', await deps.suggestionsFingerprint().catch(() => null));
+      if (deps.giveawaysFingerprint) await check('giveaways', await deps.giveawaysFingerprint().catch(() => null));
+      if (deps.trainingsFingerprint) await check('trainings', await deps.trainingsFingerprint().catch(() => null));
+      if (deps.appealsFingerprint) await check('appeals', await deps.appealsFingerprint().catch(() => null));
+      if (deps.leaderboardFingerprint) await check('leaderboard', await deps.leaderboardFingerprint().catch(() => null));
+      if (deps.activityFingerprint) await check('activity', await deps.activityFingerprint().catch(() => null));
+      if (deps.highranksFingerprint) await check('highranks', await deps.highranksFingerprint().catch(() => null));
+      if (deps.promotionsFingerprint) await check('promotions', await deps.promotionsFingerprint().catch(() => null));
+      if (deps.auditFingerprint) await check('audit', await deps.auditFingerprint().catch(() => null));
+      if (deps.marketplaceFingerprint) await check('marketplace', await deps.marketplaceFingerprint().catch(() => null));
     } catch {}
     await new Promise((r) => setTimeout(r, 3000));
   }

@@ -13337,6 +13337,12 @@ async function _fp(Model, where) {
   const ts = latest?.updatedAt || latest?.createdAt;
   return `${count}:${ts ? new Date(ts).getTime() : 0}`;
 }
+// Join several _fp fingerprints into one topic fingerprint.
+async function _topicFp(promises) {
+  const vals = await Promise.all((promises || []).map((p) => Promise.resolve(p).catch(() => null)));
+  if (vals.every((v) => v == null)) return null;
+  return vals.map((v) => (v == null ? 'x' : String(v))).join('|');
+}
 attachRealtime(_httpServer, {
   cadFingerprint: async (div) => {
     const base = await _fp(CadCall, { guildId: GUILD_ID, division: div }).catch(() => null);
@@ -13397,4 +13403,45 @@ attachRealtime(_httpServer, {
     if (parts.every((p) => p == null)) return null;
     return parts.map((p) => (p == null ? 'x' : String(p))).join('|');
   },
+  // Data-list topics for the remaining dashboard pages: each page
+  // subscribes to the topics matching its lists and refetches its
+  // normal endpoints on ping (see api/realtime.js).
+  economyFingerprint: () => _topicFp([
+    _fp(CivLedger, { guildId: GUILD_ID }),
+    _fp(CadBusiness, { guildId: GUILD_ID }),
+    _fp(LicenseApplication, { guildId: GUILD_ID }),
+    _fp(JobApplication, { guildId: GUILD_ID }),
+    _fp(CadCharacter, { guildId: GUILD_ID }),
+  ]),
+  courtFingerprint: () => _topicFp([
+    _fp(CourtCase, { guildId: GUILD_ID }),
+    _fp(CadWarrant, { guildId: GUILD_ID }),
+  ]),
+  loaFingerprint: () => _fp(LeaveOfAbsence, { guildId: GUILD_ID }),
+  suggestionsFingerprint: () => _fp(Suggestion, { guildId: GUILD_ID }),
+  giveawaysFingerprint: () => _fp(Giveaway, { guildId: GUILD_ID }),
+  trainingsFingerprint: () => _topicFp([
+    _fp(StaffTraining, { guildId: GUILD_ID }),
+    _fp(QuizAttempt, { guildId: GUILD_ID }),
+  ]),
+  appealsFingerprint: () => _fp(Appeal, {}),
+  leaderboardFingerprint: () => _topicFp([
+    _fp(Shift, { guildId: GUILD_ID }),
+    _fp(StaffFeedback, {}),
+    _fp(CadCall, { guildId: GUILD_ID }),
+  ]),
+  activityFingerprint: () => _topicFp([
+    _fp(Shift, { guildId: GUILD_ID }),
+    _fp(CadDutySpan, { guildId: GUILD_ID }),
+  ]),
+  highranksFingerprint: () => _topicFp([
+    _fp(ApplicationSubmission, { guildId: GUILD_ID }),
+    _fp(StaffFeedback, {}),
+  ]),
+  promotionsFingerprint: () => _fp(Promotion, { guildId: GUILD_ID }),
+  auditFingerprint: () => _fp(AuditLog, { guildId: GUILD_ID }),
+  marketplaceFingerprint: () => _topicFp([
+    _fp(MarketplaceAd, { guildId: GUILD_ID }),
+    _fp(Partnership, { guildId: GUILD_ID }),
+  ]),
 });
