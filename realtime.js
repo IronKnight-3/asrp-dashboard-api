@@ -60,7 +60,12 @@ function broadcast(topic, payload) {
 
 async function fingerprintWatcher(deps) {
   const last = new Map();
-  const check = async (topic, fp) => {
+  // Each fingerprint gets a 10s budget: one hanging query must never
+  // stall the whole watcher loop (which silently killed every
+  // topic's pings, staff-ops included, until the next restart).
+  const check = async (topic, fpInput) => {
+    let fp = null;
+    try { fp = await Promise.race([Promise.resolve(fpInput).catch(() => null), new Promise((r) => setTimeout(() => r(null), 10000))]); } catch { return; }
     if (fp == null) return;
     if (last.has(topic) && last.get(topic) !== fp) broadcast(topic, {});
     last.set(topic, fp);
@@ -70,25 +75,25 @@ async function fingerprintWatcher(deps) {
       const now = Date.now();
       for (const [t, v] of tickets) if (v.exp < now) tickets.delete(t);
       for (const div of ['le', 'fd', 'dot', 'civ']) {
-        await check(`cad:${div}`, await deps.cadFingerprint(div).catch(() => null));
+        await check(`cad:${div}`, deps.cadFingerprint(div));
       }
-      await check('tickets', await deps.ticketFingerprint().catch(() => null));
-      await check('status', await deps.statusFingerprint().catch(() => null));
-      if (deps.infractionFingerprint) await check('infractions', await deps.infractionFingerprint().catch(() => null));
-      if (deps.staffOpsFingerprint) await check('staff-ops', await deps.staffOpsFingerprint().catch(() => null));
-      if (deps.economyFingerprint) await check('economy', await deps.economyFingerprint().catch(() => null));
-      if (deps.courtFingerprint) await check('court', await deps.courtFingerprint().catch(() => null));
-      if (deps.loaFingerprint) await check('loa', await deps.loaFingerprint().catch(() => null));
-      if (deps.suggestionsFingerprint) await check('suggestions', await deps.suggestionsFingerprint().catch(() => null));
-      if (deps.giveawaysFingerprint) await check('giveaways', await deps.giveawaysFingerprint().catch(() => null));
-      if (deps.trainingsFingerprint) await check('trainings', await deps.trainingsFingerprint().catch(() => null));
-      if (deps.appealsFingerprint) await check('appeals', await deps.appealsFingerprint().catch(() => null));
-      if (deps.leaderboardFingerprint) await check('leaderboard', await deps.leaderboardFingerprint().catch(() => null));
-      if (deps.activityFingerprint) await check('activity', await deps.activityFingerprint().catch(() => null));
-      if (deps.highranksFingerprint) await check('highranks', await deps.highranksFingerprint().catch(() => null));
-      if (deps.promotionsFingerprint) await check('promotions', await deps.promotionsFingerprint().catch(() => null));
-      if (deps.auditFingerprint) await check('audit', await deps.auditFingerprint().catch(() => null));
-      if (deps.marketplaceFingerprint) await check('marketplace', await deps.marketplaceFingerprint().catch(() => null));
+      await check('tickets', deps.ticketFingerprint());
+      await check('status', deps.statusFingerprint());
+      if (deps.infractionFingerprint) await check('infractions', deps.infractionFingerprint());
+      if (deps.staffOpsFingerprint) await check('staff-ops', deps.staffOpsFingerprint());
+      if (deps.economyFingerprint) await check('economy', deps.economyFingerprint());
+      if (deps.courtFingerprint) await check('court', deps.courtFingerprint());
+      if (deps.loaFingerprint) await check('loa', deps.loaFingerprint());
+      if (deps.suggestionsFingerprint) await check('suggestions', deps.suggestionsFingerprint());
+      if (deps.giveawaysFingerprint) await check('giveaways', deps.giveawaysFingerprint());
+      if (deps.trainingsFingerprint) await check('trainings', deps.trainingsFingerprint());
+      if (deps.appealsFingerprint) await check('appeals', deps.appealsFingerprint());
+      if (deps.leaderboardFingerprint) await check('leaderboard', deps.leaderboardFingerprint());
+      if (deps.activityFingerprint) await check('activity', deps.activityFingerprint());
+      if (deps.highranksFingerprint) await check('highranks', deps.highranksFingerprint());
+      if (deps.promotionsFingerprint) await check('promotions', deps.promotionsFingerprint());
+      if (deps.auditFingerprint) await check('audit', deps.auditFingerprint());
+      if (deps.marketplaceFingerprint) await check('marketplace', deps.marketplaceFingerprint());
     } catch {}
     await new Promise((r) => setTimeout(r, 3000));
   }

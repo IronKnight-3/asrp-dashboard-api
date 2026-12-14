@@ -8121,7 +8121,7 @@ app.post('/api/staff/request', requireRole(STAFF_ROLES), async (req, res) => {
 
 // ─── WATCHDOG ───
 app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
-  const alerts = await WatchdogAlert.find({ status: 'pending' }).sort({ createdAt: -1 }).limit(25);
+  const alerts = await WatchdogAlert.find({ guildId: GUILD_ID, $or: [{ status: 'pending' }, { status: null }, { status: { $exists: false } }] }).sort({ createdAt: -1 }).limit(25);
   res.json(alerts);
 });
 
