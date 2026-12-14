@@ -148,7 +148,7 @@ const ROLES = {
   ON_DUTY: '1459609014873620795',
   ON_BREAK: '1459609014873620794',
   STAFF_ELIGIBLE: '1459609014865236034',
-  SESSION_NOTIF: '1459609014827487417',
+  SESSION_NOTIF: process.env.SESSION_NOTIFICATION_ROLE_ID || '1459609014827487417',
 };
 const JOIN_URL = 'https://www.roblox.com/games/start?placeId=2534724415&launchData=%7B%22psCode%22%3A%22WxBCy%22%7D';
 
@@ -1626,11 +1626,10 @@ app.post('/api/management/session-vote', requireRole(MGMT_ROLES), async (req, re
   try {
     const requiredVotes = Math.min(500, Math.max(1, Math.round(Number(req.body?.requiredVotes) || 0)));
     if (!requiredVotes) return res.status(400).json({ error: 'Enter how many votes are required (1-500).' });
-    // The vote embed itself is preset in the bot's sessionManagement
-    // module - the only dashboard config here is the required vote
-    // count and which role(s) get pinged.
-    const roleIds = [...new Set(String(req.body?.notificationRoleId || '').split(/[^0-9]+/).filter(Boolean).map((s) => s.slice(0, 20)))].slice(0, 10);
-    const pingRoles = roleIds.length ? roleIds : (ROLES.SESSION_NOTIF ? [ROLES.SESSION_NOTIF] : []);
+    // The vote embed AND ping role are presets (bot .env
+    // SESSION_NOTIFICATION_ROLE_ID, mirrored in ROLES.SESSION_NOTIF) -
+    // the only dashboard config here is the required vote count.
+    const pingRoles = ROLES.SESSION_NOTIF ? [ROLES.SESSION_NOTIF] : [];
     const pingRole = pingRoles[0] || '';
     const existing = await SessionVote.findOne({ guildId: GUILD_ID, active: true }).lean().catch(() => null);
     if (existing) return res.status(409).json({ error: 'There is already an active session vote.' });
