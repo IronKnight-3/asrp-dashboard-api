@@ -1456,7 +1456,7 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
     });
     await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(doc)] });
     if (type === 'warning') {
-      await sendInGamePm(robloxUsername, `You have been warned. Reason: ${reason}. Case ID: ${doc.punishmentId}.`);
+      await sendInGamePm(robloxUsername, `Staff notice: a warning was logged for your account. Reason: ${reason}. Please review the server rules.`);
     }
     res.json({ success: true, doc });
   } catch (err) {
@@ -8176,7 +8176,7 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
         loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'active', timestamp: new Date(),
       });
       await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(warnDoc)] }).catch(() => null);
-      await sendInGamePm(warnUsername, `You have been warned. Reason: Watchdog - ${alert.alertType || 'alert'}. Case ID: ${warnDoc.punishmentId}.`).catch(() => null);
+      await sendInGamePm(warnUsername, `Staff notice: a warning was logged for your account. Reason: Watchdog - ${alert.alertType || 'alert'}. Please review the server rules.`).catch(() => null);
     }
     if (action === 'kick' || action === 'ban') {
       const ok = await sendErlcCommand(`:${action} ${alert.targetUsername}`);
@@ -8449,7 +8449,7 @@ async function executeReportPunishment(req, report, type, reason) {
     const reviewMsg = await sendChannelMessage(CH.BOLO_LOG, { components: [C.boloApprovalContainer(doc, ROLES.BOLO_APPROVER)] }).catch(() => null);
     if (reviewMsg?.id) await ErlcPunishment.updateOne({ _id: doc._id }, { $set: { boloReviewChannelId: CH.BOLO_LOG, boloReviewMessageId: reviewMsg.id } }).catch(() => null);
   }
-  if (type === 'warning') await sendInGamePm(robloxUsername, `You have been warned. Reason: ${reason}. Case ID: ${doc.punishmentId}.`).catch(() => null);
+  if (type === 'warning') await sendInGamePm(robloxUsername, `Staff notice: a warning was logged for your account. Reason: ${reason}. Please review the server rules.`).catch(() => null);
   return doc;
 }
 app.get('/api/staff/player-reports', requireRole(STAFF_ROLES), async (req, res) => {
