@@ -373,6 +373,7 @@ const Verification = mongoose.model('Verification', new mongoose.Schema({}, { st
 const AutomationRule = mongoose.model('AutomationRule', new mongoose.Schema({}, { strict: false }));
 const AutomationRun = mongoose.model('AutomationRun', new mongoose.Schema({}, { strict: false }));
 const SessionPanel = mongoose.model('SessionPanel', new mongoose.Schema({}, { strict: false }));
+const SessionVote = mongoose.model('SessionVote', new mongoose.Schema({}, { strict: false }));
 const WatchdogAlert = mongoose.model('WatchdogAlert', new mongoose.Schema({}, { strict: false }));
 // Staff infractions/promotions use the SAME collections + document shape as
 // the Discord bot (models/StaffInfraction.js, models/Promotion.js there) so
@@ -1611,6 +1612,60 @@ function withinActiveWindow(hour, start, end) {
   return end > start ? (hour >= start && hour < end) : (hour >= start || hour < end);
 }
 
+// ─── SESSION VOTE (dashboard-created; the bot handles the button
+// presses from the SessionVote Mongo collection, so votes work the
+// same however they were created and survive bot restarts) ───
+const SESSION_VOTE_DEFAULT_TITLE = '## Session Vote';
+const SESSION_VOTE_DEFAULT_BODY = '<@&[notification_role_id]> @here\n\n> Please cast your vote below for the upcoming session. We require **[required_votes] votes** to start a session and if you vote, you are committing to join. Failure to participate after voting will result in moderation.';
+function renderSessionVoteTemplate(tpl, values) {
+  let out = String(tpl || '');
+  for (const [k, v] of Object.entries(values || {})) out = out.replaceAll(`[${k}]`, String(v ?? ''));
+  return out;
+}
+app.post('/api/management/session-vote', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const requiredVotes = Math.min(500, Math.max(1, Math.round(Number(req.body?.requiredVotes) || 0)));
+    if (!requiredVotes) return res.status(400).json({ error: 'Enter how many votes are required (1-500).' });
+    const title = String(req.body?.title || '').trim().slice(0, 200);
+    const body = String(req.body?.body || '').trim().slice(0, 1800);
+    const pingRole = (String(req.body?.notificationRoleId || '').trim().replace(/\D/g, '').slice(0, 20) || ROLES.SESSION_NOTIF || '');
+    const existing = await SessionVote.findOne({ guildId: GUILD_ID, active: true }).lean().catch(() => null);
+    if (existing) return res.status(409).json({ error: 'There is already an active session vote.' });
+    const sessionId = require('crypto').randomBytes(6).toString('hex');
+    const bodyText = renderSessionVoteTemplate(body || SESSION_VOTE_DEFAULT_BODY, { notification_role_id: pingRole, required_votes: requiredVotes });
+    const titleText = title || SESSION_VOTE_DEFAULT_TITLE;
+    const actionRow = C.actionRow(
+      C.button({ customId: `session:vote:${sessionId}`, label: `0/${requiredVotes}`, style: C.BTN_STYLE.SECONDARY, emoji: { id: '1515840437091303557', name: 'plane' } }),
+      C.button({ customId: `session:view-voters:${sessionId}`, label: 'View Voters', style: C.BTN_STYLE.SECONDARY, emoji: { id: '1509563971190001764', name: 'members' } }),
+    );
+    const banner = await sessionBannerContainer(FOOTER_BANNER_URL, 'Arkansas-footer.png', [C.text(titleText), C.text(bodyText), sepComp(1), actionRow]).catch(() => null);
+    const payload = banner ? { components: banner.components, files: banner.files } : { components: [C.container(C.text(titleText), C.text(bodyText), sepComp(1), actionRow)] };
+    const sent = await sendChannelMessage(CH.SESSION, { ...payload, mentionRoles: pingRole ? [pingRole] : [] }).catch(() => null);
+    if (!sent?.id) return res.status(502).json({ error: 'Failed to post the session vote in Discord - check the bot can post in the sessions channel.' });
+    const doc = await SessionVote.create({
+      guildId: GUILD_ID, sessionId, channelId: CH.SESSION, messageId: sent.id,
+      requiredVotes, voters: [], active: true,
+      title, body, notificationRoleId: pingRole,
+      createdById: req.userId, createdByUsername: req.username || '',
+    }).catch(() => null);
+    if (!doc) return res.status(500).json({ error: 'Vote posted but could not be saved - close it and try again.' });
+    await writeAudit(req.userId, 'session.vote_create', 'session_vote', sessionId, { requiredVotes }).catch(() => null);
+    res.json({ success: true, vote: { sessionId, requiredVotes, voters: [], active: true, createdAt: doc.createdAt } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/management/session-vote/:sessionId/close', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const doc = await SessionVote.findOne({ guildId: GUILD_ID, sessionId: req.params.sessionId, active: true }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'No active session vote with that ID.' });
+    await SessionVote.updateOne({ _id: doc._id }, { $set: { active: false } }).catch(() => null);
+    if (doc.channelId && doc.messageId) {
+      await fetch(`https://discord.com/api/v10/channels/${doc.channelId}/messages/${doc.messageId}`, { method: 'DELETE', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } }).catch(() => null);
+    }
+    await writeAudit(req.userId, 'session.vote_close', 'session_vote', doc.sessionId, { voters: (doc.voters || []).length }).catch(() => null);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get('/api/management/session-insights', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const fourteenDaysAgo = new Date(Date.now() - 14 * 864e5);
@@ -1618,11 +1673,11 @@ app.get('/api/management/session-insights', requireRole(MGMT_ROLES), async (req,
       fetchErlcStatus().catch((e) => ({ isOnline: false, error: e.message })),
       SessionPanel.findOne({ guildId: GUILD_ID }).lean().catch(() => null),
       BotSessionStore.findOne({ _id: `panel:${GUILD_ID}` }).lean().catch(() => null),
-      BotSessionStore.findOne({ guildId: GUILD_ID, type: 'vote', active: true }).lean().catch(() => null),
+      SessionVote.findOne({ guildId: GUILD_ID, active: true }).sort({ createdAt: -1 }).lean().catch(() => null),
       UserPreference.find({ timezone: { $ne: null } }).lean().catch(() => []),
       Shift.find({ guildId: GUILD_ID, startedAt: { $gte: fourteenDaysAgo } }).lean().catch(() => []),
       Shift.countDocuments({ guildId: GUILD_ID, status: { $in: ['active', 'break'] } }).catch(() => 0),
-      BotSessionStore.countDocuments({ guildId: GUILD_ID, type: 'vote', createdAt: { $gte: Date.now() - 30 * 864e5 } }).catch(() => 0),
+      SessionVote.countDocuments({ guildId: GUILD_ID, createdAt: { $gte: new Date(Date.now() - 30 * 864e5) } }).catch(() => 0),
     ]);
 
     // ── Timezone availability: for each UTC hour today, how many staff are
@@ -1685,7 +1740,7 @@ app.get('/api/management/session-insights', requireRole(MGMT_ROLES), async (req,
       erlc,
       panel: panel ? { statusOverride: panel.statusOverride || null, updatedAt: panel.updatedAt || null } : null,
       botPanel: botPanel ? { statusOverride: botPanel.statusOverride ?? null, channelId: botPanel.channelId || null, updatedAt: botPanel.updatedAt ? new Date(botPanel.updatedAt) : null } : null,
-      activeVote: activeVote ? { voters: activeVote.voters || [], requiredVotes: activeVote.requiredVotes || null, createdAt: activeVote.createdAt || null } : null,
+      activeVote: activeVote ? { voters: activeVote.voters || [], requiredVotes: activeVote.requiredVotes || null, createdAt: activeVote.createdAt || null, sessionId: activeVote.sessionId || null, title: activeVote.title || null, messageId: activeVote.messageId || null } : null,
       recentBotVotes: recentVoteCount,
       shiftActivity: { byDay: [...byDayMap.values()], last7DaysMinutes: last7Minutes, last7DaysShifts: last7Shifts, onDutyNow },
       timezone: { total: staffRows.length, staffCount, memberCount: staffRows.length - staffCount, hourlyCounts, bestWindow, byTimezone, staff: staffRows },
@@ -2086,6 +2141,7 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       ['Lockdowns', dynModel('Lockdown')],
       ['Embed menu responses', EmbedMenuResponse],
       ['Session panels', SessionPanel],
+      ['Session votes', SessionVote],
       ['User preferences', UserPreference],
       ['Quota records', Quota],
       ['Bot deploys', BotDeploy],
