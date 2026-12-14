@@ -1588,6 +1588,24 @@ app.get('/api/erlc/player-punishments', requireRole(STAFF_ROLES), async (req, re
   } catch (err) { console.error('[player-punishments]', err.message); res.status(500).json({ error: err.message }); }
 });
 
+// Recent path trail for a player (last N minutes of per-minute map
+// samples) - drawn on the staff live-location map.
+app.get('/api/erlc/player-trail', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const username = String(req.query.username || '').trim();
+    const minutes = Math.min(60, Math.max(1, Math.round(Number(req.query.minutes) || 10)));
+    if (!username) return res.status(400).json({ error: 'username required', points: [] });
+    const since = new Date(Date.now() - minutes * 60000);
+    const rows = await MapSample.find({ guildId: GUILD_ID, at: { $gte: since } }).sort({ at: 1 }).limit(300).lean().catch(() => []);
+    const points = [];
+    for (const s of rows || []) {
+      const p = (s.points || []).find((x) => String(x.n || '').toLowerCase() === username.toLowerCase());
+      if (p && !(Number(p.x) === 0 && Number(p.z) === 0)) points.push({ x: Number(p.x), z: Number(p.z), at: s.at });
+    }
+    res.json({ points, username });
+  } catch (err) { console.error('[player-trail]', err.message); res.status(500).json({ error: err.message, points: [] }); }
+});
+
 // Session announcements sent from the web mirror the bot's session
 // containers (modules-packages/sessionManagement.js): top banner
 // (startup / shutdown / boost) + footer banner, delivered as file
