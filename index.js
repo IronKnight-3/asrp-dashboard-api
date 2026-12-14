@@ -13374,4 +13374,27 @@ attachRealtime(_httpServer, {
     if (parts.slice(0, 4).every((p) => p == null)) return null;
     return parts.map((p) => (p == null ? '0:0' : String(p))).join('|');
   },
+  // Staff page ops sections in one topic: watchdog alerts, pending
+  // BOLOs (ErlcPunishment type=bolo), player reports, the punishment
+  // log (Recent Logs) and the live player list (MapSample cadence).
+  // Any create/status change in these invalidates the staff page
+  // sections within one watcher tick (~3s).
+  staffOpsFingerprint: async () => {
+    const latestTs = async (Model, where, field) => {
+      const d = await Model.findOne(where).sort({ [field]: -1 }).select(field).lean().catch(() => null);
+      return d?.[field] ? new Date(d[field]).getTime() : 0;
+    };
+    const parts = await Promise.all([
+      _fp(WatchdogAlert, {}).catch(() => null),
+      WatchdogAlert.countDocuments({ status: 'pending' }).catch(() => null),
+      _fp(ErlcPunishment, { guildId: GUILD_ID, type: 'bolo', status: 'pending' }).catch(() => null),
+      _fp(ErlcPunishment, { guildId: GUILD_ID }).catch(() => null),
+      latestTs(ErlcPunishment, { guildId: GUILD_ID }, 'timestamp').catch(() => 0),
+      _fp(PlayerReport, { guildId: GUILD_ID }).catch(() => null),
+      PlayerReport.countDocuments({ guildId: GUILD_ID, status: 'pending' }).catch(() => null),
+      latestTs(MapSample, { guildId: GUILD_ID }, 'at').catch(() => 0),
+    ]);
+    if (parts.every((p) => p == null)) return null;
+    return parts.map((p) => (p == null ? 'x' : String(p))).join('|');
+  },
 });

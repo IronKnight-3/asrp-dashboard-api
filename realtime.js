@@ -37,6 +37,10 @@ function topicAllowed(client, topic) {
   // their normal access-checked REST endpoints. Any signed-in user may
   // subscribe (Discord Staff roster members often hold no staff tier).
   if (topic === 'infractions') return true;
+  // Staff ops sections (watchdog, BOLOs, reports, logs, players):
+  // the ping carries no data - clients refetch their normal
+  // access-checked REST endpoints. Any signed-in user may subscribe.
+  if (topic === 'staff-ops') return true;
   if (topic === 'tickets') return STAFF_TIERS.includes(client.role || '');
   return false;
 }
@@ -67,6 +71,7 @@ async function fingerprintWatcher(deps) {
       await check('tickets', await deps.ticketFingerprint().catch(() => null));
       await check('status', await deps.statusFingerprint().catch(() => null));
       if (deps.infractionFingerprint) await check('infractions', await deps.infractionFingerprint().catch(() => null));
+      if (deps.staffOpsFingerprint) await check('staff-ops', await deps.staffOpsFingerprint().catch(() => null));
     } catch {}
     await new Promise((r) => setTimeout(r, 3000));
   }
