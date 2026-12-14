@@ -365,6 +365,9 @@ const cadPlateKey = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '
 
 // ─── MODELS ───
 const ErlcPunishment = mongoose.model('ErlcPunishment', new mongoose.Schema({}, { strict: false }));
+// Staff-only free-text notes tied to a Roblox player (alt flags,
+// behaviour watch items) - shown in the punishment view/dossier.
+const StaffPlayerNote = mongoose.model('StaffPlayerNote', new mongoose.Schema({}, { strict: false }));
 const Shift = mongoose.model('Shift', new mongoose.Schema({}, { strict: false }));
 const LeaveOfAbsence = mongoose.model('LeaveOfAbsence', new mongoose.Schema({}, { strict: false }));
 const EmbedMenuResponse = mongoose.model('EmbedMenuResponse', new mongoose.Schema({}, { strict: false }));
@@ -1432,6 +1435,10 @@ app.delete('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res)
 app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const { targetUsername, action, reason } = req.body;
+    // Optional evidence screenshots (data URLs or links), same storage
+    // pattern as staff-infraction evidence - never required.
+    const evUrls = (Array.isArray(req.body?.evidenceUrls) ? req.body.evidenceUrls.filter((u) => typeof u === 'string' && u.trim()) : []).slice(0, 3);
+    if (evUrls.reduce((a, u) => a + u.length, 0) > 12 * 1024 * 1024) return res.status(400).json({ error: 'Evidence images are too large (12MB total max). Use smaller screenshots.' });
     const type = action === 'warn' ? 'warning' : action;
     if (type === 'ban' && !BAN_ROLES.includes(req.userRole)) {
       return res.status(403).json({ error: 'Only Administration+ can log bans' });
@@ -1447,6 +1454,7 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
     const doc = await ErlcPunishment.create({
       punishmentId: genPunishmentId(type), guildId: GUILD_ID, type, robloxUsername, robloxId, reason,
       loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'active', timestamp: new Date(),
+      evidenceUrls: evUrls, evidenceRef: evUrls[0] || null,
     });
     await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(doc)] });
     if (type === 'warning') {
@@ -1604,6 +1612,78 @@ app.get('/api/erlc/player-trail', requireRole(STAFF_ROLES), async (req, res) => 
     }
     res.json({ points, username });
   } catch (err) { console.error('[player-trail]', err.message); res.status(500).json({ error: err.message, points: [] }); }
+});
+
+// Staff notes + merged dossier timeline for a Roblox player.
+app.get('/api/erlc/player-notes', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const username = String(req.query.username || '').trim();
+    const robloxId = String(req.query.robloxId || '').trim();
+    if (!username && !robloxId) return res.status(400).json({ error: 'username or robloxId required', notes: [] });
+    const conds = [];
+    if (robloxId) conds.push({ robloxId });
+    if (username) conds.push({ robloxUsername: new RegExp(`^${escapeRegExp(username)}$`, 'i') });
+    const notes = await StaffPlayerNote.find({ guildId: GUILD_ID, $or: conds }).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ notes });
+  } catch (err) { console.error('[player-notes]', err.message); res.status(500).json({ error: err.message, notes: [] }); }
+});
+app.post('/api/erlc/player-notes', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const username = String(req.body?.username || '').trim().slice(0, 64);
+    const robloxId = String(req.body?.robloxId || '').trim().slice(0, 32);
+    const note = String(req.body?.note || '').trim().slice(0, 1000);
+    if (!username && !robloxId) return res.status(400).json({ error: 'username or robloxId required' });
+    if (!note) return res.status(400).json({ error: 'Note text is required.' });
+    const authorName = await discordUsername(String(req.userId)).catch(() => null);
+    const doc = await StaffPlayerNote.create({
+      guildId: GUILD_ID, robloxUsername: username || null, robloxId: robloxId || null,
+      authorId: String(req.userId), authorName: authorName || null, note, createdAt: new Date(),
+    });
+    res.json({ success: true, note: doc });
+  } catch (err) { console.error('[player-notes create]', err.message); res.status(500).json({ error: err.message }); }
+});
+app.delete('/api/erlc/player-notes/:id', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const doc = await StaffPlayerNote.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Note not found.' });
+    if (String(doc.authorId) !== String(req.userId) && !MGMT_ROLES.includes(req.userRole)) return res.status(403).json({ error: 'Only the note author or Management can delete notes.' });
+    await StaffPlayerNote.deleteOne({ _id: doc._id });
+    res.json({ success: true });
+  } catch (err) { console.error('[player-notes delete]', err.message); res.status(500).json({ error: err.message }); }
+});
+app.get('/api/erlc/player-timeline', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const username = String(req.query.username || '').trim();
+    const robloxId = String(req.query.robloxId || '').trim();
+    if (!username && !robloxId) return res.status(400).json({ error: 'username or robloxId required', events: [] });
+    const exactRx = username ? new RegExp(`^${escapeRegExp(username)}$`, 'i') : null;
+    const punConds = [];
+    if (robloxId) punConds.push({ robloxId });
+    if (exactRx) punConds.push({ robloxUsername: exactRx });
+    const wdConds = [];
+    if (robloxId) wdConds.push({ targetRobloxId: robloxId });
+    if (exactRx) wdConds.push({ targetUsername: exactRx });
+    const arrestConds = [];
+    if (exactRx) arrestConds.push({ subjectName: exactRx }, { robloxUsername: exactRx });
+    const courtConds = [];
+    if (robloxId) courtConds.push({ defendantRobloxId: robloxId });
+    if (exactRx) courtConds.push({ defendantName: exactRx });
+    const [puns, wds, arrests, courts] = await Promise.all([
+      punConds.length ? ErlcPunishment.find({ guildId: GUILD_ID, $or: punConds }).select('type reason status timestamp loggedByUsername punishmentId').sort({ timestamp: -1 }).limit(50).lean().catch(() => []) : [],
+      wdConds.length ? WatchdogAlert.find({ guildId: GUILD_ID, $or: wdConds }).select('alertType aiReason suggestedPunishment status createdAt').sort({ createdAt: -1 }).limit(50).lean().catch(() => []) : [],
+      arrestConds.length ? CadArrest.find({ guildId: GUILD_ID, $or: arrestConds }).select('subjectName charge minutes arrestedByName createdAt').sort({ createdAt: -1 }).limit(50).lean().catch(() => []) : [],
+      courtConds.length ? CourtCase.find({ guildId: GUILD_ID, $or: courtConds }).select('caseNumber defendantName charges status verdict hearingAt createdAt').sort({ createdAt: -1 }).limit(50).lean().catch(() => []) : [],
+    ]);
+    const events = [];
+    for (const p of puns || []) events.push({ kind: 'punishment', at: p.timestamp, title: `${String(p.type || 'warning').toUpperCase()}${p.punishmentId ? ` · ${p.punishmentId}` : ''}${p.status === 'voided' ? ' (voided)' : ''}`, detail: p.reason || '', meta: p.loggedByUsername ? `Logged by ${p.loggedByUsername}` : '' });
+    for (const w of wds || []) events.push({ kind: 'watchdog', at: w.createdAt, title: w.alertType || 'Watchdog alert', detail: w.aiReason || '', meta: `${w.status || 'pending'}${w.suggestedPunishment ? ` · suggested ${w.suggestedPunishment}` : ''}` });
+    for (const a of arrests || []) events.push({ kind: 'arrest', at: a.createdAt, title: `Arrest - ${a.charge || 'No charge listed'}`, detail: `${Number(a.minutes) || 0} min sentence`, meta: a.arrestedByName ? `By ${a.arrestedByName}` : '' });
+    for (const c of courts || []) events.push({ kind: 'court', at: c.createdAt, title: `Court case ${c.caseNumber || ''} - ${c.status || ''}`.trim(), detail: [c.charges, c.verdict ? `Verdict: ${c.verdict}` : ''].filter(Boolean).join(' · '), meta: c.hearingAt ? `Hearing ${new Date(c.hearingAt).toLocaleString()}` : '' });
+    events.sort((x, y) => new Date(y.at) - new Date(x.at));
+    const counts = {};
+    for (const e of events) counts[e.kind] = (counts[e.kind] || 0) + 1;
+    res.json({ events: events.slice(0, 100), counts });
+  } catch (err) { console.error('[player-timeline]', err.message); res.status(500).json({ error: err.message, events: [] }); }
 });
 
 // Session announcements sent from the web mirror the bot's session
