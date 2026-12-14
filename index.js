@@ -1626,26 +1626,29 @@ app.post('/api/management/session-vote', requireRole(MGMT_ROLES), async (req, re
   try {
     const requiredVotes = Math.min(500, Math.max(1, Math.round(Number(req.body?.requiredVotes) || 0)));
     if (!requiredVotes) return res.status(400).json({ error: 'Enter how many votes are required (1-500).' });
-    const title = String(req.body?.title || '').trim().slice(0, 200);
-    const body = String(req.body?.body || '').trim().slice(0, 1800);
-    const pingRole = (String(req.body?.notificationRoleId || '').trim().replace(/\D/g, '').slice(0, 20) || ROLES.SESSION_NOTIF || '');
+    // The vote embed itself is preset in the bot's sessionManagement
+    // module - the only dashboard config here is the required vote
+    // count and which role(s) get pinged.
+    const roleIds = [...new Set(String(req.body?.notificationRoleId || '').split(/[^0-9]+/).filter(Boolean).map((s) => s.slice(0, 20)))].slice(0, 10);
+    const pingRoles = roleIds.length ? roleIds : (ROLES.SESSION_NOTIF ? [ROLES.SESSION_NOTIF] : []);
+    const pingRole = pingRoles[0] || '';
     const existing = await SessionVote.findOne({ guildId: GUILD_ID, active: true }).lean().catch(() => null);
     if (existing) return res.status(409).json({ error: 'There is already an active session vote.' });
     const sessionId = require('crypto').randomBytes(6).toString('hex');
-    const bodyText = renderSessionVoteTemplate(body || SESSION_VOTE_DEFAULT_BODY, { notification_role_id: pingRole, required_votes: requiredVotes });
-    const titleText = title || SESSION_VOTE_DEFAULT_TITLE;
+    const bodyText = renderSessionVoteTemplate(SESSION_VOTE_DEFAULT_BODY, { notification_role_id: pingRole, required_votes: requiredVotes });
+    const titleText = SESSION_VOTE_DEFAULT_TITLE;
     const actionRow = C.actionRow(
       C.button({ customId: `session:vote:${sessionId}`, label: `0/${requiredVotes}`, style: C.BTN_STYLE.SECONDARY, emoji: { id: '1515840437091303557', name: 'plane' } }),
       C.button({ customId: `session:view-voters:${sessionId}`, label: 'View Voters', style: C.BTN_STYLE.SECONDARY, emoji: { id: '1509563971190001764', name: 'members' } }),
     );
     const banner = await sessionBannerContainer(FOOTER_BANNER_URL, 'Arkansas-footer.png', [C.text(titleText), C.text(bodyText), sepComp(1), actionRow]).catch(() => null);
     const payload = banner ? { components: banner.components, files: banner.files } : { components: [C.container(C.text(titleText), C.text(bodyText), sepComp(1), actionRow)] };
-    const sent = await sendChannelMessage(CH.SESSION, { ...payload, mentionRoles: pingRole ? [pingRole] : [] }).catch(() => null);
+    const sent = await sendChannelMessage(CH.SESSION, { ...payload, mentionRoles: pingRoles }).catch(() => null);
     if (!sent?.id) return res.status(502).json({ error: 'Failed to post the session vote in Discord - check the bot can post in the sessions channel.' });
     const doc = await SessionVote.create({
       guildId: GUILD_ID, sessionId, channelId: CH.SESSION, messageId: sent.id,
       requiredVotes, voters: [], active: true,
-      title, body, notificationRoleId: pingRole,
+      title: '', body: '', notificationRoleId: pingRole, notificationRoleIds: pingRoles,
       createdById: req.userId, createdByUsername: req.username || '',
     }).catch(() => null);
     if (!doc) return res.status(500).json({ error: 'Vote posted but could not be saved - close it and try again.' });
