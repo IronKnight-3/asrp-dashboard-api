@@ -1535,6 +1535,59 @@ app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
   }
 });
 
+// Anyone player search (in-game or not) + punishment history for
+// the staff Players panel. Search matches live players first, then
+// linked Verifications and punishment-log usernames.
+app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) return res.json({ results: [] });
+    const rx = new RegExp(escapeRegExp(q), 'i');
+    const byKey = new Map();
+    const add = (r) => {
+      const key = String(r.robloxId || r.username || '').trim().toLowerCase();
+      if (!key || !r.username) return;
+      const prev = byKey.get(key);
+      byKey.set(key, { ...(prev || {}), ...r, inGame: !!(prev?.inGame || r.inGame), punishmentCount: Math.max(prev?.punishmentCount || 0, r.punishmentCount || 0) });
+    };
+    const s = await fetchErlcStatus().catch(() => null);
+    if (s?.playerList) {
+      const enriched = await enrichPlayerIds(s.playerList).catch(() => s.playerList);
+      for (const p of enriched) {
+        const name = p.username || p.player || p.name || '';
+        if (name && rx.test(name)) add({ username: name, robloxId: p.robloxId || p.id || null, inGame: true, team: p.team || null });
+      }
+    }
+    const [vers, punNames] = await Promise.all([
+      Verification.find({ guildId: GUILD_ID, robloxUsername: rx }).select('robloxUsername robloxId').limit(15).lean().catch(() => []),
+      ErlcPunishment.aggregate([
+        { $match: { guildId: GUILD_ID, robloxUsername: rx } },
+        { $group: { _id: { u: '$robloxUsername', id: '$robloxId' }, count: { $sum: 1 } } },
+        { $limit: 15 },
+      ]).catch(() => []),
+    ]);
+    for (const v of vers) add({ username: v.robloxUsername, robloxId: v.robloxId || null, inGame: false });
+    for (const g of punNames) add({ username: g._id.u, robloxId: g._id.id || null, inGame: false, punishmentCount: g.count });
+    let results = [...byKey.values()].slice(0, 20);
+    results = await withAvatarUrls(results).catch(() => results);
+    res.json({ results: results.map((r) => ({ username: r.username, robloxId: r.robloxId || null, inGame: !!r.inGame, team: r.team || null, punishmentCount: r.punishmentCount || 0, avatarUrl: r.avatarUrl || null })) });
+  } catch (err) { console.error('[player-search]', err.message); res.status(500).json({ error: err.message, results: [] }); }
+});
+app.get('/api/erlc/player-punishments', requireRole(STAFF_ROLES), async (req, res) => {
+  try {
+    const username = String(req.query.username || '').trim();
+    const robloxId = String(req.query.robloxId || '').trim();
+    if (!username && !robloxId) return res.status(400).json({ error: 'username or robloxId required' });
+    const conds = [];
+    if (robloxId) conds.push({ robloxId });
+    if (username) conds.push({ robloxUsername: new RegExp(`^${escapeRegExp(username)}$`, 'i') });
+    const punishments = await ErlcPunishment.find({ guildId: GUILD_ID, $or: conds }).sort({ timestamp: -1 }).limit(100).lean();
+    const counts = {};
+    for (const p of punishments) { const t = p.type || 'warning'; counts[t] = (counts[t] || 0) + 1; }
+    res.json({ punishments, total: punishments.length, counts, username: punishments[0]?.robloxUsername || username, robloxId: punishments[0]?.robloxId || robloxId || null });
+  } catch (err) { console.error('[player-punishments]', err.message); res.status(500).json({ error: err.message }); }
+});
+
 // Session announcements sent from the web mirror the bot's session
 // containers (modules-packages/sessionManagement.js): top banner
 // (startup / shutdown / boost) + footer banner, delivered as file
