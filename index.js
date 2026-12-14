@@ -2238,6 +2238,7 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       ['LOA records', LeaveOfAbsence],
       ['Watchdog alerts', WatchdogAlert],
       ['Dossier notes', StaffNote],
+      ['Staff player notes', StaffPlayerNote],
       ['CAD duty spans', CadDutySpan],
       ['CAD characters', CadCharacter],
       ['CAD money ledger', CivLedger],
@@ -2312,8 +2313,11 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       ['Discord Staff case counters', DsInfractionCounter],
     ];
     const counts = {};
+    // Some bot-created docs omit guildId (single-guild bot schemas like
+    // StaffFeedback) - match those too or they survive the wipe.
+    const wipeFilter = { $or: [{ guildId: GUILD_ID }, { guildId: { $exists: false } }] };
     for (const [label, Model] of targets) {
-      const r = await Model.deleteMany({ guildId: GUILD_ID }).catch(() => null);
+      const r = await Model.deleteMany(wipeFilter).catch(() => null);
       counts[label] = r?.deletedCount ?? 0;
     }
     await writeAudit(req.userId, 'admin.wipe_everything', 'guild', GUILD_ID, counts).catch(() => null);
