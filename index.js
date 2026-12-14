@@ -3215,6 +3215,25 @@ async function requireDiscordStaff(req, res, next) {
     return res.status(401).json({ error: 'Invalid token' });
   }
 }
+// VC transcripts live on the Discord Staff page, so the search endpoint
+// accepts staff tiers OR Discord Staff viewers (canViewDiscordStaff).
+async function requireVcTranscriptsAccess(req, res, next) {
+  const jwt = require('jsonwebtoken');
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Not authenticated' });
+  try {
+    const payload = jwt.verify(header.slice(7), process.env.JWT_SECRET);
+    if (payload.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
+    req.userId = payload.sub;
+    req.userRole = payload.role;
+    req.role = payload.role;
+    req.memberRoles = await getMemberRoleIds(payload.sub);
+    if (STAFF_ROLES.includes(payload.role || '') || discordStaffTierFlags(req.memberRoles, req.userId).canViewDiscordStaff) return next();
+    return res.status(403).json({ error: 'Staff or Discord Staff access required' });
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
 function sitePageUrl(path) {
   const origin = process.env.FRONTEND_ORIGIN || '';
   return /^https?:\/\//.test(origin) ? `${origin.replace(/\/+$/, '')}${path}` : null;
@@ -8131,7 +8150,7 @@ app.get('/api/watchdog', requireRole(STAFF_ROLES), async (req, res) => {
 // Searchable VC transcripts (Staff page): spoken CAD-dispatch traffic
 // the bot transcribed while joined to a VC (kind=speech) + voice-
 // channel text chat (kind=voicechat). Staff-gated, 30-day retention.
-app.get('/api/vc-transcripts', requireRole(STAFF_ROLES), async (req, res) => {
+app.get('/api/vc-transcripts', requireVcTranscriptsAccess, async (req, res) => {
   try {
     const filter = { guildId: GUILD_ID };
     const q = String(req.query.q || '').trim();
