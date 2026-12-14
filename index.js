@@ -2404,6 +2404,24 @@ app.get('/api/admin/discord/status', requireRole(['ownership']), async (req, res
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Watchdog alerts channel (GuildConfig channels.watchdogChannelId):
+// the bot reads it first when posting watchdog alerts; null = env /
+// bot default / a channel named like "watchdog".
+app.get('/api/admin/discord/watchdog-channel', requireRole(['ownership']), async (req, res) => {
+  try {
+    const doc = await GuildConfig.findOne({ guildId: GUILD_ID }).select('channels.watchdogChannelId').lean().catch(() => null);
+    res.json({ channelId: doc?.channels?.watchdogChannelId || null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/admin/discord/watchdog-channel', requireRole(['ownership']), async (req, res) => {
+  try {
+    const channelId = String(req.body?.channelId || '').trim() || null;
+    if (channelId && !/^\d{17,20}$/.test(channelId)) return res.status(400).json({ error: 'Invalid channel ID.' });
+    await GuildConfig.findOneAndUpdate({ guildId: GUILD_ID }, { $set: { 'channels.watchdogChannelId': channelId } }, { upsert: true });
+    await writeAudit(req.userId, 'discord.watchdog_channel', 'guild_config', GUILD_ID, { channelId });
+    res.json({ success: true, channelId });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.post('/api/admin/discord/lockdown', requireRole(['ownership']), async (req, res) => {
   try {
     const action = req.body?.action;
