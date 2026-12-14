@@ -15,7 +15,7 @@ function headers() {
 let _lastDiscordError = null;
 function getLastDiscordError() { return _lastDiscordError; }
 
-async function sendChannelMessage(channelId, { components, content = '', mentionRoles = [], mentionUsers = [], files = [] }) {
+async function sendChannelMessage(channelId, { components, content = '', mentionRoles = [], mentionUsers = [], files = [], mentionEveryone = false }) {
   // Components V2 forbids legacy fields (content/embeds) - Discord 50035.
   // Any plain content becomes a top-level TextDisplay above the components
   // (role/user pings in it still work via allowed_mentions).
@@ -24,7 +24,11 @@ async function sendChannelMessage(channelId, { components, content = '', mention
   const body = {
     components: comps,
     flags: FLAGS_COMPONENTS_V2,
-    allowed_mentions: { roles: mentionRoles, users: mentionUsers },
+    // Once allowed_mentions is sent at all, Discord only pings the
+    // mention types listed in `parse` (plus ids in roles/users). Without
+    // parse:['everyone'] an @here in the text silently does not ping -
+    // that is what killed session-vote @here pings. Opt in explicitly.
+    allowed_mentions: { ...(mentionEveryone ? { parse: ['everyone'] } : {}), roles: mentionRoles, users: mentionUsers },
   };
   // With files (banner uploads), Discord needs multipart/form-data:
   // payload_json + files[i] parts, and media items reference them as

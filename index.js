@@ -1709,7 +1709,7 @@ app.post('/api/admin/session/start', requireRole(MGMT_ROLES), async (req, res) =
   await sendChannelMessage(CH.SESSION, {
     content: `<@&${ROLES.SESSION_NOTIF}> @here\n\nA server start-up has been initiated! Please ensure you have read and understood our regulations prior to joining.\n\n**Game Information**\n> **Server Name**: Arkansas State Roleplay\n> **Server Owner**: Mxvrstan1\n> **Join Code**: WxBCy`,
     components: _b.components, files: _b.files,
-    mentionRoles: [ROLES.SESSION_NOTIF],
+    mentionRoles: [ROLES.SESSION_NOTIF], mentionEveryone: true,
   });
   res.json({ success: true });
 });
@@ -1737,7 +1737,7 @@ app.post('/api/admin/session/boost', requireRole(MGMT_ROLES), async (req, res) =
   await sendChannelMessage(CH.SESSION, {
     content: `<@&${ROLES.SESSION_NOTIF}> @here\n\nThe in-game server count is currently **low**. Join up to skip the queue!`,
     components: _b.components, files: _b.files,
-    mentionRoles: [ROLES.SESSION_NOTIF],
+    mentionRoles: [ROLES.SESSION_NOTIF], mentionEveryone: true,
   });
   res.json({ success: true });
 });
@@ -1791,7 +1791,7 @@ app.post('/api/management/session-vote', requireRole(MGMT_ROLES), async (req, re
     );
     const banner = await sessionBannerContainer(FOOTER_BANNER_URL, 'Arkansas-footer.png', [C.text(titleText), C.text(bodyText), sepComp(1), actionRow]).catch(() => null);
     const payload = banner ? { components: banner.components, files: banner.files } : { components: [C.container(C.text(titleText), C.text(bodyText), sepComp(1), actionRow)] };
-    const sent = await sendChannelMessage(CH.SESSION, { ...payload, mentionRoles: pingRoles }).catch(() => null);
+    const sent = await sendChannelMessage(CH.SESSION, { ...payload, mentionRoles: pingRoles, mentionEveryone: true }).catch(() => null);
     if (!sent?.id) return res.status(502).json({ error: 'Failed to post the session vote in Discord - check the bot can post in the sessions channel.' });
     const doc = await SessionVote.create({
       guildId: GUILD_ID, sessionId, channelId: CH.SESSION, messageId: sent.id,
