@@ -7125,11 +7125,12 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
   return { ticketId: String(ticket._id), channelId: channel.id };
 }
 
-// Evidence upload: the file is posted to the channel its purpose
-// belongs to (infraction -> infraction logs, appeal -> appeals log,
-// report -> user reports) and the returned Discord CDN URL is stored
-// on the record. User-report / appeal evidence must NEVER land in
-// the infraction log channel just because that's where hosting happens.
+// Evidence upload: the file is posted only to obtain a stable Discord
+// CDN URL, and the hosting post is deleted immediately afterwards for
+// EVERY purpose - evidence is only ever shown inside the owning card
+// (infraction entry, player report card, appeal submission), never as
+// a standalone message. Report evidence is hosted in the player-report
+// log channel (the same channel the report card posts to).
 // Body is JSON { name, mime, dataBase64 } (express.json limit raised above).
 // Dashboard members (session JWT) or signed-in appellants (appeals JWT -
 // same signing key, sub = Discord ID) may upload evidence files.
@@ -7149,7 +7150,7 @@ app.post('/api/evidence/upload', requireMemberOrAppealsJwt, rateLimit('evidence'
     if (!buf.length) return res.status(400).json({ error: 'Empty file.' });
     if (buf.length > 25 * 1024 * 1024) return res.status(400).json({ error: 'File is too large (max 25MB).' });
     const purpose = ['report', 'appeal'].includes(req.body?.purpose) ? req.body.purpose : 'infraction';
-    const targetChannelId = purpose === 'report' ? USER_REPORTS_CHANNEL_ID : purpose === 'appeal' ? APPEAL_LOG_CHANNEL_ID : CH.INFRACTION_LOG;
+    const targetChannelId = purpose === 'report' ? REPORT_LOG_CHANNEL_ID_API : purpose === 'appeal' ? APPEAL_LOG_CHANNEL_ID : CH.INFRACTION_LOG;
     const fd = new FormData();
     fd.append('payload_json', JSON.stringify({ content: `Evidence upload by <@${req.userId}>`, allowed_mentions: { parse: [] } }));
     fd.append('files[0]', new Blob([buf], { type: mime }), name);
@@ -7158,13 +7159,11 @@ app.post('/api/evidence/upload', requireMemberOrAppealsJwt, rateLimit('evidence'
     const msg = await r.json().catch(() => null);
     const att = msg?.attachments?.[0];
     if (!att?.url) return res.status(502).json({ error: 'Discord did not return the uploaded file.' });
-    // Infraction evidence is posted to the infraction log channel only
-    // to obtain a stable CDN URL for the infraction entry itself \u2014 the
-    // standalone "Evidence upload by\u2026" hosting post must not remain
-    // visible in the log (only the actual infraction entry should show
-    // the evidence). Delete the hosting message right after capturing
-    // the URL; the file stays on Discord's CDN.
-    if (purpose === 'infraction' && msg?.id) {
+    // The hosting post is only a vehicle for a stable CDN URL - delete
+    // it for EVERY purpose so evidence appears ONLY inside its owning
+    // card/embed (infraction entry, player report card, appeal
+    // submission). The signed CDN URL keeps working after deletion.
+    if (msg?.id) {
       await fetch(`${DISCORD_API}/channels/${targetChannelId}/messages/${msg.id}`, { method: 'DELETE', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } }).catch(() => null);
     }
     await writeAudit(req.userId, 'evidence.upload', 'evidence', String(att.id), { name, mime, size: buf.length, purpose });
@@ -13346,6 +13345,28 @@ app.get('/api/management/funnel', requireRole(MGMT_ROLES), async (req, res) => {
 app.use((req, res) => res.status(404).json({ error: 'Not found.' }));
 
 const _httpServer = app.listen(PORT, '0.0.0.0', () => console.log(`API running on port ${PORT}`));
+// Cleanup sweep (runs each boot, deliberately narrow): delete any
+// leftover standalone "Evidence upload by..." hosting posts from the
+// evidence channels - evidence must only ever appear inside its
+// owning card/embed. Only this bot's own messages matching the exact
+// hosting prefix are touched (newest 100 messages per channel).
+(async () => {
+  try {
+    const botId = await botDiscordId().catch(() => null);
+    if (!botId) return;
+    const channels = [...new Set([REPORT_LOG_CHANNEL_ID_API, USER_REPORTS_CHANNEL_ID, APPEAL_LOG_CHANNEL_ID, CH.INFRACTION_LOG].filter(Boolean))];
+    for (const chId of channels) {
+      const msgs = await discordRest('GET', `/channels/${chId}/messages?limit=100`).catch(() => null);
+      if (!Array.isArray(msgs)) continue;
+      for (const m of msgs) {
+        if (m?.author?.id === botId && String(m.content || '').startsWith('Evidence upload by')) {
+          await discordRest('DELETE', `/channels/${chId}/messages/${m.id}`).catch(() => null);
+        }
+      }
+    }
+    console.log('[Evidence] hosting-post sweep complete.');
+  } catch (e) { console.error('[Evidence] hosting-post sweep failed:', e.message); }
+})();
 async function _fp(Model, where) {
   const [count, latest] = await Promise.all([
     Model.countDocuments(where).catch(() => null),
