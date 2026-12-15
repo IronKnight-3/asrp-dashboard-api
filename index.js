@@ -2206,6 +2206,8 @@ app.put('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
 // marketplace/metrics/sticky config, automation rules, handbook
 // content) and member verification links. The audit log itself is
 // wiped too; the wipe is then audit-logged as the first new entry.
+// The bot build/version counter is also reset (botBuildSeq -> 0), so
+// the next bot restart starts again at version 1.1.1.
 // Same owner password as emergency
 // unlock / Web Developers - SHA-256 hash compare, never plaintext.
 app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), requirePhysicalOwner, async (req, res) => {
@@ -2320,6 +2322,11 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       const r = await Model.deleteMany(wipeFilter).catch(() => null);
       counts[label] = r?.deletedCount ?? 0;
     }
+    // Reset the bot build/version counter too: BotControl itself is
+    // kept (core settings), but botBuildSeq goes back to 0 so the next
+    // bot restart starts the three-part version again at 1.1.1.
+    await BotControl.updateOne({ guildId: GUILD_ID }, { $set: { botBuildSeq: 0, botVersion: '1.1.1' } }, { upsert: true }).catch(() => null);
+    counts['Bot version counter reset'] = 1;
     await writeAudit(req.userId, 'admin.wipe_everything', 'guild', GUILD_ID, counts).catch(() => null);
     res.json({ success: true, counts });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -7203,6 +7210,11 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
     if (!/^\d{17,20}$/.test(String(staffId || ''))) return res.status(400).json({ error: 'Select a staff member first.' });
     if (!INFRACTION_TYPES[type]) return res.status(400).json({ error: 'Invalid infraction type.' });
     if (!String(reason || '').trim()) return res.status(400).json({ error: 'A reason is required.' });
+    // Proof is mandatory for every web-panel infraction (Management and
+    // High Ranks forms): at least one uploaded screenshot/clip (hosted
+    // https CDN link) or one pasted http(s) proof link.
+    const proofUrls = (Array.isArray(evidenceUrls) ? evidenceUrls.map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u)) : []).slice(0, 5);
+    if (!proofUrls.length) return res.status(400).json({ error: 'Evidence (proof) is required - upload at least one screenshot/clip or paste a proof link.' });
 
     let durationMs = null;
     let endsAt = null;
@@ -7254,7 +7266,7 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       if (existing) return res.status(400).json({ error: `They already have an active termination (Case #${existing.caseNumber}).` });
       if (!MGMT_ROLES.includes(req.userRole)) {
         const cleanReason = String(reason).trim().slice(0, 2000);
-        const firstEvidence = (Array.isArray(evidenceUrls) ? evidenceUrls.find((u) => typeof u === 'string' && u.trim()) : '') || '';
+        const firstEvidence = proofUrls[0] || '';
         const approval = await InfractionApproval.create({
           guildId: GUILD_ID, targetId: String(staffId), issuerId: req.userId, reason: cleanReason, blacklist: blacklisted,
           evidence: { url: firstEvidence || null, name: null, contentType: null },
@@ -7303,8 +7315,8 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
       oldRankName: demotionInfo ? demotionInfo.oldEntry.name : null,
       newRankId: demotionInfo ? demotionInfo.newEntry.id : null,
       newRankName: demotionInfo ? demotionInfo.newEntry.name : null,
-      evidenceUrls: Array.isArray(evidenceUrls) ? evidenceUrls.filter(u => typeof u === 'string' && u.trim()).slice(0, 5) : [],
-      evidenceRef: (Array.isArray(evidenceUrls) && evidenceUrls.find(u => typeof u === 'string' && u.trim())) || null,
+      evidenceUrls: proofUrls,
+      evidenceRef: proofUrls[0] || null,
       source: 'dashboard',
       timestamp: now,
       createdAt: now,
