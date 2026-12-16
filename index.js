@@ -7967,10 +7967,7 @@ function promotionContainer(doc, banners, opts = {}) {
 
 app.get('/api/management/rank-roles', requireRole(MGMT_ROLES), async (req, res) => {
   try {
-    const all = await fetchGuildRoles();
-    const rankIds = new Set(INFRACTION_RANK_LADDER.map(r => r.id));
-    const filtered = all.filter(r => rankIds.has(r.id));
-    res.json(filtered.length ? filtered : all);
+    res.json(INFRACTION_RANK_LADDER);
     return;
   } catch (e) { res.status(500).json({ error: e.message }); }
 );
