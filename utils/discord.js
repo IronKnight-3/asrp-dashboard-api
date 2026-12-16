@@ -53,7 +53,7 @@ async function sendChannelMessage(channelId, { components, content = '', mention
     console.error(`[Discord] sendChannelMessage ${channelId} failed (${res.status}):`, err);
     return null;
   }
-  return res.json();
+  try { return await res.json(); } catch (e) { return { id: null }; }
 }
 
 // Edit an existing message. Do NOT pass flags - the message already carries
