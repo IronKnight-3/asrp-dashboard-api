@@ -7970,7 +7970,7 @@ app.get('/api/management/rank-roles', requireRole(MGMT_ROLES), async (req, res) 
     res.json(INFRACTION_RANK_LADDER);
     return;
   } catch (e) { res.status(500).json({ error: e.message }); }
-);
+});
 
 app.get('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res) => {
   try {
@@ -13590,9 +13590,9 @@ attachRealtime(_httpServer, {
   ]),
   promotionsFingerprint: () => _fp(Promotion, { guildId: GUILD_ID }),
   auditFingerprint: () => _fp(AuditLog, { guildId: GUILD_ID }),
-  marketplaceFingerprint: () => _topicFp([
-    _fp(MarketplaceAd, { guildId: GUILD_ID }),
+  marketplaceFingerprint: () => _fp(MarketplaceAd, { guildId: GUILD_ID }),
+  partnershipsFingerprint: () => _topicFp([
     _fp(Partnership, { guildId: GUILD_ID }),
+    _fp(Partnership, { guildId: null }),
   ]),
-  vcTranscriptsFingerprint: () => _fp(VcTranscript, { guildId: GUILD_ID }),
 });

@@ -44,7 +44,7 @@ function topicAllowed(client, topic) {
   // Data-list topics (economy, court, loa, ...): same deal - the
   // ping carries no data, clients refetch their access-checked REST
   // endpoints, so any signed-in user may subscribe.
-  if (['economy', 'court', 'loa', 'suggestions', 'giveaways', 'trainings', 'appeals', 'leaderboard', 'activity', 'highranks', 'promotions', 'audit', 'marketplace', 'vc-transcripts'].includes(topic)) return true;
+  if (['economy', 'court', 'loa', 'suggestions', 'giveaways', 'trainings', 'appeals', 'leaderboard', 'activity', 'highranks', 'promotions', 'audit', 'marketplace', 'partnerships', 'vc-transcripts'].includes(topic)) return true;
   if (topic === 'tickets') return STAFF_TIERS.includes(client.role || '');
   return false;
 }
@@ -94,6 +94,7 @@ async function fingerprintWatcher(deps) {
       if (deps.promotionsFingerprint) await check('promotions', deps.promotionsFingerprint());
       if (deps.auditFingerprint) await check('audit', deps.auditFingerprint());
       if (deps.marketplaceFingerprint) await check('marketplace', deps.marketplaceFingerprint());
+      if (deps.partnershipsFingerprint) await check('partnerships', deps.partnershipsFingerprint());
       if (deps.vcTranscriptsFingerprint) await check('vc-transcripts', deps.vcTranscriptsFingerprint());
     } catch {}
     await new Promise((r) => setTimeout(r, 3000));
