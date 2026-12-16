@@ -6465,6 +6465,8 @@ app.get('/api/management/staff', requireRole(STAFF_ROLES), requireMgmtOrHighRank
         avatar: m.user.avatar,
         role,
         joinedAt: m.joined_at,
+        premium: (Array.isArray(m.roles) && m.roles.includes("1459609014840328386")) || false,
+        booster: !!m.premiumSinceTimestamp,
       });
     }
     staff.sort((a, b) => a.username.localeCompare(b.username));
@@ -7971,9 +7973,32 @@ app.get('/api/management/rank-roles', requireRole(MGMT_ROLES), async (req, res) 
 app.get('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res) => {
   try {
     const rows = await Promotion.find({ guildId: GUILD_ID }).sort({ timestamp: -1 }).limit(50).lean();
-    const list = staffCache.data;
+    let list = staffCache.data;
+    if (!Array.isArray(list)) {
+      // Warm the staff cache on demand so names resolve even on a cold cache.
+      const all = [];
+      let after = '0';
+      for (let i = 0; i < 10; i++) {
+        const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/members?limit=1000&after=${after}`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } });
+        if (!r.ok) break;
+        const batch = await r.json();
+        if (!Array.isArray(batch) || !batch.length) break;
+        all.push(...batch);
+        if (batch.length < 1000) break;
+        after = batch[batch.length - 1].user.id;
+      }
+      const staff = [];
+      for (const m of all) {
+        if (m.user.bot) continue;
+        const role = getRoleFromMember(m);
+        if (!role) continue;
+        staff.push({ discordId: m.user.id, username: m.user.global_name || m.user.username, role, premium: Array.isArray(m.roles) && m.roles.includes('1459609014840328386'), booster: !!m.premiumSinceTimestamp });
+      }
+      staffCache = { data: staff, fetchedAt: Date.now() };
+      list = staff;
+    }
     const byId = Array.isArray(list) ? new Map(list.map(s => [s.discordId, s.username])) : null;
-    res.json(byId ? rows.map(r => ({ ...r, staffName: byId.get(r.discordId) || null })) : rows);
+    res.json(byId ? rows.map(r => ({ ...r, staffName: byId.get(r.discordId) || null, promotedByName: byId.get(r.promotedById) || null })) : rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -8055,6 +8080,31 @@ app.post('/api/management/promotions', requireRole(MGMT_ROLES), async (req, res)
 
     await writeAudit(req.userId, 'promotion.create', 'infraction', doc._id.toString(), { discordId: doc.discordId, from: doc.oldRankName, to: doc.newRankName });
     res.status(201).json({ success: true, promotion: doc, announced, dmDelivered, deliveryErrors });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/management/promotions/:id/void', requireRole(MGMT_ROLES), async (req, res) => {
+  try {
+    const { reason } = req.body || {};
+    const promo = await Promotion.findOne({ _id: req.params.id, guildId: GUILD_ID });
+    if (!promo) return res.status(404).json({ error: 'Promotion not found.' });
+    // Role revert: remove new rank, restore old rank (if any).
+    if (promo.newRankId) await removeRole(String(promo.discordId), promo.newRankId, 'Promotion voided via Dashboard').catch(() => {});
+    if (promo.oldRankId) await addRole(String(promo.discordId), promo.oldRankId, 'Promotion voided via Dashboard').catch(() => {});
+    // Delete the original announcement message if we have it.
+    const PROMO_CHANNEL = '1459609024805732368';
+    try {
+      if (promo.announcementMessageId) {
+        const ch = await fetch(`${DISCORD_API}/channels/${PROMO_CHANNEL}/messages/${promo.announcementMessageId}`, { method: 'DELETE', headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } }).catch(() => null);
+      }
+    } catch (e) {}
+    // Post void notice.
+    try {
+      await sendChannelMessage(PROMO_CHANNEL, { content: `<@${req.userId}> voided <@${promo.discordId}>'s promotion to **${promo.newRankName}**${promo.oldRankName ? ` - reverted to ${promo.oldRankName}` : ''}. Reason: ${String(reason || 'No reason provided').slice(0, 500)}` });
+    } catch (e) {}
+    await Promotion.deleteOne({ _id: promo._id });
+    await writeAudit(req.userId, 'promotion.void', 'infraction', promo._id.toString(), { discordId: promo.discordId, from: promo.oldRankName, to: promo.newRankName, reason: reason || null }).catch(() => {});
+    res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
