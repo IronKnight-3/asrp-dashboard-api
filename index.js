@@ -1671,8 +1671,12 @@ app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) =>
       byKey.set(key, { ...(prev || {}), ...r, inGame: !!(prev?.inGame || r.inGame), punishmentCount: Math.max(prev?.punishmentCount || 0, r.punishmentCount || 0) });
     };
     const s = await fetchErlcStatus().catch(() => null);
+    // Cap the ER:LC fetch so a slow game server can't hang the search.
     if (s?.playerList) {
-      const enriched = await enrichPlayerIds(s.playerList).catch(() => s.playerList);
+      const enriched = await Promise.race([
+        enrichPlayerIds(s.playerList).catch(() => s.playerList),
+        new Promise((ok) => setTimeout(() => ok(s.playerList), 2500)),
+      ]);
       for (const p of enriched) {
         const name = p.username || p.player || p.name || '';
         if (name && rx.test(name)) add({ username: name, robloxId: p.robloxId || p.id || null, inGame: true, team: p.team || null });
@@ -1691,16 +1695,30 @@ app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) =>
     // Every Roblox player, not just in-game ones. The exact lookup runs
     // first: if it finds the account there is nothing to search for (and one
     // less request against Roblox's tiny budget). Otherwise fall back to the
-    // typo-tolerant search.
-    const exact = await lookupRobloxUsername(q);
-    const robloxRows = exact.found === true ? [] : await searchRobloxUsers(q);
+    // typo-tolerant search. Hard-capped so a rate-limited Roblox never stalls
+    // the in-game/verified/punishment results that are already known.
+    const exact = await Promise.race([
+      lookupRobloxUsername(q),
+      new Promise((ok) => setTimeout(() => ok({ found: null, rows: [] }), 3000)),
+    ]);
+    const robloxRows = exact.found === true ? [] : await Promise.race([
+      searchRobloxUsers(q),
+      new Promise((ok) => setTimeout(() => ok(null), 2500)),
+    ]);
     // null means every Roblox attempt failed; [] means Roblox searched and
     // found nothing. Only the latter is a real "no such player".
     const robloxSearchOk = robloxRows !== null || exact.found !== null;
     for (const r of exact.rows || []) add({ username: r.username, robloxId: r.robloxId, inGame: false, displayName: r.displayName });
     for (const r of robloxRows || []) add({ username: r.username, robloxId: r.robloxId, inGame: false, displayName: r.displayName });
-    let results = [...byKey.values()].slice(0, 20);
-    results = await withAvatarUrls(results).catch(() => results);
+    // In-game players first, then everyone else (verified links, past
+    // punishments, Roblox search) - the person you're looking for is most
+    // likely the one who is on the server right now.
+    let results = [...byKey.values()].sort((a, b) => Number(!!b.inGame) - Number(!!a.inGame)).slice(0, 20);
+    // Avatars are cosmetic - cap them so they can't delay the response.
+    results = await Promise.race([
+      withAvatarUrls(results).catch(() => results),
+      new Promise((ok) => setTimeout(() => ok(results), 2000)),
+    ]);
     // Recently teleported-to / acted-on players by THIS staff member, first.
     const recents = await RecentPlayerTarget.find({ guildId: GUILD_ID, staffId: req.userId }).sort({ at: -1 }).limit(5).lean().catch(() => []);
     res.json({
@@ -10884,6 +10902,9 @@ const _robloxNameCache = new Map();
 const _robloxIdByName = new Map();
 async function robloxIdsForUsernames(names) {
   const want = [...new Set((names || []).map((n) => String(n || '').trim()).filter(Boolean))].filter((n) => !_robloxIdByName.has(n.toLowerCase()));
+  // Called while Roblox is rate limiting us: skip (cached ids are still used).
+  const { robloxCoolingDown } = require('./lib/roblox');
+  if (robloxCoolingDown()) return _robloxIdByName;
   for (let i = 0; i < want.length; i += 100) {
     const chunk = want.slice(i, i + 100);
     try {
