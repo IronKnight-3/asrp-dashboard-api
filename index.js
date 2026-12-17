@@ -1688,11 +1688,12 @@ app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) =>
     ]);
     for (const v of vers) add({ username: v.robloxUsername, robloxId: v.robloxId || null, inGame: false });
     for (const g of punNames) add({ username: g._id.u, robloxId: g._id.id || null, inGame: false, punishmentCount: g.count });
-    // Every Roblox player, not just in-game ones. The search tolerates typos
-    // and partial names; the exact lookup (when it answers) confirms the
-    // account exists. Both go through the shared serialised client so they
-    // don't trip Roblox's rate limit.
-    const [robloxRows, exact] = await Promise.all([searchRobloxUsers(q), lookupRobloxUsername(q)]);
+    // Every Roblox player, not just in-game ones. The exact lookup runs
+    // first: if it finds the account there is nothing to search for (and one
+    // less request against Roblox's tiny budget). Otherwise fall back to the
+    // typo-tolerant search.
+    const exact = await lookupRobloxUsername(q);
+    const robloxRows = exact.found === true ? [] : await searchRobloxUsers(q);
     // null means every Roblox attempt failed; [] means Roblox searched and
     // found nothing. Only the latter is a real "no such player".
     const robloxSearchOk = robloxRows !== null || exact.found !== null;
