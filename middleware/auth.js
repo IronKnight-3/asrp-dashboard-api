@@ -41,6 +41,18 @@ const PERMISSIONS = [
   { key: 'action:giveaways', label: 'Run Giveaways', desc: 'Create and end giveaways', group: 'Actions' },
   { key: 'action:discord', label: 'Discord Actions', desc: 'Lockdown, announcements and Discord management', group: 'Actions' },
   { key: 'action:blacklist', label: 'Manage Blacklists', desc: 'Add or remove ticket blacklists', group: 'Actions' },
+  // Bot-side permissions - these decide what the developer may do with the
+  // Discord bot itself (they never get a Discord role for it).
+  { key: 'bot:commands', label: 'Bot: Commands', desc: 'Use the bot\'s slash commands', group: 'Bot' },
+  { key: 'bot:moderation', label: 'Bot: Moderation', desc: 'Infractions, bans, blacklists, promotions, LOA decisions', group: 'Bot' },
+  { key: 'bot:applications', label: 'Bot: Applications', desc: 'Review staff applications', group: 'Bot' },
+  { key: 'bot:trainings', label: 'Bot: Trainings', desc: 'Run trainings and log sessions', group: 'Bot' },
+  { key: 'bot:giveaways', label: 'Bot: Giveaways', desc: 'Create and end giveaways', group: 'Bot' },
+  { key: 'bot:appeals', label: 'Bot: Appeals', desc: 'Handle appeals in the bot', group: 'Bot' },
+  { key: 'bot:marketplace', label: 'Bot: Marketplace', desc: 'Review marketplace ads', group: 'Bot' },
+  { key: 'bot:discord', label: 'Bot: Discord Actions', desc: 'Lockdown, announcements and Discord management', group: 'Bot' },
+  { key: 'bot:settings', label: 'Bot: Settings', desc: 'Change bot configuration and rank roles', group: 'Bot' },
+  { key: 'bot:botcontrol', label: 'Bot: Bot Control', desc: 'Survive maintenance mode and disabled systems', group: 'Bot' },
   { key: 'action:github', label: 'GitHub Repository Access', desc: 'Automatically invites the developer as a collaborator on the bot GitHub repo (needs their GitHub username and GITHUB_REPO_TOKEN)', group: 'Actions' },
   { key: '*', label: 'Everything', desc: 'Full access - every section and action (like Ownership)', group: 'Special' },
 ];
