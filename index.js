@@ -1668,11 +1668,14 @@ async function searchRobloxUsers(q) {
   if (hit && Date.now() - hit.at < 60000) return hit.rows;
   try {
     const hdr = { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (AKSRP dashboard)' };
-    const fetchJson = async (url, opts, tries = 2) => {
+    // Roblox rate-limits its public endpoints hard (429 within a few calls),
+    // which used to make an existing username look like "no matching
+    // players". Retry a couple of times with backoff instead of giving up.
+    const fetchJson = async (url, opts, tries = 3) => {
       for (let i = 0; i < tries; i++) {
-        const r = await fetch(url, opts).catch(() => null);
+        const r = await fetch(url, { ...opts, signal: AbortSignal.timeout(6000) }).catch(() => null);
         if (!r) return null;
-        if (r.status === 429 && i < tries - 1) { await new Promise((ok) => setTimeout(ok, 600 + i * 900)); continue; }
+        if ((r.status === 429 || r.status >= 500) && i < tries - 1) { await new Promise((ok) => setTimeout(ok, 500 + i * 800)); continue; }
         if (!r.ok) return null;
         return r.json().catch(() => null);
       }
@@ -1690,10 +1693,17 @@ async function searchRobloxUsers(q) {
       byId.set(String(u.id), { username: u.name, robloxId: u.id ? String(u.id) : null, displayName: u.displayName || null, exact: exact.some((e) => String(e.id) === String(u.id)) });
     }
     const rows = [...byId.values()].sort((a, b) => Number(b.exact) - Number(a.exact)).slice(0, 10);
-    if (_robloxSearchCache.size > 500) _robloxSearchCache.clear();
-    _robloxSearchCache.set(key, { at: Date.now(), rows });
+    // Both calls failed -> unknown, not "nobody exists" (the caller shows a
+    // different hint and the typed username is still usable).
+    if (!exactData && !searchData) return null;
+    // Only cache a non-empty answer: a rate-limited (empty) response would
+    // otherwise hide the user for a full minute.
+    if (rows.length) {
+      if (_robloxSearchCache.size > 500) _robloxSearchCache.clear();
+      _robloxSearchCache.set(key, { at: Date.now(), rows });
+    }
     return rows;
-  } catch { return []; }
+  } catch { return null; }
 }
 
 app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) => {
@@ -1729,12 +1739,19 @@ app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) =>
     // Every Roblox player, not just in-game ones: Roblox's own username
     // search (exact/partial match on any account, online or not).
     const robloxRows = await searchRobloxUsers(q);
-    for (const r of robloxRows) add({ username: r.username, robloxId: r.robloxId, inGame: false, displayName: r.displayName });
+    // null means every Roblox attempt failed; [] means Roblox searched and
+    // found nothing. Only the latter is a real "no such player".
+    const robloxSearchOk = robloxRows !== null;
+    for (const r of robloxRows || []) add({ username: r.username, robloxId: r.robloxId, inGame: false, displayName: r.displayName });
     let results = [...byKey.values()].slice(0, 20);
     results = await withAvatarUrls(results).catch(() => results);
     // Recently teleported-to / acted-on players by THIS staff member, first.
     const recents = await RecentPlayerTarget.find({ guildId: GUILD_ID, staffId: req.userId }).sort({ at: -1 }).limit(5).lean().catch(() => []);
     res.json({
+      // robloxSearchOk=false means Roblox couldn't be queried (rate limit/
+      // outage) - the UI then says "using the typed name" instead of
+      // claiming the player doesn't exist.
+      robloxSearchOk: robloxSearchOk,
       results: results.map((r) => ({ username: r.username, robloxId: r.robloxId || null, inGame: !!r.inGame, team: r.team || null, punishmentCount: r.punishmentCount || 0, displayName: r.displayName || null, avatarUrl: r.avatarUrl || null })),
       recents: recents.map((v) => ({ username: v.robloxUsername, robloxId: v.robloxId || null, action: v.action || null, at: v.at || null })),
     });
