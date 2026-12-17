@@ -11812,6 +11812,34 @@ app.post('/api/giveaways/:id/end', requireRole(MGMT_ROLES), async (req, res) => 
 // except /api/me/role + the public status probe. The frontend mirrors
 // this with lock screens via the webControl field on /api/me/role.
 const WebControl = mongoose.model('WebControl', new mongoose.Schema({}, { strict: false }));
+// Live web presence: one row per user, upserted by the proxy heartbeat. lastSeen
+// refreshes every heartbeat; firstSeen/logins persist. Rows older than 7 days
+// are pruned by the endpoint so "recently online" stays meaningful.
+const WebPresence = mongoose.model('WebPresence', new mongoose.Schema({ discordId: String, guildId: String, username: String, globalName: String, avatar: String, role: String, lastSeen: Date, firstSeen: Date, logins: Number }, { strict: false }));
+const PRESENCE_ONLINE_MS = 3 * 60 * 1000; // online = heartbeat in the last 3 minutes
+const PRESENCE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+let _presenceAt = new Map(); // discordId -> last write time (throttle DB writes)
+async function touchWebPresence(discordId, role) {
+  if (!discordId || !/^\d{17,20}$/.test(String(discordId))) return;
+  const id = String(discordId);
+  const now = Date.now();
+  if (now - (_presenceAt.get(id) || 0) < 60 * 1000) return; // at most one write per user per minute
+  _presenceAt.set(id, now);
+  const when = new Date(now);
+  const set = { guildId: GUILD_ID, lastSeen: when, role: role || null };
+  if (role) set.role = role;
+  // Only hit Discord for the display name when we don't know it yet.
+  const known = await WebPresence.findOne({ discordId: id }).select('username').lean().catch(() => null);
+  if (!known?.username) {
+    const user = await fetchDiscordUserById(id).catch(() => null);
+    if (user) { set.username = user.username || null; set.globalName = user.global_name || null; set.avatar = user.avatar || null; }
+  }
+  await WebPresence.updateOne(
+    { discordId: id },
+    { $set: set, $setOnInsert: { firstSeen: when, logins: 1 } },
+    { upsert: true }
+  ).catch(() => null);
+}
 const WEB_MODULES = [
   { key: 'dashboard', label: 'Dashboard', desc: 'Home page stats & leaderboards', prefixes: ['/api/stats', '/api/leaderboards'] },
   { key: 'staff', label: 'Staff Tools', desc: 'Staff tools, ER:LC players & punishments', prefixes: ['/api/staff', '/api/erlc'] },
@@ -11851,7 +11879,7 @@ async function getWebControlState() {
 async function webControlGate(req, res, next) {
   try {
     const path = (req.originalUrl || '').split('?')[0];
-    if (path === '/api/me/role' || path === '/api/webcontrol/status' || path === '/api/webcontrol/emergency-unlock') return next();
+    if (path === '/api/me/role' || path === '/api/webcontrol/status' || path === '/api/webcontrol/emergency-unlock' || path === '/api/presence/heartbeat') return next();
     const state = await getWebControlState().catch(() => null);
     if (!state || (!state.siteLocked && !state.lockedModules.length)) return next();
     let sub = null;
@@ -11882,6 +11910,18 @@ async function requireServerOwner(req, res, next) {
     next();
   } catch { return res.status(401).json({ error: 'Invalid token' }); }
 }
+// Presence heartbeat: called by the frontend proxy (server-to-server) on
+// every authenticated request, so "who's on the website" reflects real
+// activity without extra client polling. Never blocks the request.
+app.post('/api/presence/heartbeat', async (req, res) => {
+  const h = req.headers.authorization;
+  let sub = null, role = null;
+  if (h?.startsWith('Bearer ')) {
+    try { const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET); if (d?.sub && d.type !== 'cad') { sub = d.sub; role = d.role || null; } } catch {}
+  }
+  if (sub) touchWebPresence(sub, role).catch(() => null);
+  res.json({ ok: true });
+});
 app.get('/api/webcontrol/status', async (req, res) => {
   try {
     const state = await getWebControlState();
@@ -12001,6 +12041,32 @@ app.delete('/api/webcontrol/developers/:discordId', rateLimit('wc-developers', 6
     const botRoleSync = await syncDeveloperBotRole(discordId, false);
     await writeAudit(req.userId, 'webcontrol.developer.remove', 'web_developer', discordId, { botRoleSync: botRoleSync.ok ? 'revoked' : `failed: ${botRoleSync.error}` }).catch(() => {});
     res.json({ success: true, botRoleSync });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
+  try {
+    const cutoff = new Date(Date.now() - PRESENCE_KEEP_MS);
+    await WebPresence.deleteMany({ lastSeen: { $lt: cutoff } }).catch(() => null);
+    const rows = await WebPresence.find({}).sort({ lastSeen: -1 }).limit(50).lean().catch(() => []);
+    const now = Date.now();
+    const onlineCut = now - PRESENCE_ONLINE_MS;
+    const list = rows.map((r) => ({
+      discordId: r.discordId,
+      username: r.username || null,
+      globalName: r.globalName || null,
+      avatar: r.avatar || null,
+      role: r.role || null,
+      online: r.lastSeen ? new Date(r.lastSeen).getTime() >= onlineCut : false,
+      lastSeen: r.lastSeen || null,
+      firstSeen: r.firstSeen || null,
+      logins: r.logins || 1,
+    }));
+    res.json({
+      online: list.filter((u) => u.online),
+      recent: list.filter((u) => !u.online),
+      onlineWindowMinutes: PRESENCE_ONLINE_MS / 60000,
+      checkedAt: new Date().toISOString(),
+    });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
