@@ -431,6 +431,13 @@ const Partnership = mongoose.model('Partnership', new mongoose.Schema({}, { stri
 // locking the actual owner out of their own site (the Web Control gate
 // and requireServerOwner both compare against this).
 let guildOwnerCache = { ownerId: process.env.GUILD_OWNER_ID || null, fetchedAt: 0 };
+// Last owner id that was ever resolved, persisted so a restart while Discord
+// is unreachable still recognizes the owner instead of locking them out.
+const OwnerCacheModel = mongoose.model('GuildOwnerCache', new mongoose.Schema({ guildId: { type: String, unique: true }, ownerId: String, at: Date }, { strict: false }));
+async function rememberOwnerId(id) {
+  if (!id) return;
+  await OwnerCacheModel.updateOne({ guildId: GUILD_ID }, { $set: { ownerId: String(id), at: new Date() } }, { upsert: true }).catch(() => null);
+}
 async function getGuildOwnerId() {
   if (process.env.GUILD_OWNER_ID) return process.env.GUILD_OWNER_ID;
   if (guildOwnerCache.ownerId && Date.now() - guildOwnerCache.fetchedAt < 10 * 60 * 1000) return guildOwnerCache.ownerId;
@@ -442,6 +449,7 @@ async function getGuildOwnerId() {
       const g = await r.json();
       if (g.owner_id) {
         guildOwnerCache = { ownerId: g.owner_id, fetchedAt: Date.now() };
+        rememberOwnerId(g.owner_id).catch(() => null);
         return guildOwnerCache.ownerId;
       }
       console.error('[owner] guild fetch ok but no owner_id in response');
@@ -450,6 +458,11 @@ async function getGuildOwnerId() {
     }
   } catch (e) { console.error('[owner] fetch failed:', e.message); }
   if (guildOwnerCache.ownerId) return guildOwnerCache.ownerId;
+  // Persisted owner from an earlier successful resolve (survives restarts).
+  try {
+    const saved = await OwnerCacheModel.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+    if (saved?.ownerId) { guildOwnerCache = { ownerId: saved.ownerId, fetchedAt: 0 }; return saved.ownerId; }
+  } catch {}
   try {
     const wc = await WebControl.findOne({ guildId: GUILD_ID }).sort({ updatedAt: -1 }).lean().catch(() => null);
     const fb = wc?.updatedBy && wc.updatedBy !== 'emergency-unlock'
@@ -12160,7 +12173,14 @@ async function webControlGate(req, res, next) {
     }
     const state = await getWebControlState().catch(() => null);
     if (!state || (!state.siteLocked && !state.lockedModules.length)) return next();
-    if (sub && (sub === (await getGuildOwnerId().catch(() => null)) || await isWebDeveloper(sub).catch(() => false))) return next();
+    // Owner bypass. This must agree with isServerOwner in /api/me/role (both
+    // come from getGuildOwnerId), otherwise the UI tells the owner the site
+    // is unlocked while every request is rejected. If the owner can't be
+    // resolved at all (Discord unreachable and no GUILD_OWNER_ID), a locked
+    // site is not failed open - the emergency password is the way in.
+    const ownerId = await getGuildOwnerId().catch(() => null);
+    if (sub && ownerId && sub === ownerId) return next();
+    if (sub && await isWebDeveloper(sub).catch(() => false)) return next();
     if (state.siteLocked) return res.status(403).json({ error: 'The website is locked by the server owner - only they can access it right now.', webLocked: true });
     const mod = webModuleForApiPath(path);
     if (mod && state.lockedModules.includes(mod)) return res.status(403).json({ error: 'This module is locked by the server owner.', webLocked: true, module: mod });
@@ -12229,6 +12249,10 @@ app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5)
         { upsert: true }
       );
       _webControlCache = null; _webControlAt = 0;
+      // Whoever holds the emergency password is the owner by definition -
+      // remember them so the owner bypass works even if Discord is down.
+      const caller = (() => { try { const d = require('jsonwebtoken').verify(String(req.headers.authorization || '').split(' ')[1] || '', process.env.JWT_SECRET); return d?.sub || null; } catch { return null; } })();
+      if (caller) { guildOwnerCache = { ownerId: caller, fetchedAt: Date.now() }; rememberOwnerId(caller).catch(() => null); }
       await writeAudit('emergency-unlock', 'webcontrol.update', 'webcontrol', GUILD_ID, { siteLocked: false, emergency: true }).catch(() => {});
     }
     res.json({ success: true, siteLocked: false });
