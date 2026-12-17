@@ -1,6 +1,7 @@
 // Web developers: who has dashboard access and with which rank.
 // Adding/changing/removing requires the physical guild owner + owner password.
-const { DeveloperRank, WebDeveloper, invalidateWebDeveloperCache } = require('../middleware/auth');
+const { DeveloperRank, WebDeveloper, invalidateWebDeveloperCache, PERMISSIONS } = require('../middleware/auth');
+const { sendDeveloperDM } = require('../utils/developerNotify');
 
 // GitHub repository access for developers with action:github.
 // Uses a personal access token (GITHUB_REPO_TOKEN) of the repo owner -
@@ -77,7 +78,9 @@ module.exports = function registerDevelopers(app, deps) {
       // permission except owner-only ones. Any old Manager role is removed.
       const botRoleSync = await syncDeveloperBotRole(discordId, false).catch(() => ({ ok: true }));
       await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { rankId }).catch(() => {});
-      res.json({ success: true, botRoleSync, github });
+      const rankDoc = rankId ? await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null) : null;
+      const dm = await sendDeveloperDM(discordId, { rankName: rankDoc?.name || null, permissions: perms, catalog: PERMISSIONS, isNew: true, dashboardUrl: process.env.DASHBOARD_URL }).catch(() => null);
+      res.json({ success: true, botRoleSync, github, dmSent: !!dm });
     } catch (err) { res.status(500).json({ error: err.message }); }
   });
 
@@ -98,7 +101,9 @@ module.exports = function registerDevelopers(app, deps) {
       const wantsGithub = perms.includes('*') || perms.includes('action:github');
       const github = await githubSync(process.env.GITHUB_REPO || 'IronKnight-3/aksrp-management', dev?.githubUsername, wantsGithub).catch(() => ({ ok: false, error: 'GitHub sync failed' }));
       await writeAudit(req.userId, 'webcontrol.developer.rank', 'web_developer', discordId, { rankId }).catch(() => {});
-      res.json({ success: true, github });
+      const rankDoc = rankId ? await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null) : null;
+      const dm = await sendDeveloperDM(discordId, { rankName: rankDoc?.name || null, permissions: perms, catalog: PERMISSIONS, isNew: false, dashboardUrl: process.env.DASHBOARD_URL }).catch(() => null);
+      res.json({ success: true, github, dmSent: !!dm });
     } catch (err) { res.status(500).json({ error: err.message }); }
   });
 

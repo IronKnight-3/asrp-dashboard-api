@@ -2267,6 +2267,8 @@ const BOT_CONTROL_SYSTEMS = {
   applications: { label: 'Applications & Partners', commands: ['partner'], prefixes: ['application_', 'app_'] },
   suggestions: { label: 'Suggestions', commands: ['suggestion'], prefixes: ['suggestion_'] },
   activities: { label: 'Activity Checks', commands: ['activity-check', 'activity-graph', 'activity-report'], prefixes: ['activitycheck_', 'activity_'] },
+  // Staff management - separate from moderation (infractions, promotions...).
+  staff: { label: 'Staff Management', commands: ['infract', 'infraction', 'infraction-wipe', 'autoinfractions', 'promote', 'promotion', 'loa', 'staff-request', 'hr-approval', 'mod-stats', 'reset-modstats', 'feedback'], prefixes: ['infraction_', 'promotion_', 'hr_approval_', 'loa_', 'staff_request_'] },
   announcements: { label: 'Announcements', commands: ['announcement'], prefixes: ['ann_'] },
 };
 const BOT_COMMAND_NAMES = ['about','activity-check','activity-graph','activity-report','ad','afk','ai','announcement','ask','autoinfractions','backup','backup-load','ban','ban-request','botconfig','clearcase','config','debug','embed','erlc-command','erlc-info','feedback','giveaway','help','history','hr-approval','infract','infraction','infraction-wipe','kick','loa','lockdown','marketplace','mod-stats','nick','partner','ping','promote','promotion','punishment','purge','quarantine','ranksync','reload','report-panel','reset-modstats','roblox-info','role','roleall','rolemembers','roleplay','say','serverinfo','setup-metrics','shift','shutdown','slowmode','staff-request','sticky','suggestion','ticket','timeout','timeout-remove','topic','training','unban','userinfo','vc','verification','warn'];

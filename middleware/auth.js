@@ -44,7 +44,8 @@ const PERMISSIONS = [
   // Bot-side permissions - these decide what the developer may do with the
   // Discord bot itself (they never get a Discord role for it).
   { key: 'bot:commands', label: 'Bot: Commands', desc: 'Use the bot\'s slash commands', group: 'Bot' },
-  { key: 'bot:moderation', label: 'Bot: Moderation', desc: 'Infractions, bans, blacklists, promotions, LOA decisions', group: 'Bot' },
+  { key: 'bot:moderation', label: 'Bot: Moderation', desc: 'Bans, kicks, warnings, blacklists', group: 'Bot' },
+  { key: 'bot:staff', label: 'Bot: Staff Management', desc: 'Staff infractions, promotions, LOA and staff requests', group: 'Bot' },
   { key: 'bot:applications', label: 'Bot: Applications', desc: 'Review staff applications', group: 'Bot' },
   { key: 'bot:trainings', label: 'Bot: Trainings', desc: 'Run trainings and log sessions', group: 'Bot' },
   { key: 'bot:giveaways', label: 'Bot: Giveaways', desc: 'Create and end giveaways', group: 'Bot' },
