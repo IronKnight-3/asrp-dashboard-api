@@ -12043,12 +12043,18 @@ const WebPresence = mongoose.model('WebPresence', new mongoose.Schema({ discordI
 const WebBlock = mongoose.model('WebBlock', new mongoose.Schema({ guildId: String, discordId: String, reason: String, blockedBy: String, blockedAt: Date, removedBy: String, removedAt: Date }, { strict: false }));
 const WebBlockAppeal = mongoose.model('WebBlockAppeal', new mongoose.Schema({ guildId: String, discordId: String, discordUsername: String, reason: String, status: String, decidedBy: String, decisionReason: String, createdAt: Date, decidedAt: Date }, { strict: false }));
 let _webBlockCache = { at: 0, ids: null };
+// A block is active unless it was explicitly removed. `{ removedAt: null }`
+// alone is not enough: Mongo also matches documents where the field is
+// missing, so a block that was removed and later re-added (or written
+// without the field) could be treated as both active and removed.
+const ACTIVE_BLOCK = { removedAt: { $in: [null, undefined] } };
 async function getWebBlockedIds() {
   if (_webBlockCache.ids && Date.now() - _webBlockCache.at < 30000) return _webBlockCache.ids;
-  const rows = await WebBlock.find({ guildId: GUILD_ID, removedAt: null }).select('discordId').lean().catch(() => []);
+  const rows = await WebBlock.find({ guildId: GUILD_ID, ...ACTIVE_BLOCK }).select('discordId').lean().catch(() => []);
   _webBlockCache = { at: Date.now(), ids: new Set((rows || []).map((r) => String(r.discordId))) };
   return _webBlockCache.ids;
 }
+function invalidateWebBlockCache() { _webBlockCache = { at: 0, ids: null }; }
 async function isWebBlocked(discordId) { return (await getWebBlockedIds()).has(String(discordId || '')); }
 const PRESENCE_ONLINE_MS = 3 * 60 * 1000; // online = heartbeat in the last 3 minutes
 const PRESENCE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
@@ -12142,8 +12148,8 @@ async function webControlGate(req, res, next) {
     const path = (req.originalUrl || '').split('?')[0];
     if (path === '/api/me/role' || path === '/api/webcontrol/status' || path === '/api/webcontrol/emergency-unlock' || path === '/api/presence/heartbeat' || path === '/api/web-block/state' || path === '/api/web-block/appeal') return next();
     // Website blacklist: a blocked user is locked out of everything except
-    // the block state + appeal routes above. The server owner is never
-    // blocked; developers are not blocked either (owner-managed staff).
+    // the block state + appeal routes above - regardless of their roles or
+    // ownership. Only the physical Discord server owner is exempt.
     const h = req.headers.authorization;
     let sub = null;
     if (h?.startsWith('Bearer ')) {
@@ -12270,7 +12276,7 @@ async function syncDeveloperBotRole(discordId, grant) {
   }
 }
 require('./routes/developers')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit, fetchDiscordUserById, getGuildOwnerId, syncDeveloperBotRole, BOT_MANAGER_ROLE_ID });
-require('./routes/webBlock')(app, { GUILD_ID, WebBlock, WebBlockAppeal, getWebBlockedIds, requireServerOwner, requireRole, fetchDiscordUserById, writeAudit, getGuildOwnerId, isWebDeveloper });
+require('./routes/webBlock')(app, { GUILD_ID, WebBlock, WebBlockAppeal, getWebBlockedIds, invalidateWebBlockCache, ACTIVE_BLOCK, requireServerOwner, requireRole, fetchDiscordUserById, writeAudit, getGuildOwnerId, isWebDeveloper });
 require('./routes/developerRanks')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit });
 app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
   try {
