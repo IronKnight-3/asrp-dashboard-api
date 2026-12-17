@@ -4,6 +4,7 @@ const cors = require('cors');
 const crypto = require('crypto');
 const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache } = require('./middleware/auth');
 const { attachRealtime, mintTicket } = require('./realtime');
+const { lookupRobloxUsername, searchRobloxUsers } = require('./lib/roblox');
 const jwt = require('jsonwebtoken');
 const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages, getLastDiscordError } = require('./utils/discord');
 const C = require('./utils/components');
@@ -1657,55 +1658,6 @@ app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
 // Anyone player search (in-game or not) + punishment history for
 // the staff Players panel. Search matches live players first, then
 // linked Verifications and punishment-log usernames.
-// Roblox-wide username search (any player, not just in-game ones) via
-// Roblox's public user search. An exact username match is tried first
-// (usernames endpoint) and pinned to the top. Cached for a minute per
-// query so typing in the dashboard never hammers Roblox.
-const _robloxSearchCache = new Map();
-async function searchRobloxUsers(q) {
-  const key = String(q || '').toLowerCase();
-  const hit = _robloxSearchCache.get(key);
-  if (hit && Date.now() - hit.at < 60000) return hit.rows;
-  try {
-    const hdr = { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (AKSRP dashboard)' };
-    // Roblox rate-limits its public endpoints hard (429 within a few calls),
-    // which used to make an existing username look like "no matching
-    // players". Retry a couple of times with backoff instead of giving up.
-    const fetchJson = async (url, opts, tries = 3) => {
-      for (let i = 0; i < tries; i++) {
-        const r = await fetch(url, { ...opts, signal: AbortSignal.timeout(6000) }).catch(() => null);
-        if (!r) return null;
-        if ((r.status === 429 || r.status >= 500) && i < tries - 1) { await new Promise((ok) => setTimeout(ok, 500 + i * 800)); continue; }
-        if (!r.ok) return null;
-        return r.json().catch(() => null);
-      }
-      return null;
-    };
-    const [exactData, searchData] = await Promise.all([
-      fetchJson('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { ...hdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ usernames: [q], excludeBannedUsers: false }) }),
-      fetchJson(`https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(q)}&limit=10`, { headers: hdr }),
-    ]);
-    const exact = exactData?.data || [];
-    const found = searchData?.data || [];
-    const byId = new Map();
-    for (const u of [...exact, ...found]) {
-      if (!u || !u.name || byId.has(String(u.id))) continue;
-      byId.set(String(u.id), { username: u.name, robloxId: u.id ? String(u.id) : null, displayName: u.displayName || null, exact: exact.some((e) => String(e.id) === String(u.id)) });
-    }
-    const rows = [...byId.values()].sort((a, b) => Number(b.exact) - Number(a.exact)).slice(0, 10);
-    // Both calls failed -> unknown, not "nobody exists" (the caller shows a
-    // different hint and the typed username is still usable).
-    if (!exactData && !searchData) return null;
-    // Only cache a non-empty answer: a rate-limited (empty) response would
-    // otherwise hide the user for a full minute.
-    if (rows.length) {
-      if (_robloxSearchCache.size > 500) _robloxSearchCache.clear();
-      _robloxSearchCache.set(key, { at: Date.now(), rows });
-    }
-    return rows;
-  } catch { return null; }
-}
-
 app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
@@ -1736,12 +1688,15 @@ app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) =>
     ]);
     for (const v of vers) add({ username: v.robloxUsername, robloxId: v.robloxId || null, inGame: false });
     for (const g of punNames) add({ username: g._id.u, robloxId: g._id.id || null, inGame: false, punishmentCount: g.count });
-    // Every Roblox player, not just in-game ones: Roblox's own username
-    // search (exact/partial match on any account, online or not).
-    const robloxRows = await searchRobloxUsers(q);
+    // Every Roblox player, not just in-game ones. The search tolerates typos
+    // and partial names; the exact lookup (when it answers) confirms the
+    // account exists. Both go through the shared serialised client so they
+    // don't trip Roblox's rate limit.
+    const [robloxRows, exact] = await Promise.all([searchRobloxUsers(q), lookupRobloxUsername(q)]);
     // null means every Roblox attempt failed; [] means Roblox searched and
     // found nothing. Only the latter is a real "no such player".
-    const robloxSearchOk = robloxRows !== null;
+    const robloxSearchOk = robloxRows !== null || exact.found !== null;
+    for (const r of exact.rows || []) add({ username: r.username, robloxId: r.robloxId, inGame: false, displayName: r.displayName });
     for (const r of robloxRows || []) add({ username: r.username, robloxId: r.robloxId, inGame: false, displayName: r.displayName });
     let results = [...byKey.values()].slice(0, 20);
     results = await withAvatarUrls(results).catch(() => results);
