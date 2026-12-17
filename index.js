@@ -12074,16 +12074,21 @@ function sectionLabel(path) {
   const base = '/' + clean.split('/').filter(Boolean)[0];
   return SECTION_LABELS[base] || base;
 }
-let _presenceAt = new Map(); // discordId -> last write time (throttle DB writes)
+let _presenceAt = new Map(); // discordId -> { at, section } (throttle DB writes)
 async function touchWebPresence(discordId, role, sectionPath) {
   if (!discordId || !/^\d{17,20}$/.test(String(discordId))) return;
   const id = String(discordId);
   const now = Date.now();
-  if (now - (_presenceAt.get(id) || 0) < 60 * 1000) return; // at most one write per user per minute
-  _presenceAt.set(id, now);
+  const label = sectionPath ? sectionLabel(sectionPath) : null;
+  // At most one write per user per minute - but a page change always writes,
+  // otherwise the section shown in Web Control could be a minute old (or
+  // never set at all when the first requests carried no path).
+  const prev = _presenceAt.get(id);
+  if (prev && now - prev.at < 60 * 1000 && (!label || label === prev.section)) return;
+  _presenceAt.set(id, { at: now, section: label || prev?.section || null });
   const when = new Date(now);
   const set = { guildId: GUILD_ID, lastSeen: when, role: role || null };
-  if (sectionPath) set.section = sectionLabel(sectionPath);
+  if (label) set.section = label;
   // Only hit Discord for the display name when we don't know it yet.
   const known = await WebPresence.findOne({ discordId: id }).select('username').lean().catch(() => null);
   if (!known?.username) {
