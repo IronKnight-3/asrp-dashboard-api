@@ -590,6 +590,69 @@ async function writeAudit(actorId, action, targetType, targetId, meta = {}) {
   try {
     await AuditLog.create({ guildId: GUILD_ID, actorId, action, targetType, targetId, meta, timestamp: new Date() });
   } catch (e) { console.error('audit:', e.message); }
+  // Mirror into the website activity log (Web Control feed + optional webhook).
+  writeWebLog(actorId, action, targetType, targetId, meta).catch(() => null);
+}
+// Website activity log: human-readable entries (no variable keys shown to
+// readers - the detail text is built here), capped, and optionally mirrored
+// to a Discord webhook as Components V2.
+const ACTION_TEXT = {
+  'webcontrol.update': 'changed Web Control locks', 'webcontrol.developer.add': 'added a web developer',
+  'webcontrol.developer.remove': 'removed a web developer', 'infraction.create': 'logged an infraction',
+  'infraction.void': 'voided an infraction', 'promotion.create': 'promoted a staff member',
+  'promotion.void': 'voided a promotion', 'loa.approve': 'approved a LOA', 'loa.deny': 'denied a LOA',
+  'application.decide': 'decided an application', 'appeal.decide': 'decided an appeal',
+  'giveaway.create': 'created a giveaway', 'giveaway.end': 'ended a giveaway',
+  'marketplace.decide': 'reviewed a marketplace ad', 'ticket.reply': 'replied to a ticket',
+  'settings.update': 'changed server settings', 'botcontrol.update': 'changed Bot Control settings',
+  'rank-roles.update': 'changed rank roles', 'blacklist.add': 'blacklisted a user',
+  'blacklist.remove': 'removed a blacklist entry',
+};
+function actionText(action) {
+  if (ACTION_TEXT[action]) return ACTION_TEXT[action];
+  const [a, b] = String(action || 'action').split('.');
+  const verb = { create: 'created', update: 'updated', delete: 'deleted', add: 'added', remove: 'removed', approve: 'approved', deny: 'denied', void: 'voided', decide: 'decided', end: 'ended', reply: 'replied to' }[b] || (b ? b.replace(/[_-]/g, ' ') : 'changed');
+  return `${verb} ${String(a).replace(/[_-]/g, ' ')}`;
+}
+async function writeWebLog(actorId, action, targetType, targetId, meta) {
+  const actorName = await discordUsernameFor(actorId).catch(() => null);
+  const entry = {
+    guildId: GUILD_ID, actorId: actorId ? String(actorId) : null, actorName: actorName || null,
+    action, targetType: targetType || null, targetId: targetId ? String(targetId) : null,
+    meta: meta || {}, timestamp: new Date(),
+  };
+  await WebLog.create(entry).catch(() => null);
+  // Cap the collection so it stays a recent-activity feed.
+  const overflow = await WebLog.countDocuments({}) - WEB_LOG_KEEP;
+  if (overflow > 0) {
+    const old = await WebLog.find({}).sort({ timestamp: 1 }).limit(overflow).select('_id').lean().catch(() => []);
+    if (old.length) await WebLog.deleteMany({ _id: { $in: old.map((o) => o._id) } }).catch(() => null);
+  }
+  sendWebLogWebhook(entry).catch(() => null);
+}
+async function sendWebLogWebhook(entry) {
+  const cfg = await WebLogConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+  if (!cfg?.enabled || !cfg?.webhookUrl) return;
+  const lines = [`**${entry.actorName ? '@' + entry.actorName : entry.actorId || 'Someone'}** ${actionText(entry.action)}`];
+  if (entry.targetType) lines.push(`-# ${entry.targetType}${entry.targetId ? ' \u00b7 ' + entry.targetId : ''} \u00b7 ${new Date(entry.timestamp).toLocaleString('en-US', { timeZone: 'UTC' })} UTC`);
+  const payload = {
+    flags: 1 << 15, // IS_COMPONENTS_V2
+    allowed_mentions: { parse: [] },
+    components: [{
+      type: 17,
+      accent_color: 0xE11D48,
+      components: [{ type: 10, content: lines.join('\n') }],
+    }],
+  };
+  const r = await fetch(cfg.webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).catch(() => null);
+  if (r && !r.ok) {
+    // Webhook is gone/renamed (404/401) - stop hammering it every event.
+    if (r.status === 404 || r.status === 401 || r.status === 403) {
+      await WebLogConfig.updateOne({ guildId: GUILD_ID }, { $set: { enabled: false } }).catch(() => null);
+    } else {
+      console.error('[WebLog] webhook', r.status, (await r.text().catch(() => '')).slice(0, 200));
+    }
+  }
 }
 
 // ─── AUTH ───
@@ -8723,6 +8786,52 @@ async function buildSubmissionContainerApi(doc) {
   return { type: 17, components };
 }
 
+app.get('/api/highranks/overview', requireRole(STAFF_ROLES), requireHighRank, async (req, res) => {
+  try {
+    const canSeeDirective = MGMT_ROLES.includes(req.role);
+    const hiddenDirective = canSeeDirective ? {} : { typeKey: { $ne: 'directive' } };
+    const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+    const [pendingApps, openTickets, pendingTickets, openedToday, closedToday, feedback, activeInfractions, highRankStaff] = await Promise.all([
+      ApplicationSubmission.countDocuments({ guildId: GUILD_ID, status: 'submitted' }).catch(() => 0),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, status: { $in: ['open', 'claimed', 'pending'] } }).catch(() => 0),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, status: 'pending' }).catch(() => 0),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, createdAt: { $gte: startOfToday } }).catch(() => 0),
+      Ticket.countDocuments({ guildId: GUILD_ID, ...hiddenDirective, status: 'closed', closedAt: { $gte: startOfToday } }).catch(() => 0),
+      StaffFeedback.find({}).select("staffId rating timestamp").lean().catch(() => []),
+      StaffInfraction.countDocuments({ guildId: GUILD_ID, status: { $in: ['active', 'pending'] } }).catch(() => 0),
+      (async () => {
+        // Count members at or above the High Rank position straight from Discord.
+        const roles = await getGuildRolesCached().catch(() => []);
+        const target = roles.find((r) => r.id === HIGH_RANK_ROLE_ID_API);
+        if (!target) return null;
+        const r = await fetch(`${DISCORD_API}/guilds/${GUILD_ID}/members?limit=1000`, { headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` } }).catch(() => null);
+        if (!r || !r.ok) return null;
+        const members = await r.json().catch(() => []);
+        const pos = new Map(roles.map((x) => [x.id, x.position || 0]));
+        return members.filter((m) => !m.user.bot && (m.roles || []).some((id) => (pos.get(id) ?? -1) >= target.position)).length;
+      })().catch(() => null),
+    ]);
+    // Flagged = 3+ ratings in 30 days averaging 2.5 or lower (same rule as the feedback tab).
+    const cut = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const byUser = new Map();
+    for (const f of feedback) {
+      if (!f.staffId || !f.rating) continue;
+      const e = byUser.get(f.staffId) || { sum: 0, n: 0, all: 0 };
+      e.all++;
+      if (f.timestamp && new Date(f.timestamp).getTime() >= cut) { e.sum += f.rating; e.n++; }
+      byUser.set(f.staffId, e);
+    }
+    const flaggedCount = [...byUser.values()].filter((e) => e.n >= 3 && e.sum / e.n <= 2.5).length;
+    res.json({
+      pendingApplications: pendingApps,
+      tickets: { openNow: openTickets, pending: pendingTickets, openedToday, closedToday },
+      feedback: { flagged: flaggedCount, totalRatings: feedback.length, staffRated: byUser.size },
+      infractions: { active: activeInfractions },
+      highRankStaff,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get('/api/highranks/applications', requireRole(STAFF_ROLES), requireHighRank, async (req, res) => {
   try {
     const view = req.query.view === 'recent' ? 'recent' : 'pending';
@@ -11815,11 +11924,33 @@ const WebControl = mongoose.model('WebControl', new mongoose.Schema({}, { strict
 // Live web presence: one row per user, upserted by the proxy heartbeat. lastSeen
 // refreshes every heartbeat; firstSeen/logins persist. Rows older than 7 days
 // are pruned by the endpoint so "recently online" stays meaningful.
-const WebPresence = mongoose.model('WebPresence', new mongoose.Schema({ discordId: String, guildId: String, username: String, globalName: String, avatar: String, role: String, lastSeen: Date, firstSeen: Date, logins: Number }, { strict: false }));
+const WebPresence = mongoose.model('WebPresence', new mongoose.Schema({ discordId: String, guildId: String, username: String, globalName: String, avatar: String, role: String, section: String, lastSeen: Date, firstSeen: Date, logins: Number }, { strict: false }));
 const PRESENCE_ONLINE_MS = 3 * 60 * 1000; // online = heartbeat in the last 3 minutes
 const PRESENCE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+// Website activity log + optional Components V2 webhook delivery. Only
+// actions happen here (viewing a page is not an action), so it stays a
+// readable "who did what" feed instead of a request spam log.
+const WebLog = mongoose.model('WebLog', new mongoose.Schema({ guildId: String, actorId: String, actorName: String, action: String, targetType: String, targetId: String, meta: Object, timestamp: Date }, { strict: false }));
+const WebLogConfig = mongoose.model('WebLogConfig', new mongoose.Schema({ guildId: String, webhookUrl: String, enabled: Boolean, updatedBy: String, updatedAt: Date }, { strict: false }));
+const WEB_LOG_KEEP = 500;
+const SECTION_LABELS = {
+  '/': 'Dashboard', '/administrations': 'Administration', '/administration': 'Administration',
+  '/staff': 'Staff Panel', '/my-staff': 'My Staff', '/trainings': 'Trainings', '/leaderboard': 'Leaderboards',
+  '/high-ranks': 'High Ranks', '/management': 'Management', '/discord-staff': 'Discord Staff',
+  '/cad': 'CAD', '/court': 'Court', '/appeals': 'Appeals & User Reports', '/suggestions': 'Suggestions',
+  '/giveaways': 'Giveaways', '/changelog': 'Changelog', '/dossier': 'User Dossier', '/settings': 'Settings',
+  '/licenses': 'Licenses', '/businesses': 'Businesses', '/play': 'Play', '/report': 'Report Player',
+  '/map-history': 'Map History', '/bank': 'Bank', '/moderation': 'Moderation', '/department-admin': 'Department Admin',
+};
+function sectionLabel(path) {
+  if (!path) return null;
+  const clean = String(path).split('?')[0].replace(/\/+$/, '') || '/';
+  if (SECTION_LABELS[clean]) return SECTION_LABELS[clean];
+  const base = '/' + clean.split('/').filter(Boolean)[0];
+  return SECTION_LABELS[base] || base;
+}
 let _presenceAt = new Map(); // discordId -> last write time (throttle DB writes)
-async function touchWebPresence(discordId, role) {
+async function touchWebPresence(discordId, role, sectionPath) {
   if (!discordId || !/^\d{17,20}$/.test(String(discordId))) return;
   const id = String(discordId);
   const now = Date.now();
@@ -11827,7 +11958,7 @@ async function touchWebPresence(discordId, role) {
   _presenceAt.set(id, now);
   const when = new Date(now);
   const set = { guildId: GUILD_ID, lastSeen: when, role: role || null };
-  if (role) set.role = role;
+  if (sectionPath) set.section = sectionLabel(sectionPath);
   // Only hit Discord for the display name when we don't know it yet.
   const known = await WebPresence.findOne({ discordId: id }).select('username').lean().catch(() => null);
   if (!known?.username) {
@@ -11919,7 +12050,7 @@ app.post('/api/presence/heartbeat', async (req, res) => {
   if (h?.startsWith('Bearer ')) {
     try { const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET); if (d?.sub && d.type !== 'cad') { sub = d.sub; role = d.role || null; } } catch {}
   }
-  if (sub) touchWebPresence(sub, role).catch(() => null);
+  if (sub) touchWebPresence(sub, role, req.body?.path).catch(() => null);
   res.json({ ok: true });
 });
 app.get('/api/webcontrol/status', async (req, res) => {
@@ -12056,6 +12187,7 @@ app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
       globalName: r.globalName || null,
       avatar: r.avatar || null,
       role: r.role || null,
+      section: r.section || null,
       online: r.lastSeen ? new Date(r.lastSeen).getTime() >= onlineCut : false,
       lastSeen: r.lastSeen || null,
       firstSeen: r.firstSeen || null,
@@ -12067,6 +12199,43 @@ app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
       onlineWindowMinutes: PRESENCE_ONLINE_MS / 60000,
       checkedAt: new Date().toISOString(),
     });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// Website activity log ("who did what") + optional webhook mirror.
+app.get('/api/webcontrol/weblog', requireServerOwner, async (req, res) => {
+  try {
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
+    const rows = await WebLog.find({}).sort({ timestamp: -1 }).limit(limit).lean().catch(() => []);
+    const cfg = await WebLogConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+    res.json({
+      entries: rows.map((e) => ({
+        id: String(e._id), actorId: e.actorId || null, actorName: e.actorName || null,
+        action: e.action, text: actionText(e.action), targetType: e.targetType || null,
+        targetId: e.targetId || null, timestamp: e.timestamp || null,
+      })),
+      webhook: { enabled: !!cfg?.enabled, url: cfg?.webhookUrl || null, updatedAt: cfg?.updatedAt || null },
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.put('/api/webcontrol/weblog/webhook', requireServerOwner, async (req, res) => {
+  try {
+    const raw = String(req.body?.webhookUrl || '').trim();
+    const enabled = !!req.body?.enabled;
+    if (raw && !/^https:\/\/(canary\.|ptb\.)?discord(app)?\.com\/api\/webhooks\/\d+\//.test(raw)) {
+      return res.status(400).json({ error: 'That does not look like a Discord webhook URL.' });
+    }
+    if (raw) {
+      const probe = await fetch(raw, { method: 'GET' }).catch(() => null);
+      if (!probe || !probe.ok) return res.status(400).json({ error: 'That webhook could not be reached - check the link (it may have been deleted).' });
+    }
+    if (enabled && !raw) return res.status(400).json({ error: 'Enter a webhook URL first.' });
+    await WebLogConfig.findOneAndUpdate(
+      { guildId: GUILD_ID },
+      { $set: { webhookUrl: raw || null, enabled, updatedBy: req.userId, updatedAt: new Date() } },
+      { upsert: true }
+    ).catch(() => null);
+    await writeAudit(req.userId, 'webcontrol.weblog.webhook', 'webcontrol', GUILD_ID, { enabled, hasUrl: !!raw }).catch(() => {});
+    res.json({ success: true, webhook: { enabled, url: raw || null } });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
@@ -13387,10 +13556,17 @@ async function runCadSweeps() {
   }
 }
 let _lastWageAt = 0;
+let _lastErlcPlayers = null; // previous player count, for the realtime pulse
 async function sampleStatus() {
   try {
     const s = await fetchErlcStatus();
     await StatusSample.create({ at: new Date(), isOnline: !!s.isOnline, players: s.players || 0, queue: s.queue || 0 });
+    // Realtime: the status topic carries a player-count component, so a new
+    // player joining/leaving the ER:LC server pings open dashboards (which
+    // then refetch) while an unchanged count stays silent.
+    const players = s.players || 0;
+    if (_lastErlcPlayers !== null && players !== _lastErlcPlayers) await StatusSample.create({ at: new Date(), isOnline: !!s.isOnline, players, queue: s.queue || 0, playerChange: players - _lastErlcPlayers }).catch(() => null);
+    _lastErlcPlayers = players;
   } catch {
     await StatusSample.create({ at: new Date(), isOnline: false, players: 0, queue: 0 }).catch(() => null);
   }
@@ -13575,7 +13751,7 @@ attachRealtime(_httpServer, {
     return `${base}|jail:${jailFp || '0:0'}:${relTs ? new Date(relTs).getTime() : 0}:${mx?.expiresAt ? new Date(mx.expiresAt).getTime() : 0}`;
   },
   ticketFingerprint: () => _fp(Ticket, { guildId: GUILD_ID }),
-  statusFingerprint: async () => { const s = await StatusSample.findOne({}).sort({ at: -1 }).select('at').lean().catch(() => null); return s?.at ? String(new Date(s.at).getTime()) : null; },
+  statusFingerprint: async () => { const s = await StatusSample.findOne({}).sort({ at: -1 }).select('isOnline players queue').lean().catch(() => null); return s ? `${s.isOnline ? 1 : 0}:${s.players || 0}:${s.queue || 0}` : null; },
   // Staff + Discord Staff infractions and both appeal queues in one
   // topic: any create/review/status change invalidates every open
   // infraction/appeal page (management lists, Discord Staff lists and
