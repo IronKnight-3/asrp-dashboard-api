@@ -72,12 +72,11 @@ module.exports = function registerDevelopers(app, deps) {
       const perms = rankId ? ((await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null))?.permissions || []) : ['*'];
       const wantsGithub = perms.includes('*') || perms.includes('action:github');
       const github = await githubSync(process.env.GITHUB_REPO || 'IronKnight-3/aksrp-management', req.body?.githubUsername, wantsGithub).catch(() => ({ ok: false, error: 'GitHub sync failed' }));
-      // The bot Manager role is only for full-access developers (no rank) -
-      // a ranked developer must not silently get manager-level bot powers.
-      let botRoleSync;
-      if (rankId) { await syncDeveloperBotRole(discordId, false).catch(() => null); botRoleSync = { ok: true, skipped: true }; }
-      else botRoleSync = await syncDeveloperBotRole(discordId, true);
-      await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { rankId, botRoleSync: botRoleSync.ok ? 'granted' : `failed: ${botRoleSync.error}` }).catch(() => {});
+      // No Discord role is granted: the bot recognizes developers by their
+      // WebDeveloper record (utils/developerAccess.js) and applies every
+      // permission except owner-only ones. Any old Manager role is removed.
+      const botRoleSync = await syncDeveloperBotRole(discordId, false).catch(() => ({ ok: true }));
+      await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { rankId }).catch(() => {});
       res.json({ success: true, botRoleSync, github });
     } catch (err) { res.status(500).json({ error: err.message }); }
   });
@@ -92,7 +91,7 @@ module.exports = function registerDevelopers(app, deps) {
       const r = await WebDeveloper.updateOne({ guildId: GUILD_ID, discordId }, { $set: { rankId, updatedAt: new Date() } });
       if (!r.matchedCount) return res.status(404).json({ error: 'That developer no longer exists.' });
       invalidateWebDeveloperCache();
-      await syncDeveloperBotRole(discordId, !rankId).catch(() => null);
+      await syncDeveloperBotRole(discordId, false).catch(() => null);
       // Re-sync GitHub access for the new rank.
       const dev = await WebDeveloper.findOne({ guildId: GUILD_ID, discordId }).lean().catch(() => null);
       const perms = rankId ? ((await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null))?.permissions || []) : ['*'];

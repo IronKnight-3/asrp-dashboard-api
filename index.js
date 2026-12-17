@@ -728,17 +728,18 @@ app.get('/api/me/role', async (req, res) => {
   // Department Administration tab: holders of the Dept Admin Discord role
   // plus CAD management tiers (mirrors cadIsDeptAdmin server-side).
   const isDeptAdmin = ['ownership', 'administration', 'management'].includes(role) || memberRoles.includes(DEPT_ADMIN_ROLE_ID);
+  const webBlocked = !isServerOwner && !isDeveloper && await isWebBlocked(discordId).catch(() => false);
   const _wcState = await getWebControlState().catch(() => null);
   const webControl = isServerOwner || isDeveloper || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, webBlocked, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Community member (in the guild - and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(discordId);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, webBlocked, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
+  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, webBlocked, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
 });
 
 // ─── UNIFIED AUDIT LOG (Administration → Audit Log, ownership tier) ───
@@ -12027,6 +12028,17 @@ const WebControl = mongoose.model('WebControl', new mongoose.Schema({}, { strict
 // refreshes every heartbeat; firstSeen/logins persist. Rows older than 7 days
 // are pruned by the endpoint so "recently online" stays meaningful.
 const WebPresence = mongoose.model('WebPresence', new mongoose.Schema({ discordId: String, guildId: String, username: String, globalName: String, avatar: String, role: String, section: String, lastSeen: Date, firstSeen: Date, logins: Number }, { strict: false }));
+// Website blacklist: blocked users can only reach the blocked page and appeal.
+const WebBlock = mongoose.model('WebBlock', new mongoose.Schema({ guildId: String, discordId: String, reason: String, blockedBy: String, blockedAt: Date, removedBy: String, removedAt: Date }, { strict: false }));
+const WebBlockAppeal = mongoose.model('WebBlockAppeal', new mongoose.Schema({ guildId: String, discordId: String, discordUsername: String, reason: String, status: String, decidedBy: String, decisionReason: String, createdAt: Date, decidedAt: Date }, { strict: false }));
+let _webBlockCache = { at: 0, ids: null };
+async function getWebBlockedIds() {
+  if (_webBlockCache.ids && Date.now() - _webBlockCache.at < 30000) return _webBlockCache.ids;
+  const rows = await WebBlock.find({ guildId: GUILD_ID, removedAt: null }).select('discordId').lean().catch(() => []);
+  _webBlockCache = { at: Date.now(), ids: new Set((rows || []).map((r) => String(r.discordId))) };
+  return _webBlockCache.ids;
+}
+async function isWebBlocked(discordId) { return (await getWebBlockedIds()).has(String(discordId || '')); }
 const PRESENCE_ONLINE_MS = 3 * 60 * 1000; // online = heartbeat in the last 3 minutes
 const PRESENCE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 // Website activity log + optional Components V2 webhook delivery. Only
@@ -12112,14 +12124,20 @@ async function getWebControlState() {
 async function webControlGate(req, res, next) {
   try {
     const path = (req.originalUrl || '').split('?')[0];
-    if (path === '/api/me/role' || path === '/api/webcontrol/status' || path === '/api/webcontrol/emergency-unlock' || path === '/api/presence/heartbeat') return next();
-    const state = await getWebControlState().catch(() => null);
-    if (!state || (!state.siteLocked && !state.lockedModules.length)) return next();
-    let sub = null;
+    if (path === '/api/me/role' || path === '/api/webcontrol/status' || path === '/api/webcontrol/emergency-unlock' || path === '/api/presence/heartbeat' || path === '/api/web-block/state' || path === '/api/web-block/appeal') return next();
+    // Website blacklist: a blocked user is locked out of everything except
+    // the block state + appeal routes above. The server owner is never
+    // blocked; developers are not blocked either (owner-managed staff).
     const h = req.headers.authorization;
+    let sub = null;
     if (h?.startsWith('Bearer ')) {
       try { const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET); if (d?.sub && d.type !== 'cad') sub = d.sub; } catch {}
     }
+    if (sub && sub !== (await getGuildOwnerId().catch(() => null)) && (await isWebBlocked(sub).catch(() => false))) {
+      return res.status(403).json({ error: 'Your access to the website has been blocked. You can appeal it from the blocked page.', webBlocked: true });
+    }
+    const state = await getWebControlState().catch(() => null);
+    if (!state || (!state.siteLocked && !state.lockedModules.length)) return next();
     if (sub && (sub === (await getGuildOwnerId().catch(() => null)) || await isWebDeveloper(sub).catch(() => false))) return next();
     if (state.siteLocked) return res.status(403).json({ error: 'The website is locked by the server owner - only they can access it right now.', webLocked: true });
     const mod = webModuleForApiPath(path);
@@ -12236,6 +12254,7 @@ async function syncDeveloperBotRole(discordId, grant) {
   }
 }
 require('./routes/developers')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit, fetchDiscordUserById, getGuildOwnerId, syncDeveloperBotRole, BOT_MANAGER_ROLE_ID });
+require('./routes/webBlock')(app, { GUILD_ID, WebBlock, WebBlockAppeal, getWebBlockedIds, requireServerOwner, requireRole, fetchDiscordUserById, writeAudit, getGuildOwnerId, isWebDeveloper });
 require('./routes/developerRanks')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit });
 app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
   try {
