@@ -1533,6 +1533,7 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
 // only, target must currently be in-game, kill/jail are written to the
 // punishment log like normal punishments.
 const playerActionCooldown = new Map();
+const RecentPlayerTarget = mongoose.model('RecentPlayerTarget', new mongoose.Schema({ guildId: String, staffId: String, robloxUsername: String, robloxId: String, action: String, at: Date }, { strict: false }));
 app.post('/api/erlc/player-action', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const action = String(req.body?.action || '');
@@ -1576,6 +1577,14 @@ app.post('/api/erlc/player-action', requireRole(STAFF_ROLES), async (req, res) =
       await sendChannelMessage(CH.ERLC_MOD_LOG, { components: [C.punishmentLogContainer(doc.toObject())] });
     }
     await writeAudit(req.userId, `erlc.${action}`, 'erlcPlayer', robloxUsername, { robloxId }).catch(() => null);
+    // Remember who this staff member last teleported to / acted on, so the
+    // Create Log username field can suggest them first.
+    await RecentPlayerTarget.updateOne(
+      { guildId: GUILD_ID, staffId: req.userId, robloxId: robloxId || robloxUsername },
+      { $set: { robloxUsername, robloxId: robloxId || null, action, at: new Date() } },
+      { upsert: true }
+    ).catch(() => null);
+    await RecentPlayerTarget.deleteMany({ guildId: GUILD_ID, staffId: req.userId, at: { $lt: new Date(Date.now() - 30 * 24 * 3600 * 1000) } }).catch(() => null);
     res.json({ success: true, action, robloxUsername, doc });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1639,11 +1648,26 @@ app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) =>
     for (const g of punNames) add({ username: g._id.u, robloxId: g._id.id || null, inGame: false, punishmentCount: g.count });
     let results = [...byKey.values()].slice(0, 20);
     results = await withAvatarUrls(results).catch(() => results);
-    res.json({ results: results.map((r) => ({ username: r.username, robloxId: r.robloxId || null, inGame: !!r.inGame, team: r.team || null, punishmentCount: r.punishmentCount || 0, avatarUrl: r.avatarUrl || null })) });
+    // Recently teleported-to / acted-on players by THIS staff member, first.
+    const recents = await RecentPlayerTarget.find({ guildId: GUILD_ID, staffId: req.userId }).sort({ at: -1 }).limit(5).lean().catch(() => []);
+    res.json({
+      results: results.map((r) => ({ username: r.username, robloxId: r.robloxId || null, inGame: !!r.inGame, team: r.team || null, punishmentCount: r.punishmentCount || 0, avatarUrl: r.avatarUrl || null })),
+      recents: recents.map((v) => ({ username: v.robloxUsername, robloxId: v.robloxId || null, action: v.action || null, at: v.at || null })),
+    });
   } catch (err) { console.error('[player-search]', err.message); res.status(500).json({ error: err.message, results: [] }); }
 });
-app.get('/api/erlc/player-punishments', requireRole(STAFF_ROLES), async (req, res) => {
+// Recently acted-on players (teleport/kill/jail) for the Create Log
+// username suggestions.
+app.get('/api/erlc/player-recents', requireRole(STAFF_ROLES), async (req, res) => {
   try {
+    const recents = await RecentPlayerTarget.find({ guildId: GUILD_ID, staffId: req.userId }).sort({ at: -1 }).limit(5).lean().catch(() => []);
+    const withAvatars = await withAvatarUrls(recents.map((v) => ({ username: v.robloxUsername, robloxId: v.robloxId || null }))).catch(() => []);
+    res.json({
+      recents: recents.map((v, i) => ({ username: v.robloxUsername, robloxId: v.robloxId || null, action: v.action || null, at: v.at || null, avatarUrl: withAvatars[i]?.avatarUrl || null })),
+    });
+  } catch (err) { res.json({ recents: [] }); }
+});
+app.get('/api/erlc/player-punishments', requireRole(STAFF_ROLES), async (req, res) => {  try {
     const username = String(req.query.username || '').trim();
     const robloxId = String(req.query.robloxId || '').trim();
     if (!username && !robloxId) return res.status(400).json({ error: 'username or robloxId required' });
