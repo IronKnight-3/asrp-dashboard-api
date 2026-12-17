@@ -77,7 +77,7 @@ module.exports = function registerDevelopers(app, deps) {
       // WebDeveloper record (utils/developerAccess.js) and applies every
       // permission except owner-only ones. Any old Manager role is removed.
       const botRoleSync = await syncDeveloperBotRole(discordId, false).catch(() => ({ ok: true }));
-      await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { rankId }).catch(() => {});
+      await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { rankId, rankName: rankDoc?.name || null }).catch(() => {});
       const rankDoc = rankId ? await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null) : null;
       const dm = await sendDeveloperDM(discordId, { rankName: rankDoc?.name || null, permissions: perms, catalog: PERMISSIONS, isNew: true, dashboardUrl: process.env.DASHBOARD_URL }).catch(() => null);
       res.json({ success: true, botRoleSync, github, dmSent: !!dm });
@@ -100,7 +100,7 @@ module.exports = function registerDevelopers(app, deps) {
       const perms = rankId ? ((await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null))?.permissions || []) : ['*'];
       const wantsGithub = perms.includes('*') || perms.includes('action:github');
       const github = await githubSync(process.env.GITHUB_REPO || 'IronKnight-3/aksrp-management', dev?.githubUsername, wantsGithub).catch(() => ({ ok: false, error: 'GitHub sync failed' }));
-      await writeAudit(req.userId, 'webcontrol.developer.rank', 'web_developer', discordId, { rankId }).catch(() => {});
+      await writeAudit(req.userId, 'webcontrol.developer.rank', 'web_developer', discordId, { rankId, rankName: rankDoc?.name || null }).catch(() => {});
       const rankDoc = rankId ? await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null) : null;
       const dm = await sendDeveloperDM(discordId, { rankName: rankDoc?.name || null, permissions: perms, catalog: PERMISSIONS, isNew: false, dashboardUrl: process.env.DASHBOARD_URL }).catch(() => null);
       res.json({ success: true, github, dmSent: !!dm });

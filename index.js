@@ -608,12 +608,25 @@ const ACTION_TEXT = {
   'settings.update': 'changed server settings', 'botcontrol.update': 'changed Bot Control settings',
   'rank-roles.update': 'changed rank roles', 'blacklist.add': 'blacklisted a user',
   'blacklist.remove': 'removed a blacklist entry',
+  'webcontrol.developer.rank': 'changed a developer rank',
+  'webcontrol.rank.create': 'created a developer rank',
+  'webcontrol.rank.update': 'edited a developer rank',
+  'webcontrol.rank.delete': 'deleted a developer rank',
+  'webcontrol.block.add': 'blocked a user from the website',
+  'webcontrol.block.remove': 'unblocked a user from the website',
+  'webcontrol.block.appeal.approved': 'approved a website block appeal',
+  'webcontrol.block.appeal.denied': 'denied a website block appeal',
+  'webcontrol.weblog.webhook': 'updated the Website logs webhook',
 };
 function actionText(action) {
   if (ACTION_TEXT[action]) return ACTION_TEXT[action];
   const parts = String(action || 'action').split('.');
   const [a, b, c] = parts;
   const verb = { create: 'created', update: 'updated', delete: 'deleted', add: 'added', remove: 'removed', approve: 'approved', deny: 'denied', void: 'voided', decide: 'decided', end: 'ended', reply: 'replied to', write: 'wrote', edit: 'edited', assign: 'assigned', block: 'blocked', unblock: 'unblocked', appeal: 'appealed' }[b] || (b ? b.replace(/[_-]/g, ' ') : 'changed');
+  // Bot log mirrors: "bot.log.invite_log" -> "server log: invite log".
+  if (a === 'bot' && b === 'log') return `posted a server log${c ? ` (${String(c).replace(/[_-]/g, ' ')})` : ''}`;
+  if (a === 'bot') return `used the bot${c ? ` (${String(c).replace(/[_-]/g, ' ')})` : ''}`;
+  if (a === 'erlc' && b === 'punishment') return `logged an ER:LC ${String(c || 'record').replace(/[_-]/g, ' ')}`;
   const area = String(a).replace(/[_-]/g, ' ');
   // Three-part actions (bot.log.<channel>, erlc.punishment.<type>,
   // cad.report_write) read best with the third part spelled out.
@@ -642,15 +655,11 @@ async function sendWebLogWebhook(entry) {
   const who = entry.actorName ? '@' + entry.actorName : entry.actorId || 'Someone';
   const detail = entry.targetType ? `${entry.targetType}${entry.targetId ? ' \u00b7 ' + entry.targetId : ''}` : '';
   const when = `${new Date(entry.timestamp).toLocaleString('en-US', { timeZone: 'UTC' })} UTC`;
-  // Components V2 layout: a heading, a divider and the details - no accent
-  // color, so there is no colored bar on the left of the message.
-  const container = {
+  const { buildWebLogMessage } = require('./utils/webLogMessage');
+  const DeveloperRank = mongoose.models.DeveloperRank || mongoose.model('DeveloperRank', new mongoose.Schema({}, { strict: false }));
+  const container = await buildWebLogMessage(entry, { actionText, discordUsernameFor, DeveloperRank }).catch(() => null) || {
     type: 17,
-    components: [
-      { type: 10, content: `## Website activity\n**${who}** ${actionText(entry.action)}` },
-      { type: 14, divider: true, spacing: 1 },
-      { type: 10, content: `${detail ? detail + '\n' : ''}# ${when}` },
-    ],
+    components: [{ type: 10, content: `## Website activity\n**${who}** ${actionText(entry.action)}` }],
   };
   const post = async (url, body) => {
     const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
