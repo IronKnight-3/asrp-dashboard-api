@@ -610,9 +610,14 @@ const ACTION_TEXT = {
 };
 function actionText(action) {
   if (ACTION_TEXT[action]) return ACTION_TEXT[action];
-  const [a, b] = String(action || 'action').split('.');
-  const verb = { create: 'created', update: 'updated', delete: 'deleted', add: 'added', remove: 'removed', approve: 'approved', deny: 'denied', void: 'voided', decide: 'decided', end: 'ended', reply: 'replied to' }[b] || (b ? b.replace(/[_-]/g, ' ') : 'changed');
-  return `${verb} ${String(a).replace(/[_-]/g, ' ')}`;
+  const parts = String(action || 'action').split('.');
+  const [a, b, c] = parts;
+  const verb = { create: 'created', update: 'updated', delete: 'deleted', add: 'added', remove: 'removed', approve: 'approved', deny: 'denied', void: 'voided', decide: 'decided', end: 'ended', reply: 'replied to', write: 'wrote', edit: 'edited', assign: 'assigned', block: 'blocked', unblock: 'unblocked', appeal: 'appealed' }[b] || (b ? b.replace(/[_-]/g, ' ') : 'changed');
+  const area = String(a).replace(/[_-]/g, ' ');
+  // Three-part actions (bot.log.<channel>, erlc.punishment.<type>,
+  // cad.report_write) read best with the third part spelled out.
+  const detail = c ? ` ${String(c).replace(/[_-]/g, ' ')}` : '';
+  return `${verb} ${area}${detail}`;
 }
 async function writeWebLog(actorId, action, targetType, targetId, meta) {
   const actorName = await discordUsernameFor(actorId).catch(() => null);
@@ -12292,7 +12297,12 @@ app.get('/api/webcontrol/weblog', requireServerOwner, async (req, res) => {
     res.json({
       entries: rows.map((e) => ({
         id: String(e._id), actorId: e.actorId || null, actorName: e.actorName || null,
-        action: e.action, text: actionText(e.action), targetType: e.targetType || null,
+        action: e.action,
+        // Bot mirrors can carry the full log text in meta.text - show it
+        // instead of the generic action label so entries stay readable.
+        text: (e.meta && e.meta.text) || actionText(e.action),
+        source: String(e.action || '').startsWith('bot.') ? 'bot' : String(e.action || '').startsWith('cad.') ? 'cad' : String(e.action || '').startsWith('erlc.') ? 'erlc' : 'dashboard',
+        targetType: e.targetType || null,
         targetId: e.targetId || null, timestamp: e.timestamp || null,
       })),
       webhook: { enabled: !!cfg?.enabled, url: cfg?.webhookUrl || null, updatedAt: cfg?.updatedAt || null, lastSentAt: cfg?.lastSentAt || null, lastError: cfg?.lastError || null, lastErrorAt: cfg?.lastErrorAt || null },
