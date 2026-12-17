@@ -1637,6 +1637,45 @@ app.get('/api/erlc/players', requireRole(STAFF_ROLES), async (req, res) => {
 // Anyone player search (in-game or not) + punishment history for
 // the staff Players panel. Search matches live players first, then
 // linked Verifications and punishment-log usernames.
+// Roblox-wide username search (any player, not just in-game ones) via
+// Roblox's public user search. An exact username match is tried first
+// (usernames endpoint) and pinned to the top. Cached for a minute per
+// query so typing in the dashboard never hammers Roblox.
+const _robloxSearchCache = new Map();
+async function searchRobloxUsers(q) {
+  const key = String(q || '').toLowerCase();
+  const hit = _robloxSearchCache.get(key);
+  if (hit && Date.now() - hit.at < 60000) return hit.rows;
+  try {
+    const hdr = { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (AKSRP dashboard)' };
+    const fetchJson = async (url, opts, tries = 2) => {
+      for (let i = 0; i < tries; i++) {
+        const r = await fetch(url, opts).catch(() => null);
+        if (!r) return null;
+        if (r.status === 429 && i < tries - 1) { await new Promise((ok) => setTimeout(ok, 600 + i * 900)); continue; }
+        if (!r.ok) return null;
+        return r.json().catch(() => null);
+      }
+      return null;
+    };
+    const [exactData, searchData] = await Promise.all([
+      fetchJson('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { ...hdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ usernames: [q], excludeBannedUsers: false }) }),
+      fetchJson(`https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(q)}&limit=10`, { headers: hdr }),
+    ]);
+    const exact = exactData?.data || [];
+    const found = searchData?.data || [];
+    const byId = new Map();
+    for (const u of [...exact, ...found]) {
+      if (!u || !u.name || byId.has(String(u.id))) continue;
+      byId.set(String(u.id), { username: u.name, robloxId: u.id ? String(u.id) : null, displayName: u.displayName || null, exact: exact.some((e) => String(e.id) === String(u.id)) });
+    }
+    const rows = [...byId.values()].sort((a, b) => Number(b.exact) - Number(a.exact)).slice(0, 10);
+    if (_robloxSearchCache.size > 500) _robloxSearchCache.clear();
+    _robloxSearchCache.set(key, { at: Date.now(), rows });
+    return rows;
+  } catch { return []; }
+}
+
 app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
@@ -1667,12 +1706,16 @@ app.get('/api/erlc/player-search', requireRole(STAFF_ROLES), async (req, res) =>
     ]);
     for (const v of vers) add({ username: v.robloxUsername, robloxId: v.robloxId || null, inGame: false });
     for (const g of punNames) add({ username: g._id.u, robloxId: g._id.id || null, inGame: false, punishmentCount: g.count });
+    // Every Roblox player, not just in-game ones: Roblox's own username
+    // search (exact/partial match on any account, online or not).
+    const robloxRows = await searchRobloxUsers(q);
+    for (const r of robloxRows) add({ username: r.username, robloxId: r.robloxId, inGame: false, displayName: r.displayName });
     let results = [...byKey.values()].slice(0, 20);
     results = await withAvatarUrls(results).catch(() => results);
     // Recently teleported-to / acted-on players by THIS staff member, first.
     const recents = await RecentPlayerTarget.find({ guildId: GUILD_ID, staffId: req.userId }).sort({ at: -1 }).limit(5).lean().catch(() => []);
     res.json({
-      results: results.map((r) => ({ username: r.username, robloxId: r.robloxId || null, inGame: !!r.inGame, team: r.team || null, punishmentCount: r.punishmentCount || 0, avatarUrl: r.avatarUrl || null })),
+      results: results.map((r) => ({ username: r.username, robloxId: r.robloxId || null, inGame: !!r.inGame, team: r.team || null, punishmentCount: r.punishmentCount || 0, displayName: r.displayName || null, avatarUrl: r.avatarUrl || null })),
       recents: recents.map((v) => ({ username: v.robloxUsername, robloxId: v.robloxId || null, action: v.action || null, at: v.at || null })),
     });
   } catch (err) { console.error('[player-search]', err.message); res.status(500).json({ error: err.message, results: [] }); }
