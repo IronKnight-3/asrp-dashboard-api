@@ -702,6 +702,10 @@ app.get('/api/me/role', async (req, res) => {
   const isServerOwner = (await getGuildOwnerId().catch(() => null)) === discordId;
   const isDeveloper = !isServerOwner && await isWebDeveloper(discordId).catch(() => false);
   if (isDeveloper) role = 'ownership';
+  // A developer's rank limits what they may open/change - the frontend hides
+  // sections and the API enforces the same keys in requireRole.
+  const devPermissions = isDeveloper ? (await getDeveloperPermissions(discordId).catch(() => null) || []) : null;
+  const devRank = isDeveloper ? (await getWebDeveloper(discordId).catch(() => null)) : null;
   const memberRoles = await getMemberRoleIds(discordId).catch(() => []);
   const staffFlags = discordStaffTierFlags(memberRoles, discordId);
   const highRankAccess = await userHighRankAccess(discordId, memberRoles).catch(() => false);
@@ -712,15 +716,15 @@ app.get('/api/me/role', async (req, res) => {
   const isDeptAdmin = ['ownership', 'administration', 'management'].includes(role) || memberRoles.includes(DEPT_ADMIN_ROLE_ID);
   const _wcState = await getWebControlState().catch(() => null);
   const webControl = isServerOwner || isDeveloper || !_wcState ? { siteLocked: false, lockedModules: [] } : { siteLocked: _wcState.siteLocked, lockedModules: _wcState.siteLocked ? [] : _wcState.lockedModules };
-  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
+  if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Community member (in the guild - and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
   const isMember = await getIsMember(discordId);
-  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
+  if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the
   // identity + Discord Staff flags are reported for /appeals.
-  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
+  return res.json({ role: null, isMember: false, isServerOwner, isDeveloper, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
 });
 
 // ─── UNIFIED AUDIT LOG (Administration → Audit Log, ownership tier) ───
@@ -12174,47 +12178,8 @@ async function syncDeveloperBotRole(discordId, grant) {
     return { ok: false, error: err.message };
   }
 }
-app.get('/api/webcontrol/developers', requirePhysicalOwner, async (req, res) => {
-  const list = await WebDeveloper.find({ guildId: GUILD_ID }).sort({ createdAt: 1 }).lean().catch(() => []);
-  const developers = await Promise.all((list || []).map(async (d) => {
-    const u = await fetchDiscordUserById(d.discordId).catch(() => null);
-    return { discordId: String(d.discordId), username: u?.username || null, globalName: u?.global_name || null, addedBy: d.addedBy || null, createdAt: d.createdAt || null };
-  }));
-  // Backfill: developers granted before bot-role sync existed get the
-  // bot Manager role now (best-effort, never fails the list).
-  for (const d of developers) { syncDeveloperBotRole(d.discordId, true).catch(() => {}); }
-  res.json({ developers, botManagerRoleId: BOT_MANAGER_ROLE_ID });
-});
-app.post('/api/webcontrol/developers', rateLimit('wc-developers', 60000, 5), requirePhysicalOwner, async (req, res) => {
-  try {
-    if (!developerPasswordOk(req.body?.password)) return res.status(401).json({ error: 'Invalid owner password.' });
-    const discordId = String(req.body?.discordId || '').trim();
-    if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Enter a valid Discord user ID.' });
-    const ownerId = await getGuildOwnerId().catch(() => null);
-    if (ownerId && discordId === ownerId) return res.status(400).json({ error: 'You are already the server owner.' });
-    await WebDeveloper.updateOne(
-      { guildId: GUILD_ID, discordId },
-      { $set: { guildId: GUILD_ID, discordId, addedBy: req.userId, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
-      { upsert: true }
-    );
-    invalidateWebDeveloperCache();
-    const botRoleSync = await syncDeveloperBotRole(discordId, true);
-    await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { botRoleSync: botRoleSync.ok ? 'granted' : `failed: ${botRoleSync.error}` }).catch(() => {});
-    res.json({ success: true, botRoleSync });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
-app.delete('/api/webcontrol/developers/:discordId', rateLimit('wc-developers', 60000, 5), requirePhysicalOwner, async (req, res) => {
-  try {
-    if (!developerPasswordOk(req.body?.password)) return res.status(401).json({ error: 'Invalid owner password.' });
-    const discordId = String(req.params.discordId || '').trim();
-    if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Invalid Discord user ID.' });
-    await WebDeveloper.deleteOne({ guildId: GUILD_ID, discordId });
-    invalidateWebDeveloperCache();
-    const botRoleSync = await syncDeveloperBotRole(discordId, false);
-    await writeAudit(req.userId, 'webcontrol.developer.remove', 'web_developer', discordId, { botRoleSync: botRoleSync.ok ? 'revoked' : `failed: ${botRoleSync.error}` }).catch(() => {});
-    res.json({ success: true, botRoleSync });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
+require('./routes/developers')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit, fetchDiscordUserById, getGuildOwnerId, syncDeveloperBotRole, BOT_MANAGER_ROLE_ID });
+require('./routes/developerRanks')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit });
 app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
   try {
     const cutoff = new Date(Date.now() - PRESENCE_KEEP_MS);
