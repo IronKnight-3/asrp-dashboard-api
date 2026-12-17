@@ -632,27 +632,44 @@ async function writeWebLog(actorId, action, targetType, targetId, meta) {
 }
 async function sendWebLogWebhook(entry) {
   const cfg = await WebLogConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
-  if (!cfg?.enabled || !cfg?.webhookUrl) return;
-  const lines = [`**${entry.actorName ? '@' + entry.actorName : entry.actorId || 'Someone'}** ${actionText(entry.action)}`];
-  if (entry.targetType) lines.push(`-# ${entry.targetType}${entry.targetId ? ' \u00b7 ' + entry.targetId : ''} \u00b7 ${new Date(entry.timestamp).toLocaleString('en-US', { timeZone: 'UTC' })} UTC`);
-  const payload = {
-    flags: 1 << 15, // IS_COMPONENTS_V2
+  if (!cfg?.enabled || !cfg?.webhookUrl) return null;
+  const who = entry.actorName ? '@' + entry.actorName : entry.actorId || 'Someone';
+  const detail = entry.targetType ? `${entry.targetType}${entry.targetId ? ' \u00b7 ' + entry.targetId : ''} \u00b7 ` : '';
+  const when = `${new Date(entry.timestamp).toLocaleString('en-US', { timeZone: 'UTC' })} UTC`;
+  const query = '?with_components=true';
+  const post = async (body) => {
+    const r = await fetch(cfg.webhookUrl + query, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+    if (!r) return { ok: false, status: 0, text: 'network error' };
+    return { ok: r.ok, status: r.status, text: r.ok ? '' : (await r.text().catch(() => '')).slice(0, 300) };
+  };
+  // Components V2 on a webhook: `with_components=true` in the URL and the
+  // IS_COMPONENTS_V2 flag INSIDE the message body (a top-level flags field
+  // is ignored by webhook execute, which is why nothing ever arrived).
+  let out = await post({
     allowed_mentions: { parse: [] },
+    flags: 1 << 15,
     components: [{
       type: 17,
       accent_color: 0xE11D48,
-      components: [{ type: 10, content: lines.join('\n') }],
+      components: [{ type: 10, content: `**${who}** ${actionText(entry.action)}\n-# ${detail}${when}` }],
     }],
-  };
-  const r = await fetch(cfg.webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).catch(() => null);
-  if (r && !r.ok) {
-    // Webhook is gone/renamed (404/401) - stop hammering it every event.
-    if (r.status === 404 || r.status === 401 || r.status === 403) {
-      await WebLogConfig.updateOne({ guildId: GUILD_ID }, { $set: { enabled: false } }).catch(() => null);
-    } else {
-      console.error('[WebLog] webhook', r.status, (await r.text().catch(() => '')).slice(0, 200));
-    }
+  });
+  if (!out.ok && out.status !== 401 && out.status !== 403 && out.status !== 404) {
+    // Fallback: a plain message is better than a lost log.
+    const plain = await post({ allowed_mentions: { parse: [] }, content: `**${who}** ${actionText(entry.action)} - ${detail}${when}` });
+    if (plain.ok) out = plain;
   }
+  // Record the outcome so Web Control can show whether delivery works.
+  await WebLogConfig.updateOne(
+    { guildId: GUILD_ID },
+    { $set: out.ok ? { lastSentAt: new Date(), lastError: null } : { lastError: `Discord rejected the webhook (HTTP ${out.status}): ${out.text || 'no details'}`, lastErrorAt: new Date() } }
+  ).catch(() => null);
+  // Webhook is gone/renamed (404/401) - stop hammering it every event.
+  if (out.status === 404 || out.status === 401 || out.status === 403) {
+    await WebLogConfig.updateOne({ guildId: GUILD_ID }, { $set: { enabled: false } }).catch(() => null);
+  }
+  if (!out.ok) console.error('[WebLog] webhook failed', out.status, out.text);
+  return out;
 }
 
 // ─── AUTH ───
@@ -12237,12 +12254,11 @@ app.get('/api/webcontrol/weblog', requireServerOwner, async (req, res) => {
         action: e.action, text: actionText(e.action), targetType: e.targetType || null,
         targetId: e.targetId || null, timestamp: e.timestamp || null,
       })),
-      webhook: { enabled: !!cfg?.enabled, url: cfg?.webhookUrl || null, updatedAt: cfg?.updatedAt || null },
+      webhook: { enabled: !!cfg?.enabled, url: cfg?.webhookUrl || null, updatedAt: cfg?.updatedAt || null, lastSentAt: cfg?.lastSentAt || null, lastError: cfg?.lastError || null, lastErrorAt: cfg?.lastErrorAt || null },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.put('/api/webcontrol/weblog/webhook', requireServerOwner, async (req, res) => {
-  try {
+app.put('/api/webcontrol/weblog/webhook', requireServerOwner, async (req, res) => {  try {
     const raw = String(req.body?.webhookUrl || '').trim();
     const enabled = !!req.body?.enabled;
     if (raw && !/^https:\/\/(canary\.|ptb\.)?discord(app)?\.com\/api\/webhooks\/\d+\//.test(raw)) {
@@ -12260,6 +12276,18 @@ app.put('/api/webcontrol/weblog/webhook', requireServerOwner, async (req, res) =
     ).catch(() => null);
     await writeAudit(req.userId, 'webcontrol.weblog.webhook', 'webcontrol', GUILD_ID, { enabled, hasUrl: !!raw }).catch(() => {});
     res.json({ success: true, webhook: { enabled, url: raw || null } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// Send a test entry through the saved webhook so the owner can confirm
+// delivery works (and see Discord's exact error when it doesn't).
+app.post('/api/webcontrol/weblog/webhook/test', requireServerOwner, async (req, res) => {
+  try {
+    const cfg = await WebLogConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
+    if (!cfg?.webhookUrl) return res.status(400).json({ error: 'Save a webhook URL first.' });
+    const entry = { actorId: req.userId, actorName: await discordUsernameFor(req.userId).catch(() => null), action: 'webcontrol.weblog.test', targetType: 'webcontrol', targetId: GUILD_ID, meta: {}, timestamp: new Date() };
+    const out = await sendWebLogWebhook(entry);
+    if (!out?.ok) return res.status(502).json({ error: `Discord rejected the webhook (HTTP ${out?.status || '?'}): ${out?.text || 'no details'}` });
+    res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/admin/webcontrol', requireServerOwner, async (req, res) => {
