@@ -634,41 +634,55 @@ async function sendWebLogWebhook(entry) {
   const cfg = await WebLogConfig.findOne({ guildId: GUILD_ID }).lean().catch(() => null);
   if (!cfg?.enabled || !cfg?.webhookUrl) return null;
   const who = entry.actorName ? '@' + entry.actorName : entry.actorId || 'Someone';
-  const detail = entry.targetType ? `${entry.targetType}${entry.targetId ? ' \u00b7 ' + entry.targetId : ''} \u00b7 ` : '';
+  const detail = entry.targetType ? `${entry.targetType}${entry.targetId ? ' \u00b7 ' + entry.targetId : ''}` : '';
   const when = `${new Date(entry.timestamp).toLocaleString('en-US', { timeZone: 'UTC' })} UTC`;
-  const query = '?with_components=true';
-  const post = async (body) => {
-    const r = await fetch(cfg.webhookUrl + query, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+  // Components V2 layout: a heading, a divider and the details - no accent
+  // color, so there is no colored bar on the left of the message.
+  const container = {
+    type: 17,
+    components: [
+      { type: 10, content: `## Website activity\n**${who}** ${actionText(entry.action)}` },
+      { type: 14, divider: true, spacing: 1 },
+      { type: 10, content: `${detail ? detail + '\n' : ''}# ${when}` },
+    ],
+  };
+  const post = async (url, body) => {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
     if (!r) return { ok: false, status: 0, text: 'network error' };
     return { ok: r.ok, status: r.status, text: r.ok ? '' : (await r.text().catch(() => '')).slice(0, 300) };
   };
-  // Components V2 on a webhook: `with_components=true` in the URL and the
-  // IS_COMPONENTS_V2 flag INSIDE the message body (a top-level flags field
-  // is ignored by webhook execute, which is why nothing ever arrived).
-  let out = await post({
-    allowed_mentions: { parse: [] },
-    flags: 1 << 15,
-    components: [{
-      type: 17,
-      accent_color: 0xE11D48,
-      components: [{ type: 10, content: `**${who}** ${actionText(entry.action)}\n-# ${detail}${when}` }],
-    }],
-  });
-  if (!out.ok && out.status !== 401 && out.status !== 403 && out.status !== 404) {
+  // Discord has shifted how webhooks accept Components V2, so try the
+  // documented variants in order and stop at the first that delivers.
+  // The first failure's exact error is kept for Web Control's status line.
+  const attempts = [
+    () => post(cfg.webhookUrl + '?with_components=true', { allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }),
+    () => post(cfg.webhookUrl + '?with_components=true', { allowed_mentions: { parse: [] }, components: [container] }),
+    () => post(cfg.webhookUrl, { allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }),
+    () => post(cfg.webhookUrl + '?wait=true', { allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }),
+  ];
+  let out = { ok: false, status: 0, text: 'not attempted' };
+  const errors = [];
+  for (const attempt of attempts) {
+    const r = await attempt();
+    if (r.ok) { out = r; break; }
+    errors.push(`HTTP ${r.status}: ${r.text || 'no details'}`);
+    if (r.status === 401 || r.status === 403 || r.status === 404) { out = r; break; } // webhook gone - stop
+    out = r;
+  }
+  if (!out.ok) {
     // Fallback: a plain message is better than a lost log.
-    const plain = await post({ allowed_mentions: { parse: [] }, content: `**${who}** ${actionText(entry.action)} - ${detail}${when}` });
-    if (plain.ok) out = plain;
+    const plain = await post(cfg.webhookUrl, { allowed_mentions: { parse: [] }, content: `**${who}** ${actionText(entry.action)} - ${detail ? detail + ' - ' : ''}${when}` });
+    if (plain.ok) out = { ...plain, fallback: true };
   }
   // Record the outcome so Web Control can show whether delivery works.
   await WebLogConfig.updateOne(
     { guildId: GUILD_ID },
-    { $set: out.ok ? { lastSentAt: new Date(), lastError: null } : { lastError: `Discord rejected the webhook (HTTP ${out.status}): ${out.text || 'no details'}`, lastErrorAt: new Date() } }
+    { $set: out.ok ? { lastSentAt: new Date(), lastError: out.fallback ? `Delivered as a plain message - Components V2 was rejected (${errors[0] || 'unknown reason'}).` : null } : { lastError: `Discord rejected the webhook: ${errors[0] || `HTTP ${out.status}`}`, lastErrorAt: new Date() } }
   ).catch(() => null);
-  // Webhook is gone/renamed (404/401) - stop hammering it every event.
   if (out.status === 404 || out.status === 401 || out.status === 403) {
     await WebLogConfig.updateOne({ guildId: GUILD_ID }, { $set: { enabled: false } }).catch(() => null);
   }
-  if (!out.ok) console.error('[WebLog] webhook failed', out.status, out.text);
+  if (!out.ok) console.error('[WebLog] webhook failed', errors.join(' | '));
   return out;
 }
 
