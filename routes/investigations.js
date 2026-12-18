@@ -181,6 +181,15 @@ module.exports = function registerInvestigationRoutes(app, deps) {
 
       await Investigation.updateOne({ guildId: GUILD_ID, _id: inv._id }, update);
       const fresh = await Investigation.findById(inv._id).lean();
+       // Sync Discord ticket embed progress when it changes.
+       if (set.progress && fresh && fresh.ticketChannelId && fresh.ticketMessageId) {
+         try {
+           const nt = require('../utils/investigationNotify');
+           const container = nt.investigationTicketContainer(fresh, fresh.userId, nt.dashboardBase());
+           const discord = require("../utils/discord");
+           await discord.editChannelMessage(fresh.ticketChannelId, fresh.ticketMessageId, { components: [container] }).catch(() => null);
+         } catch (e) { console.warn('[Investigations] ticket embed sync failed:', e && e.message); }
+       }
       await writeAudit(req.userId, 'investigation.update', 'investigation', String(inv._id), { keys: Object.keys(update) }).catch(() => null);
       res.json({ success: true, investigation: fresh });
     } catch (err) { res.status(500).json({ error: err.message }); }
