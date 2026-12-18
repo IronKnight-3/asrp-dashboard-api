@@ -7418,7 +7418,7 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
   );
   const opening = await sendChannelMessage(channel.id, { components: [container], mentionUsers: [targetId], mentionRoles: [INVESTIGATION_TICKET_ROLE_ID] }).catch(() => null);
   if (opening?.id) await persistFields(Ticket, ticket, { openingMessageId: opening.id }).catch(() => null);
-  return { ticketId: String(ticket._id), channelId: channel.id };
+  return { ticketId: String(ticket._id), ticketChannelId: channel.id };
 }
 
 // Evidence upload: the file is posted only to obtain a stable Discord
