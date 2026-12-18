@@ -2903,7 +2903,6 @@ async function saveEmbedButtonResponses(components) {
   walk(components);
   for (const btn of found) {
     const customId = String(btn.customId || '').trim().slice(0, 100);
-      console.log("[saveBtn] btn customId=", btn.customId, "hasResponse=", !!btn.response?.components?.length);
     if (!customId || !Array.isArray(btn.response?.components) || !btn.response.components.length) continue;
     const comps = buildV2Message(btn.response.components, '').components;
     if (!comps || !comps.length) continue;
