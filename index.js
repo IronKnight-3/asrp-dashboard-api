@@ -2773,7 +2773,7 @@ function dcButton(b) {
 function dcSelect(s) {
   const typeMap = { string: 3, user: 5, role: 6, mentionable: 7, channel: 8 };
   const type = typeMap[s?.selectType] || 3;
-  const _cid = String(s?.customId || '').trim().slice(0, 100); const out = { type, custom_id: (_cid.length >= 5 ? _cid : ('v2sel_' + Math.random().toString(36).slice(2, 10))) };
+  const _cid = String(s?.customId || '').trim().slice(0, 100); const _finalCid = (_cid.length >= 5 ? _cid : ('v2sel_' + Math.random().toString(36).slice(2, 10))); if (s && !_cid) s.customId = _finalCid; const out = { type, custom_id: _finalCid };
   const ph = String(s?.placeholder || '').slice(0, 150); if (ph) out.placeholder = ph;
   let minV = parseInt(s?.minValues, 10); if (!Number.isInteger(minV) || minV < 1) minV = 1;
   let maxV = parseInt(s?.maxValues, 10); if (!Number.isInteger(maxV) || maxV < 1) maxV = 1;
@@ -2874,7 +2874,7 @@ async function saveEmbedMenuResponses(components) {
   };
   walk(components);
   for (const sel of found) {
-    const customId = String(sel.customId || '').trim().slice(0, 100);
+    const customId = String(sel.customId || '').trim().slice(0, 100) || ('v2sel_' + Math.random().toString(36).slice(2, 10));
     if (!customId || (sel.selectType || 'string') !== 'string') continue;
     const responses = {};
     for (const o of (Array.isArray(sel.options) ? sel.options : [])) {
