@@ -714,31 +714,34 @@ async function sendWebLogWebhook(entry) {
   };
   // Discord has shifted how webhooks accept Components V2, so try the
   // documented variants in order and stop at the first that delivers.
-  // The first failure's exact error is kept for Web Control's status line.
+  // Some variants can "succeed" while Discord ignores the payload and
+  // posts nothing usable, so the first success is only trusted when a
+  // V2-flagged attempt delivered.
   const attempts = [
-    () => post(cfg.webhookUrl + '?with_components=true', { allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }),
-    () => post(cfg.webhookUrl + '?with_components=true', { allowed_mentions: { parse: [] }, components: [container] }),
-    () => post(cfg.webhookUrl, { allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }),
-    () => post(cfg.webhookUrl + '?wait=true', { allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }),
+    { v2: true, body: () => ({ allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }), url: (u) => u + '?with_components=true&wait=true' },
+    { v2: true, body: () => ({ allowed_mentions: { parse: [] }, components: [container] }), url: (u) => u + '?with_components=true&wait=true' },
+    { v2: true, body: () => ({ allowed_mentions: { parse: [] }, flags: 1 << 15, components: [container] }), url: (u) => u },
   ];
   let out = { ok: false, status: 0, text: 'not attempted' };
   const errors = [];
   for (const attempt of attempts) {
-    const r = await attempt();
+    const r = await post(attempt.url(cfg.webhookUrl), attempt.body());
     if (r.ok) { out = r; break; }
     errors.push(`HTTP ${r.status}: ${r.text || 'no details'}`);
     if (r.status === 401 || r.status === 403 || r.status === 404) { out = r; break; } // webhook gone - stop
     out = r;
   }
   if (!out.ok) {
-    // Fallback: a plain message is better than a lost log.
+    // Fallback: a plain message is better than a lost log. It is marked
+    // as such so Web Control keeps showing the V2 error - a fallback is
+    // NOT a working webhook.
     const plain = await post(cfg.webhookUrl, { allowed_mentions: { parse: [] }, content: `**${who}** ${actionText(entry.action)} - ${detail ? detail + ' - ' : ''}${when}` });
     if (plain.ok) out = { ...plain, fallback: true };
   }
   // Record the outcome so Web Control can show whether delivery works.
   await WebLogConfig.updateOne(
     { guildId: GUILD_ID },
-    { $set: out.ok ? { lastSentAt: new Date(), lastError: out.fallback ? `Delivered as a plain message - Components V2 was rejected (${errors[0] || 'unknown reason'}).` : null } : { lastError: `Discord rejected the webhook: ${errors[0] || `HTTP ${out.status}`}`, lastErrorAt: new Date() } }
+    { $set: out.ok && !out.fallback ? { lastSentAt: new Date(), lastError: null } : { lastError: `Components V2 was rejected (${errors[0] || `HTTP ${out.status}`})${out.fallback ? ' - sent as a plain message instead' : ''}.`, lastErrorAt: new Date() } }
   ).catch(() => null);
   if (out.status === 404 || out.status === 401 || out.status === 403) {
     await WebLogConfig.updateOne({ guildId: GUILD_ID }, { $set: { enabled: false } }).catch(() => null);
@@ -12389,12 +12392,6 @@ require('./routes/developers')(app, { GUILD_ID, requirePhysicalOwner, developerP
 require('./routes/webBlock')(app, { GUILD_ID, WebBlock, WebBlockAppeal, getWebBlockedIds, invalidateWebBlockCache, ACTIVE_BLOCK, requireServerOwner, requireRole, fetchDiscordUserById, writeAudit, getGuildOwnerId, isWebDeveloper });
 // Investigation routes (staff investigation files: history, notes,
 // evidence, progress, result; ticket embed + member DM on create).
-registerInvestigationRoutes(app, {
-  GUILD_ID, Investigation, StaffInfraction, DiscordStaffInfraction, Promotion,
-  StaffTraining, Shift, ModCase, ApplicationSubmission, Ticket,
-  requireRole, requireMember, getUserRole, fetchDiscordUserById, getGuildOwnerId,
-  writeAudit, discordRest, investigationNotify: require('./utils/investigationNotify'),
-});
 require('./routes/developerRanks')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit });
 app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
   try {
@@ -12473,6 +12470,8 @@ app.post('/api/webcontrol/weblog/webhook/test', requireServerOwner, async (req, 
     const entry = { actorId: req.userId, actorName: await discordUsernameFor(req.userId).catch(() => null), action: 'webcontrol.weblog.test', targetType: 'webcontrol', targetId: GUILD_ID, meta: {}, timestamp: new Date() };
     const out = await sendWebLogWebhook(entry);
     if (!out?.ok) return res.status(502).json({ error: `Discord rejected the webhook (HTTP ${out?.status || '?'}): ${out?.text || 'no details'}` });
+    // A plain-message fallback is not a working V2 webhook - say so.
+    if (out.fallback) return res.status(502).json({ error: 'Components V2 was rejected, so the entry was sent as a plain message. See the Web Control status line for Discord\'s exact error.' });
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -13934,6 +13933,15 @@ app.get('/api/management/funnel', requireRole(MGMT_ROLES), async (req, res) => {
 });
 
 // JSON 404 for anything unmatched (keeps the frontend proxy from surfacing raw Express HTML).
+// Investigation routes are mounted last: they need models declared
+// later in this file (StaffTraining, ApplicationSubmission, ...).
+registerInvestigationRoutes(app, {
+  GUILD_ID, Investigation, StaffInfraction, DiscordStaffInfraction, Promotion,
+  StaffTraining, Shift, ModCase, ApplicationSubmission, Ticket,
+  requireRole, requireMember, getUserRole, fetchDiscordUserById, getGuildOwnerId,
+  writeAudit, discordRest, investigationNotify: require('./utils/investigationNotify'),
+});
+
 app.use((req, res) => res.status(404).json({ error: 'Not found.' }));
 
 const _httpServer = app.listen(PORT, '0.0.0.0', () => console.log(`API running on port ${PORT}`));
@@ -14077,3 +14085,4 @@ attachRealtime(_httpServer, {
     _fp(Partnership, { guildId: null }),
   ]),
 });
+

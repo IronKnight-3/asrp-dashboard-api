@@ -76,12 +76,13 @@ async function buildWebLogMessage(entry, ctx) {
     type: 17,
     accent_color: style.color,
     components: [
-      {
-        type: 9, // section
-        components: [{ type: 10, content: lines.join('\n') }],
-        accessory: { type: 11, media: { url: 'https://cdn.discordapp.com/embed/avatars/0.png' }, description: style.label },
-      },
-      { type: 1, components: [{ type: 2, style: 2, label: style.label, custom_id: `weblog_${source}`, disabled: true }] },
+      // Plain text + divider only. Discord rejects the whole container
+      // (400 {"components":["0"]}) for children it cannot validate, and a
+      // disabled button in an ActionRow is one of those - the source label
+      // is not worth losing the log over.
+      { type: 10, content: lines.join('\n') },
+      { type: 14, divider: true, spacing: 1 },
+      { type: 10, content: `-# Source: **${style.label}**` },
     ],
   };
 }

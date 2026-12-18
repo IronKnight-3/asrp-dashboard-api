@@ -22,34 +22,27 @@ module.exports = function registerWebBlock(app, deps) {
     const row = await WebBlock.findOne({ guildId: GUILD_ID, discordId: sub, ...ACTIVE_BLOCK }).select('reason blockedAt').lean().catch(() => null);
     if (!row) return res.json({ blocked: false });
     const appeal = await WebBlockAppeal.findOne({ guildId: GUILD_ID, discordId: sub, status: 'pending' }).sort({ createdAt: -1 }).lean().catch(() => null);
-    // Send DM to the blocked user
+    // Tell the blocked user once per block (not on every page load), in
+    // Components V2 like the rest of the bot's DMs.
     try {
-      const { sendDM } = require("./utils/discord");
-      const dmComponents = [
-        new (require("./components").ContainerBuilder)()
-          .addTextDisplayComponents(
-            new (require("./components").TextDisplayBuilder).setContent(
-              "# Website Access Blocked"
-            )
-          )
-          .addTextDisplayComponents(
-            new (require("./components").TextDisplayBuilder).setContent(
-              "You have been blocked from the AKSRP website.
-
-" +
-              (row.reason ? "**Reason:** " + row.reason + "
-
-" : "") +
-              "* **Case ID:** ` + (row._id?.toString().slice(0, 8) || 'N/A') + ` +
-              "* **Appeal:* You can submit an appeal from the blocked page on the website." +
-              (appeal ? "
-* **Pending appeal exists" : "")
-            )
-          )
-      ];
-      await sendDM(sub, dmComponents).catch(() => null);
+      const lastAt = row.dmSentAt ? new Date(row.dmSentAt).getTime() : 0;
+      const blockedAt = row.blockedAt ? new Date(row.blockedAt).getTime() : 0;
+      if (blockedAt && lastAt < blockedAt) {
+        const C = require('../utils/components');
+        const { sendDM } = require('../utils/discord');
+        const lines = [
+          'You have been blocked from the AKSRP website.',
+          row.reason ? `**Reason:** ${row.reason}` : null,
+          `**Case ID:** \`${row._id ? String(row._id).slice(0, 8) : 'N/A'}\``,
+          appeal ? '**Pending appeal:** yes - the staff team is reviewing it.' : 'You can submit an appeal from the blocked page on the website.',
+        ].filter(Boolean);
+        const sent = await sendDM(sub, {
+          components: [C.container(C.text('# Website Access Blocked'), C.separator(), C.text(lines.join('\n').slice(0, 3800)))],
+        }).catch(() => null);
+        if (sent) await WebBlock.updateOne({ _id: row._id }, { $set: { dmSentAt: new Date() } }).catch(() => null);
+      }
     } catch (e) {
-      console.error("[WebBlock] DM send failed:", e.message);
+      console.error('[WebBlock] DM send failed:', e.message);
     }
     res.json({ blocked: true, reason: row.reason || null, blockedAt: row.blockedAt || null, pendingAppeal: !!appeal, appealId: appeal ? String(appeal._id) : null });
   });
