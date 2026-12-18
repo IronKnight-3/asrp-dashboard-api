@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const crypto = require('crypto');
 const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache, getDeveloperPermissions, getWebDeveloper } = require('./middleware/auth');
+const registerInvestigationRoutes = require('./routes/investigations');
 const { attachRealtime, mintTicket } = require('./realtime');
 const { lookupRobloxUsername, searchRobloxUsers } = require('./lib/roblox');
 const jwt = require('jsonwebtoken');
@@ -390,6 +391,38 @@ const Promotion = mongoose.model('Promotion', new mongoose.Schema({}, { strict: 
 const GuildConfig = mongoose.model('GuildConfig', new mongoose.Schema({}, { strict: false })); // bot guildconfigs (settings.erlcApiKey)
 const Quota = mongoose.model('Quota', new mongoose.Schema({}, { strict: false }));
 const AuditLog = mongoose.model('AuditLog', new mongoose.Schema({}, { strict: false }));
+
+const Investigation = mongoose.model('Investigation', new mongoose.Schema({
+  userId: { type: String, index: true },
+  guildId: { type: String, index: true },
+  status: { type: String, default: 'open' }, // open, closed, archived
+  type: { type: String, default: 'general' }, // general, promotion-review, etc
+  startedBy: { type: String, ref: 'User' },
+  startedAt: { type: Date, default: Date.now },
+  closedAt: { type: Date },
+  closedBy: { type: String, ref: 'User' },
+  // Progress status
+  progress: { type: String, default: 'investigating' }, // investigating, choosing-result, on-break, resolved
+  // Metadata
+  title: { type: String },
+  reason: { type: String },
+  // Related data
+  relatedPromotions: [{ type: String }], // promotion IDs
+  relatedInfractions: [{ type: String }], // infraction IDs
+  relatedShifts: [{ type: String }], // shift IDs
+  relatedTrainings: [{ type: String }], // training IDs
+  // Notes and evidence
+  notes: [{ author: String, text: String, createdAt: Date }],
+  evidence: [{ name: String, url: String, addedBy: String, addedAt: Date }],
+  // Access control
+  visibleTo: { type: String, default: 'highrank' }, // highrank, ownership, management
+  // Investigation results
+  result: { type: String }, // none, warning, kick, ban, unban, etc
+  resultNotes: { type: String },
+  // Appeal info
+  appealDeadline: { type: Date },
+  appealStatus: { type: String, default: 'none' } // none, pending, approved, rejected
+}, { strict: false }));
 const Ticket = mongoose.model('Ticket', new mongoose.Schema({}, { strict: false }));
 const TicketCounter = mongoose.model('TicketCounter', new mongoose.Schema({}, { strict: false }));
 // Personal settings (dashboard Settings page). Same collection name the bot
@@ -12301,6 +12334,8 @@ async function syncDeveloperBotRole(discordId, grant) {
 }
 require('./routes/developers')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit, fetchDiscordUserById, getGuildOwnerId, syncDeveloperBotRole, BOT_MANAGER_ROLE_ID });
 require('./routes/webBlock')(app, { GUILD_ID, WebBlock, WebBlockAppeal, getWebBlockedIds, invalidateWebBlockCache, ACTIVE_BLOCK, requireServerOwner, requireRole, fetchDiscordUserById, writeAudit, getGuildOwnerId, isWebDeveloper });
+n// Investigation routes
+registerInvestigationRoutes(app, deps);
 require('./routes/developerRanks')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit });
 app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
   try {
