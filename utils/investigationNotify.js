@@ -35,7 +35,7 @@ function investigationTicketContainer(inv, userId, baseUrl) {
     C.text('-# Open the investigation file below to review promotions, infractions, training/shift history, and to add notes or evidence.'),
   ];
   // Link buttons sit directly in the container for Components V2.
-  parts.push(C.button({ label: 'Open investigation file', style: C.BTN_STYLE.LINK, url: fileUrl }));
+  parts.push(C.actionRow(C.button({ label: 'Open investigation file', style: C.BTN_STYLE.LINK, url: fileUrl })));
   return C.container(...parts);
 }
 
@@ -48,7 +48,7 @@ function investigationMemberContainer(inv, baseUrl) {
     C.separator(),
     C.text(`An investigation has been opened regarding your staff conduct.\n\n* **Current status:** \`${progress}\`\n\n-# You will be contacted with the result. You can follow progress on the website.`),
   ];
-  parts.push(C.button({ label: 'View investigation progress', style: C.BTN_STYLE.LINK, url: fileUrl }));
+  parts.push(C.actionRow(C.button({ label: 'View investigation progress', style: C.BTN_STYLE.LINK, url: fileUrl })));
   return C.container(...parts);
 }
 

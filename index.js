@@ -7382,6 +7382,7 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
     extraViewerIds: issuerId && issuerId !== targetId ? [issuerId] : [],
     status: 'open', createdAt: new Date(),
   });
+  const fileUrl = `${dashboardBaseUrl()}/investigations?id=${targetId}`;
   const verif = await Verification.findOne({ discordId: targetId }).lean().catch(() => null);
   const robloxLine = verif?.robloxId ? `[${verif.robloxId}](https://www.roblox.com/users/${verif.robloxId}/profile)` : '*Not linked*';
   const container = C.container(
@@ -13939,7 +13940,7 @@ registerInvestigationRoutes(app, {
   GUILD_ID, Investigation, StaffInfraction, DiscordStaffInfraction, Promotion,
   StaffTraining, Shift, ModCase, ApplicationSubmission, Ticket,
   requireRole, requireMember, getUserRole, fetchDiscordUserById, getGuildOwnerId,
-  writeAudit, discordRest, investigationNotify: require('./utils/investigationNotify'),
+  writeAudit, discordRest, endInfractionCore, investigationNotify: require('./utils/investigationNotify'),
 });
 
 app.use((req, res) => res.status(404).json({ error: 'Not found.' }));

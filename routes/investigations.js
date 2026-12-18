@@ -16,7 +16,7 @@ module.exports = function registerInvestigationRoutes(app, deps) {
     GUILD_ID, Investigation, StaffInfraction, DiscordStaffInfraction, Promotion,
     StaffTraining, Shift, ModCase, ApplicationSubmission, Ticket,
     requireRole, requireMember, getUserRole, fetchDiscordUserById, getGuildOwnerId,
-    writeAudit, investigationNotify,
+    writeAudit, endInfractionCore, investigationNotify,
   } = deps;
 
   const jwt = require('jsonwebtoken');
@@ -89,9 +89,12 @@ module.exports = function registerInvestigationRoutes(app, deps) {
   app.get('/api/investigations/recent', requireRole(WORKER_TIERS), async (req, res) => {
     try {
       const role = req.userRole || await getUserRole(req.userId).catch(() => null);
+      const canSeeArchived = role === 'ownership' || role === 'management';
       const filter = {
         guildId: GUILD_ID,
-        $or: [{ status: 'open' }, { visibleTo: { $ne: 'ownership' } }],
+        $or: canSeeArchived
+          ? [{ status: 'open' }, { visibleTo: { $ne: 'ownership' } }, { visibleTo: 'ownership' }]
+          : [{ status: 'open' }, { visibleTo: { $ne: 'ownership' } }],
       };
       if (role === 'moderation') filter.startedBy = String(req.userId);
       const rows = await Investigation.find(filter).sort({ status: 1, startedAt: -1 }).limit(40)
@@ -197,6 +200,16 @@ module.exports = function registerInvestigationRoutes(app, deps) {
       const inv = await Investigation.findOne({ guildId: GUILD_ID, _id: req.params.id }).lean().catch(() => null);
       if (!inv) return res.status(404).json({ error: 'Investigation not found.' });
       if (inv.status !== 'open') return res.status(400).json({ error: 'This investigation is already closed.' });
+      // Restore the stripped staff roles: end the underlying investigation
+      // infraction so endInfractionCore runs the role-restore flow.
+      try {
+        if (inv.infractionId) {
+          const doc = await StaffInfraction.findById(inv.infractionId).catch(() => null);
+          if (doc && doc.status === 'active') {
+            await endInfractionCore(doc, { status: 'lifted', actorId: req.userId, reason: 'Investigation concluded' }).catch(() => null);
+          }
+        }
+      } catch (e) { console.error('[Investigations] role restore failed:', e.message); }
       await Investigation.updateOne({ _id: inv._id }, { $set: {
         status: 'closed', progress: 'resolved', closedAt: new Date(), closedBy: req.userId, result,
         resultNotes: resultNotes || null,
