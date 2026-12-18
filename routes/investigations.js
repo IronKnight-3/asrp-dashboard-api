@@ -187,7 +187,7 @@ module.exports = function registerInvestigationRoutes(app, deps) {
            const nt = require('../utils/investigationNotify');
            const container = nt.investigationTicketContainer(fresh, fresh.userId, nt.dashboardBase());
            const discord = require("../utils/discord");
-           await discord.editChannelMessage(fresh.ticketChannelId, fresh.ticketMessageId, { components: [container] }).catch(() => null);
+           await discord.editChannelMessage(fresh.ticketChannelId, fresh.ticketMessageId, { components: [container], flags: 1 << 15 }).catch(() => null);
          } catch (e) { console.warn('[Investigations] ticket embed sync failed:', e && e.message); }
        }
       await writeAudit(req.userId, 'investigation.update', 'investigation', String(inv._id), { keys: Object.keys(update) }).catch(() => null);

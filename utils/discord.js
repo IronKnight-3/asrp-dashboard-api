@@ -58,13 +58,14 @@ async function sendChannelMessage(channelId, { components, content = '', mention
 
 // Edit an existing message. Do NOT pass flags - the message already carries
 // FLAGS_COMPONENTS_V2 from creation; re-setting it on PATCH is rejected by Discord.
-async function editChannelMessage(channelId, messageId, { components, content = '', mentionRoles = [], mentionUsers = [] }) {
+async function editChannelMessage(channelId, messageId, { components, content = '', mentionRoles = [], mentionUsers = [], flags = null }) {
   const comps = [...(components || [])];
   if (content) comps.unshift(textDisplay(content));
   const body = {
     components: comps,
     allowed_mentions: { roles: mentionRoles, users: mentionUsers },
   };
+  if (flags) body.flags = flags;
   const res = await fetch(`${API}/channels/${channelId}/messages/${messageId}`, {
     method: 'PATCH', headers: headers(), body: JSON.stringify(body),
   });
