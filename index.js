@@ -2782,7 +2782,7 @@ function dcSelect(s) {
   if (s?.disabled === true) out.disabled = true;
   if (type === 3) {
     const opts = (Array.isArray(s.options) ? s.options : []).slice(0, 25)
-      .map((o) => { const label = String(o?.label || '').slice(0, 100); const value = String(o?.value || label).slice(0, 100); if (!label || !value) return null; const oo = { label, value }; const d = String(o?.description || '').slice(0, 100); if (d) oo.description = d; if (o?.default === true) oo.default = true; return oo; })
+      .map((o) => { const label = String(o?.label || '').slice(0, 100); const value = String(o?.customId || o?.value || label).slice(0, 100); if (!label || !value) return null; const oo = { label, value }; const d = String(o?.description || '').slice(0, 100); if (d) oo.description = d; if (o?.default === true) oo.default = true; return oo; })
       .filter(Boolean);
     if (!opts.length) throw new Error('String select menus need at least one option with a label.');
     out.options = opts;
@@ -2823,14 +2823,19 @@ function buildV2Message(nodes, content) {
         const comps = (Array.isArray(n.buttons) ? n.buttons : []).slice(0, 5).map(button);
         return comps.length ? { type: 1, components: comps } : null;
       }
-      case 'section': {
+      case "section": {
         const texts = (Array.isArray(n.texts) ? n.texts : []).slice(0, 3).map((t) => text(t?.content)).filter((c) => c.trim());
         if (!texts.length) return null;
-        const sec = { type: 9, components: texts.map((c) => ({ type: 10, content: c })) };
         const acc = n.accessory || {};
-        if (acc.kind === 'thumbnail' && urlOk(acc.url)) sec.accessory = { type: 13, media: { url: String(acc.url).slice(0, 512) } };
-        else if (acc.kind === 'gallery') { const items = (Array.isArray(acc.items) ? acc.items : []).filter((it) => urlOk(it?.url)).slice(0, 10).map((it) => ({ media: { url: String(it.url).slice(0, 512) } })); if (items.length) sec.accessory = { type: 12, items }; }
-        else if (acc.kind === 'button') sec.accessory = button(acc.button || {});
+        let accessory = null;
+        if (acc.kind === "thumbnail" && urlOk(acc.url)) accessory = { type: 13, media: { url: String(acc.url).slice(0, 512) } };
+        else if (acc.kind === "gallery") { const items = (Array.isArray(acc.items) ? acc.items : []).filter((it) => urlOk(it?.url)).slice(0, 10).map((it) => ({ media: { url: String(it.url).slice(0, 512) } })); if (items.length) accessory = { type: 12, items }; }
+        else if (acc.kind === "button") accessory = button(acc.button || {});
+        if (!accessory) return { type: 10, content: texts.join("
+
+") };
+        const sec = { type: 9, components: texts.map((c) => ({ type: 10, content: c })) };
+        sec.accessory = accessory;
         return sec;
       }
       case 'container': {
