@@ -4949,7 +4949,9 @@ async function cadBoardAccess(req, division) {
   const heads = await cadHeadsMap();
   if (heads[division] === req.userId) return true;
   if (await cadIsDispatcherOf(req, division)) return true;
-  return (await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division }).catch(() => 0)) > 0;
+  // Whitelist role required - owning a character alone grants nothing once
+  // the role is removed.
+  return cadHasDivisionRole(req.userId, division);
 }
 // ─── CAD call reports + deployments ───
 const CadCallReport = mongoose.model('CadCallReport', new mongoose.Schema({}, { strict: false }));
@@ -5378,7 +5380,9 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
   try {
     const mgmt = await cadIsMgmt(req);
     const mine = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId }).select('division _id').lean().catch(() => []);
-    const myDivs = new Set(mine.map((c) => c.division));
+    // Board access comes from the whitelist roles, not from owning a character.
+    const myDivs = new Set();
+    for (const d of CAD_DIVISIONS) if (d !== 'civ' && await cadHasDivisionRole(req.userId, d)) myDivs.add(d);
     const heads = await cadHeadsMap();
     const headDivs = Object.entries(heads).filter(([, id]) => id === req.userId).map(([d]) => d);
     const isHeadDiv = (d) => headDivs.includes(d);
@@ -5765,8 +5769,7 @@ app.get('/api/cad/units', requireMember(), async (req, res) => {
     const mgmt = await cadIsMgmt(req);
     const heads = await cadHeadsMap();
     if (!mgmt && heads[division] !== req.userId && !(await cadIsDispatcherOf(req, division))) {
-      const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division });
-      if (!mine) return res.status(403).json({ error: 'No character on this board.' });
+      if (!(await cadHasDivisionRole(req.userId, division))) return res.status(403).json({ error: 'You need the whitelist role for this board.' });
     }
     const units = await CadCharacter.find({ guildId: GUILD_ID, division }).lean().catch(() => []);
     const out = [];
@@ -5910,8 +5913,8 @@ app.get('/api/cad/ranks', requireMember(), async (req, res) => {
   const division = String(req.query.division || '');
   if (!CAD_DIVISIONS.includes(division)) return res.status(400).json({ error: 'Invalid division.' });
   const mgmt = await cadIsMgmt(req);
-  const hasChar = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division }).catch(() => 0);
-  if (!mgmt && !hasChar && !(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'No access to this board.' });
+  const hasRole = await cadHasDivisionRole(req.userId, division);
+  if (!mgmt && !hasRole && !(await cadCanManageDivision(req, division))) return res.status(403).json({ error: 'No access to this board.' });
   const ranks = await CadRank.find({ guildId: GUILD_ID, division }).sort({ level: 1, name: 1 }).lean();
   res.json({ ranks });
 });
@@ -9314,8 +9317,7 @@ async function cadBoardAuthority(req, division) {
   const heads = await cadHeadsMap();
   if (heads[division] === req.userId) return true;
   if (await cadIsDispatcherOf(req, division)) return true;
-  const mine = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division }).catch(() => 0);
-  return mine > 0;
+  return cadHasDivisionRole(req.userId, division);
 }
 app.post('/api/cad/warrants', requireMember(), async (req, res) => {
   try {
@@ -12334,8 +12336,14 @@ async function syncDeveloperBotRole(discordId, grant) {
 }
 require('./routes/developers')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit, fetchDiscordUserById, getGuildOwnerId, syncDeveloperBotRole, BOT_MANAGER_ROLE_ID });
 require('./routes/webBlock')(app, { GUILD_ID, WebBlock, WebBlockAppeal, getWebBlockedIds, invalidateWebBlockCache, ACTIVE_BLOCK, requireServerOwner, requireRole, fetchDiscordUserById, writeAudit, getGuildOwnerId, isWebDeveloper });
-n// Investigation routes
-registerInvestigationRoutes(app, deps);
+// Investigation routes (staff investigation files: history, notes,
+// evidence, progress, result; ticket embed + member DM on create).
+registerInvestigationRoutes(app, {
+  GUILD_ID, Investigation, StaffInfraction, DiscordStaffInfraction, Promotion,
+  StaffTraining, Shift, ModCase, ApplicationSubmission, Ticket,
+  requireRole, requireMember, getUserRole, fetchDiscordUserById, getGuildOwnerId,
+  writeAudit, discordRest, investigationNotify: require('./utils/investigationNotify'),
+});
 require('./routes/developerRanks')(app, { GUILD_ID, requirePhysicalOwner, developerPasswordOk, writeAudit });
 app.get('/api/webcontrol/presence', requireServerOwner, async (req, res) => {
   try {
@@ -13636,8 +13644,9 @@ async function sampleMapPositions() {
 setInterval(() => { sampleMapPositions().catch(() => null); }, 60000);
 async function cadMapAccess(req) {
   if (await cadIsMgmt(req).catch(() => false)) return true;
-  const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId }).catch(() => 0);
-  return n > 0;
+  // Whitelist role for any division (map is shared across boards).
+  for (const d of CAD_DIVISIONS) if (await cadHasDivisionRole(req.userId, d).catch(() => false)) return true;
+  return false;
 }
 app.get('/api/cad/map/history', requireMember(), async (req, res) => {
   try {
