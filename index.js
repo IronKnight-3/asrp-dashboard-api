@@ -2805,7 +2805,7 @@ function buildV2Message(nodes, content) {
   function button(b) {
     const out = { type: 2, style: urlOk(b?.url) ? 5 : btnStyle(b?.style), label: String(b?.label || 'Button').slice(0, 80) };
     if (urlOk(b?.url)) out.url = String(b.url).slice(0, 512);
-    else out.custom_id = String(b?.customId || `v2btn_${Math.random().toString(36).slice(2, 10)}`).slice(0, 100);
+    else { const _cid = String(b?.customId || '').trim().slice(0, 100); const _final = (_cid.length >= 5 ? _cid : ('v2btn_' + Math.random().toString(36).slice(2, 10))); if (b && !_cid) b.customId = _final; out.custom_id = _final; }
     return out;
   }
   function node(n, inContainer) {
@@ -2890,6 +2890,30 @@ async function saveEmbedMenuResponses(components) {
     ).catch(() => null);
   }
 }
+async function saveEmbedButtonResponses(components) {
+  const found = [];
+  const walk = (nodes) => {
+    for (const n of (Array.isArray(nodes) ? nodes : [])) {
+      if (!n || typeof n !== 'object') continue;
+      if (n.type === 'row' && Array.isArray(n.buttons)) found.push(...n.buttons);
+      if (n.type === 'section' && n.accessory?.kind === 'button' && n.accessory.button) found.push(n.accessory.button);
+      if (Array.isArray(n.children)) walk(n.children);
+    }
+  };
+  walk(components);
+  for (const btn of found) {
+    const customId = String(btn.customId || '').trim().slice(0, 100);
+    if (!customId || !Array.isArray(btn.response?.components) || !btn.response.components.length) continue;
+    const comps = buildV2Message(btn.response.components, '').components;
+    if (!comps || !comps.length) continue;
+    await EmbedMenuResponse.updateOne(
+      { guildId: GUILD_ID, customId },
+      { $set: { guildId: GUILD_ID, customId, type: 'button', ephemeral: btn.ephemeral !== false, responses: { _button: comps }, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+      { upsert: true }
+    ).catch(() => null);
+  }
+}
+
 app.get('/api/admin/discord/bot-identity', requireRole(['ownership']), async (req, res) => {
   try {
     const me = await discordRest('GET', '/users/@me');
@@ -2948,6 +2972,7 @@ app.post('/api/admin/discord/embed', requireRole(['ownership']), async (req, res
         try { v2payload = buildV2Message(req.body.components, content); } catch (ve) { return res.status(400).json({ error: ve.message }); }
         sent = await discordRest('POST', `/channels/${channelId}/messages`, v2payload);
         await saveEmbedMenuResponses(req.body.components).catch(() => null);
+        await saveEmbedButtonResponses(req.body.components).catch(() => null);
       } else if (isV2) {
         // Components V2 (legacy embed-form conversion): container with accent-colour sidebar bar.
         const td = (c) => ({ type: 10, content: c });
