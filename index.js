@@ -7590,6 +7590,31 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
           updates.ticketChannelId = t.ticketChannelId;
           delivered.ticket = true;
         } catch (e) { console.error('[Infractions] investigation ticket failed:', e.message); deliveryErrors.push('investigation ticket'); }
+        // An Investigation infraction IS the investigation: open its file
+        // automatically. There is no other way to open one.
+        try {
+          const existing = await Investigation.findOne({ guildId: GUILD_ID, userId: doc.userId, status: 'open' }).lean().catch(() => null);
+          if (existing) {
+            await Investigation.updateOne({ _id: existing._id }, { $set: { infractionId: String(doc._id), caseNumber, reason: String(reason).trim().slice(0, 1000) } }).catch(() => null);
+          } else {
+            const inv = await Investigation.create({
+              guildId: GUILD_ID, userId: doc.userId, type: 'disciplinary',
+              title: `Investigation - Case #${caseNumber}`,
+              reason: String(reason).trim().slice(0, 1000),
+              startedBy: req.userId, startedAt: new Date(), status: 'open', progress: 'investigating',
+              visibleTo: 'highrank', notes: [], evidence: [], infractionId: String(doc._id), caseNumber,
+            });
+            await StaffInfraction.updateOne({ _id: doc._id }, { $set: { investigationId: String(inv._id) } }).catch(() => null);
+            updates.investigationId = String(inv._id);
+            const ticketChannelId = updates.ticketChannelId || null;
+            const nt = require('./utils/investigationNotify');
+            const ticketMsg = await nt.postInvestigationTicket(inv, doc.userId, ticketChannelId).catch(() => null);
+            const dmMsg = await nt.dmInvestigatedMember(inv).catch(() => null);
+            if (ticketMsg) await Investigation.updateOne({ _id: inv._id }, { $set: { ticketMessageId: ticketMsg.id || null, ticketChannelId } }).catch(() => null);
+            delivered.investigationFile = true;
+            delivered.investigationDm = !!dmMsg;
+          }
+        } catch (e) { console.error('[Infractions] investigation file failed:', e.message); deliveryErrors.push('investigation file'); }
       }
       if (type === 'termination') {
         // Bot parity extras: end active LOA, wipe quota streaks, and

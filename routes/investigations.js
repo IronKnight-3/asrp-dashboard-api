@@ -8,9 +8,9 @@
 //   - The investigated member can always read their OWN file (progress bar).
 //   - Staff tiers (ownership, management, high rank / administration /
 //     internal affairs / moderation) can read and work files while open.
-//   - Closed files are archived: only Ownership + Management can see them,
-//     until a new investigation is opened for that user.
-// Archived visibility is enforced per request in canRead().
+//   - Files are only created by an "Investigation" staff infraction.
+//   - Closed files keep their result for staff; archiving to Ownership
+//     hides them from everyone else. Enforced per request in canRead().
 module.exports = function registerInvestigationRoutes(app, deps) {
   const {
     GUILD_ID, Investigation, StaffInfraction, DiscordStaffInfraction, Promotion,
@@ -37,10 +37,10 @@ module.exports = function registerInvestigationRoutes(app, deps) {
     const role = req.userRole || await getUserRole(sub).catch(() => null);
     if (!WORKER_TIERS.includes(role)) return false;
     if (inv.status === 'open') return true;
-    // Closed/archived file: ownership + management only, unless a newer
-    // investigation for the same user is open (file visible again).
-    const newerOpen = await Investigation.exists({ guildId: GUILD_ID, userId: inv.userId, status: 'open' }).catch(() => null);
-    return ARCHIVE_VIEW_TIERS.includes(role) || !!newerOpen;
+    // Closed files keep their result on record for staff. Explicitly
+    // archived files (visibleTo 'ownership') are Ownership-only.
+    if (inv.visibleTo === 'ownership') return ARCHIVE_VIEW_TIERS.includes(role);
+    return WORKER_TIERS.includes(role);
   }
 
   // ==============================================================
@@ -128,40 +128,6 @@ module.exports = function registerInvestigationRoutes(app, deps) {
         },
       });
     } catch (err) { res.status(500).json({ error: err.message }); }
-  });
-
-  // ==============================================================
-  // Create an investigation (staff), post the ticket embed + DM.
-  // ==============================================================
-  app.post('/api/investigations', requireRole(WORKER_TIERS), async (req, res) => {
-    try {
-      const userId = String(req.body?.userId || '').trim();
-      const type = String(req.body?.type || 'general');
-      if (!/^\d{17,20}$/.test(userId)) return res.status(400).json({ error: 'Invalid userId.' });
-      if (!['general', 'promotion-review', 'disciplinary', 'training-review', 'leave-review'].includes(type)) return res.status(400).json({ error: 'Invalid investigation type.' });
-
-      const existing = await Investigation.findOne({ guildId: GUILD_ID, userId, status: 'open' }).lean().catch(() => null);
-      if (existing) return res.status(409).json({ error: 'That member already has an open investigation.' });
-
-      const inv = await Investigation.create({
-        guildId: GUILD_ID, userId, type,
-        title: String(req.body?.title || '').slice(0, 200) || null,
-        reason: String(req.body?.reason || '').slice(0, 1000) || null,
-        startedBy: req.userId, status: 'open', progress: 'investigating',
-        visibleTo: 'highrank', notes: [], evidence: [],
-      });
-
-      // Ticket embed in the management ticket + DM to the member.
-      const ticketChannelId = String(req.body?.ticketChannelId || '').trim() || null;
-      const ticketMsg = investigationNotify?.postInvestigationTicket
-        ? await investigationNotify.postInvestigationTicket(inv, userId, ticketChannelId).catch(() => null) : null;
-      const dmMsg = investigationNotify?.dmInvestigatedMember
-        ? await investigationNotify.dmInvestigatedMember(inv).catch(() => null) : null;
-      if (ticketMsg) await Investigation.updateOne({ _id: inv._id }, { $set: { ticketMessageId: ticketMsg.id || null, ticketChannelId } }).catch(() => null);
-
-      await writeAudit(req.userId, 'investigation.create', 'investigation', String(inv._id), { userId, type, ticketChannelId }).catch(() => null);
-      res.json({ success: true, investigation: inv.toObject ? inv.toObject() : inv, ticketPosted: !!ticketMsg, dmSent: !!dmMsg });
-    } catch (err) { console.error('[Investigations] create:', err.message); res.status(500).json({ error: err.message }); }
   });
 
   // ==============================================================
