@@ -81,6 +81,21 @@ module.exports = function registerInvestigationRoutes(app, deps) {
   });
 
   // ==============================================================
+  // Recent files (staff) - so a freshly opened investigation is visible
+  // without searching for the member first.
+  // ==============================================================
+  app.get('/api/investigations/recent', requireRole(WORKER_TIERS), async (req, res) => {
+    try {
+      const rows = await Investigation.find({
+        guildId: GUILD_ID,
+        $or: [{ status: 'open' }, { visibleTo: { $ne: 'ownership' } }],
+      }).sort({ status: 1, startedAt: -1 }).limit(12)
+        .select('userId status progress type title reason caseNumber startedAt closedAt result').lean().catch(() => []);
+      res.json({ investigations: rows.map((r) => ({ ...r, _id: String(r._id) })) });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+  });
+
+  // ==============================================================
   // Investigation file for a user (history + investigation records).
   // Path is /file so it never collides with /mine, /search or an id.
   // ==============================================================

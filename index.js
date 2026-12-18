@@ -7028,8 +7028,12 @@ async function getDiscordAvatarUrl(userId) {
 function buildInfractionAnnouncement(doc, avatarUrl, banners, opts = {}) {
   const _b = banners === undefined ? { top: INFRACTION_TOP_BANNER_URL, bottom: INFRACTION_BOTTOM_BANNER_URL } : banners;
   const voided = doc.status === 'voided';
+  // Wording follows the type: only a suspension reads "Suspension Completed".
+  const completedLabel = doc.type === 'suspension' ? 'Suspension Completed'
+    : doc.type === 'investigation' ? 'Investigation Completed'
+      : `${INFRACTION_TYPE_LABELS[doc.type] || 'Infraction'} Completed`;
   const statusLabel = {
-    active: 'Active Infraction', completed: 'Suspension Completed', lifted: 'Infraction Lifted', voided: 'Infraction Voided',
+    active: 'Active Infraction', completed: completedLabel, lifted: 'Infraction Lifted', voided: 'Infraction Voided',
   }[doc.status] || 'Infraction Status';
   const label = INFRACTION_TYPE_LABELS[doc.type] || doc.type;
   const caseIdText = opts.casePrefix ? `${opts.casePrefix}-${doc.caseNumber}` : `#${doc.caseNumber}`;
@@ -7040,7 +7044,7 @@ function buildInfractionAnnouncement(doc, avatarUrl, banners, opts = {}) {
       : doc.status === 'lifted'
         ? `This infraction for <@${doc.userId}> has been lifted. Review the case details below.`
         : doc.status === 'completed'
-          ? `This suspension for <@${doc.userId}> has been completed. Review the case details below.`
+          ? `This ${(INFRACTION_TYPE_LABELS[doc.type] || 'infraction').toLowerCase()} for <@${doc.userId}> has been completed. Review the case details below.`
           : `This notice records a staff infraction issued to <@${doc.userId}> in the **${opts.teamLabel || 'AKSRP Staff Team'}**. Review the case details below.`,
     '',
     '### Case Details',
@@ -7174,16 +7178,26 @@ async function unrestrictInvestigationTicketApi(doc, endedById, newStatus) {
     flipped = ticket.restrictedOpener === false;
   }
   try {
-    if (ticket.openingMessageId && ticket.channelId) {
-      const msg = await discordRest('GET', `/channels/${ticket.channelId}/messages/${ticket.openingMessageId}`).catch(() => null);
+    let openingId = ticket.openingMessageId;
+    if (!openingId && ticket.channelId) {
+      // Old tickets never stored it - the panel is the channel's first message.
+      const msgs = await discordRest('GET', `/channels/${ticket.channelId}/messages?limit=10`).catch(() => null);
+      const first = Array.isArray(msgs) ? msgs.find((m) => Array.isArray(m.components) && m.components.length) : null;
+      if (first) { openingId = first.id; await persistFields(Ticket, ticket, { openingMessageId: openingId }).catch(() => null); }
+    }
+    if (openingId && ticket.channelId) {
+      const msg = await discordRest('GET', `/channels/${ticket.channelId}/messages/${openingId}`).catch(() => null);
       if (msg?.components?.length) {
         const { components, changed } = rewritePanelSentences(msg.components, (c) => investigationPanelConcluded(c, doc.caseNumber, newStatus));
-        if (changed) await discordRest('PATCH', `/channels/${ticket.channelId}/messages/${ticket.openingMessageId}`, { components, flags: C.FLAGS_COMPONENTS_V2, allowed_mentions: { parse: [] } }).catch((e) => console.warn('[Infractions] ticket panel rewrite failed:', e.message));
+        if (changed) await discordRest('PATCH', `/channels/${ticket.channelId}/messages/${openingId}`, { components, flags: C.FLAGS_COMPONENTS_V2, allowed_mentions: { parse: [] } }).catch((e) => console.warn('[Infractions] ticket panel rewrite failed:', e.message));
       }
     }
   } catch {}
   if (flipped && ticket.status !== 'closed' && ticket.channelId) {
-    await sendChannelMessage(ticket.channelId, { components: [C.container(C.text(`### Investigation ${newStatus === 'voided' ? 'voided' : 'concluded'}\nCase #${doc.caseNumber} was ${newStatus === 'voided' ? 'voided' : 'lifted'} by <@${endedById}>. Staff can close this ticket whenever they're ready.`))] }).catch(() => null);
+    await sendChannelMessage(ticket.channelId, { components: [C.container(
+      C.text(`### Investigation ${newStatus === 'voided' ? 'voided' : 'concluded'}\nCase #${doc.caseNumber} was ${newStatus === 'voided' ? 'voided' : 'lifted'} by <@${endedById}>. The result and full file are on the investigation page. Staff can close this ticket whenever they're ready.`),
+      C.actionRow(C.button({ label: 'Open investigation file', style: C.BTN_STYLE.LINK, url: `${dashboardBaseUrl()}/investigations?id=${doc.userId}` })),
+    )] }).catch(() => null);
   }
   return flipped;
 }
@@ -7364,6 +7378,10 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
     C.text(`## Management Support\n-# CC: <@${targetId}> | <@&${INVESTIGATION_TICKET_ROLE_ID}>\n\n> A staff investigation (Case #${caseNumber}) has been opened for <@${targetId}>. Please discuss anything regarding it here and remain respectful. Only staff can close this ticket.`),
     C.separator(),
     C.text(`### Information:\n> - <:roblox:1509564878560690356> Roblox account: ${robloxLine}\n> - <:members:1509563971190001764> Opened by: <@${targetId}>\n> - <:folder:1509564562322751719> Investigation: ${description}`),
+    C.actionRow(
+      C.button({ label: 'Investigation progress', style: C.BTN_STYLE.LINK, url: fileUrl }),
+      C.button({ label: 'Web logs', style: C.BTN_STYLE.LINK, url: `${dashboardBaseUrl()}/web-logs` }),
+    ),
     C.separator(),
     C.text(`**Ticket guidelines:**\n-# Violating these guidelines will lead to your ticket being closed.\n- Do not ping Staff\n- Be patient\n- Remain active within the ticket`),
     C.separator(),
@@ -7374,7 +7392,8 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
       C.button({ customId: `ticket_reqclose_${ticket._id}`, label: 'Close request', style: C.BTN_STYLE.SECONDARY }),
     ),
   );
-  await sendChannelMessage(channel.id, { components: [container], mentionUsers: [targetId], mentionRoles: [INVESTIGATION_TICKET_ROLE_ID] }).catch(() => null);
+  const opening = await sendChannelMessage(channel.id, { components: [container], mentionUsers: [targetId], mentionRoles: [INVESTIGATION_TICKET_ROLE_ID] }).catch(() => null);
+  if (opening?.id) await persistFields(Ticket, ticket, { openingMessageId: opening.id }).catch(() => null);
   return { ticketId: String(ticket._id), channelId: channel.id };
 }
 
