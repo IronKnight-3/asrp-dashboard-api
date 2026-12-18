@@ -799,7 +799,19 @@ app.get('/api/me/role', async (req, res) => {
   if (role || isServerOwner) return res.json({ role, isMember: true, isServerOwner, isDeveloper, webBlocked, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Community member (in the guild - and holding the member role when one is
   // configured) but not staff: they get the member-facing site only.
-  const isMember = await getIsMember(discordId);
+  let isMember = await getIsMember(discordId);
+  if (isMember === undefined) {
+    // Transient Discord failure: retry once after a short delay.
+    await new Promise(r => setTimeout(r, 500));
+    isMember = await getIsMember(discordId);
+  }
+  if (isMember === undefined) {
+    // Still failing: the bot likely lacks guilds.members.read or isn't in the server.
+    // Fall back to treating the authenticated user as a member so they aren't
+    // locked out of the public site. Log for debugging.
+    console.error('[Auth] getIsMember returned undefined for', discordId, '- bot may lack permissions. Treating as member.');
+    isMember = true;
+  }
   if (isMember) return res.json({ role: 'member', isMember: true, isServerOwner, isDeveloper, webBlocked, devPermissions, devRankId: devRank?.rankId ? String(devRank.rankId) : null, discordId, username, ...staffFlags, highRankAccess, canAccessTrainings, isTrainer, isDeptAdmin, webControl });
   // Signed-in outsider (e.g. a banned user here to appeal): role stays
   // null so every staff/member page still locks them out, but the

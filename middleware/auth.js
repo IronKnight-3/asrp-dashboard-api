@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 
 const GUILD_ID = process.env.DISCORD_GUILD_ID;
 const BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
-const OWNER_ID = '1173697225914859642';
+const OWNER_ID = process.env.DISCORD_OWNER_ID || '1173697225914859642';
 
 // Web Developers: people the Discord server owner granted website access
 // via Administration → Web Control → "Add another developer". Each
@@ -274,7 +274,16 @@ function requireMember() {
         req.userId = decoded.sub;
         return next();
       }
-      const isMember = await getIsMember(decoded.sub);
+      let isMember = await getIsMember(decoded.sub);
+      if (isMember === undefined) {
+        // Transient Discord failure - retry once, then fall back to member.
+        await new Promise(r => setTimeout(r, 500));
+        isMember = await getIsMember(decoded.sub);
+      }
+      if (isMember === undefined) {
+        console.error('[Auth] getIsMember returned undefined for', decoded.sub, '- treating as member.');
+        isMember = true;
+      }
       if (isMember) {
         req.userRole = 'member';
         req.role = 'member';
