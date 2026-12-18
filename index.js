@@ -2773,9 +2773,9 @@ function dcButton(b) {
 function dcSelect(s) {
   const typeMap = { string: 3, user: 5, role: 6, mentionable: 7, channel: 8 };
   const type = typeMap[s?.selectType] || 3;
-  const out = { type, custom_id: String(s?.customId || '').slice(0, 100) || ('v2sel_' + Math.random().toString(36).slice(2, 10)) };
+  const _cid = String(s?.customId || '').trim().slice(0, 100); const out = { type, custom_id: (_cid.length >= 5 ? _cid : ('v2sel_' + Math.random().toString(36).slice(2, 10))) };
   const ph = String(s?.placeholder || '').slice(0, 150); if (ph) out.placeholder = ph;
-  let minV = parseInt(s?.minValues, 10); if (!Number.isInteger(minV) || minV < 0) minV = 1;
+  let minV = parseInt(s?.minValues, 10); if (!Number.isInteger(minV) || minV < 1) minV = 1;
   let maxV = parseInt(s?.maxValues, 10); if (!Number.isInteger(maxV) || maxV < 1) maxV = 1;
   minV = Math.min(25, minV); maxV = Math.max(minV, Math.min(25, maxV));
   out.min_values = minV; out.max_values = maxV;
