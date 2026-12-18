@@ -7108,8 +7108,12 @@ function buildInfractionLog(doc, announcementUrl, banners) {
   const parts = [];
   if (_b.top) parts.push(C.mediaGallery([_b.top]), C.separator());
   parts.push(C.text(infractionClip(lines.join('\n'), 3900)));
-  const evidenceAll = [...new Set([evidenceRef, ...(Array.isArray(doc.evidenceUrls) ? doc.evidenceUrls : [])].filter(Boolean))].slice(0, 5);
+  // Only real media URLs can go in a gallery - one bad item fails the
+  // whole log post. Discord CDN attachment URLs count as media.
+  const isMediaUrl = (u) => /^https?:\/\//i.test(String(u || '')) && /\.(png|jpe?g|gif|webp|mp4|mov|webm)(\?|$)/i.test(String(u));
+  const evidenceAll = [...new Set([evidenceRef, ...(Array.isArray(doc.evidenceUrls) ? doc.evidenceUrls : [])].filter(isMediaUrl))].slice(0, 5);
   if (evidenceAll.length) parts.push(C.mediaGallery(evidenceAll.map((u) => ({ url: u, spoiler: true }))));
+  else if (evidenceRef) parts.push(C.text(`Evidence: [Open file](${evidenceRef})`));
   parts.push(C.actionRow(voidButton, liftButton));
   if (_b.bottom) parts.push(C.separator(), C.mediaGallery([_b.bottom]));
   return C.container(...parts);
@@ -7196,7 +7200,10 @@ async function unrestrictInvestigationTicketApi(doc, endedById, newStatus) {
   if (flipped && ticket.status !== 'closed' && ticket.channelId) {
     await sendChannelMessage(ticket.channelId, { components: [C.container(
       C.text(`### Investigation ${newStatus === 'voided' ? 'voided' : 'concluded'}\nCase #${doc.caseNumber} was ${newStatus === 'voided' ? 'voided' : 'lifted'} by <@${endedById}>. The result and full file are on the investigation page. Staff can close this ticket whenever they're ready.`),
-      C.actionRow(C.button({ label: 'Open investigation file', style: C.BTN_STYLE.LINK, url: `${dashboardBaseUrl()}/investigations?id=${doc.userId}` })),
+      C.section(
+        C.text(`**Result and full file**\n[Open the investigation page](${dashboardBaseUrl()}/investigations?id=${doc.userId})`),
+        C.button({ label: 'Open file', style: C.BTN_STYLE.LINK, url: `${dashboardBaseUrl()}/investigations?id=${doc.userId}` }),
+      ),
     )] }).catch(() => null);
   }
   return flipped;
@@ -7378,9 +7385,9 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
     C.text(`## Management Support\n-# CC: <@${targetId}> | <@&${INVESTIGATION_TICKET_ROLE_ID}>\n\n> A staff investigation (Case #${caseNumber}) has been opened for <@${targetId}>. Please discuss anything regarding it here and remain respectful. Only staff can close this ticket.`),
     C.separator(),
     C.text(`### Information:\n> - <:roblox:1509564878560690356> Roblox account: ${robloxLine}\n> - <:members:1509563971190001764> Opened by: <@${targetId}>\n> - <:folder:1509564562322751719> Investigation: ${description}`),
-    C.actionRow(
+    C.section(
+      C.text(`**Dashboard links**\n[Web logs](${dashboardBaseUrl()}/web-logs) - every action taken on this case.`),
       C.button({ label: 'Investigation progress', style: C.BTN_STYLE.LINK, url: fileUrl }),
-      C.button({ label: 'Web logs', style: C.BTN_STYLE.LINK, url: `${dashboardBaseUrl()}/web-logs` }),
     ),
     C.separator(),
     C.text(`**Ticket guidelines:**\n-# Violating these guidelines will lead to your ticket being closed.\n- Do not ping Staff\n- Be patient\n- Remain active within the ticket`),
@@ -7627,8 +7634,8 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
             updates.investigationId = String(inv._id);
             const ticketChannelId = updates.ticketChannelId || null;
             const nt = require('./utils/investigationNotify');
-            const ticketMsg = await nt.postInvestigationTicket(inv, doc.userId, ticketChannelId).catch(() => null);
-            const dmMsg = await nt.dmInvestigatedMember(inv).catch(() => null);
+            const ticketMsg = await nt.postInvestigationTicket(inv, doc.userId, ticketChannelId, dashboardBaseUrl()).catch(() => null);
+            const dmMsg = await nt.dmInvestigatedMember(inv, dashboardBaseUrl()).catch(() => null);
             if (ticketMsg) await Investigation.updateOne({ _id: inv._id }, { $set: { ticketMessageId: ticketMsg.id || null, ticketChannelId } }).catch(() => null);
             delivered.investigationFile = true;
             delivered.investigationDm = !!dmMsg;

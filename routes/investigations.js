@@ -36,6 +36,8 @@ module.exports = function registerInvestigationRoutes(app, deps) {
     if (String(inv.userId) === String(sub)) return true; // own file - progress view
     const role = req.userRole || await getUserRole(sub).catch(() => null);
     if (!WORKER_TIERS.includes(role)) return false;
+    // Moderation only sees files it opened; the tiers above see all.
+    if (role === 'moderation') return String(inv.startedBy || '') === String(sub);
     if (inv.status === 'open') return true;
     // Closed files keep their result on record for staff. Explicitly
     // archived files (visibleTo 'ownership') are Ownership-only.
@@ -86,11 +88,14 @@ module.exports = function registerInvestigationRoutes(app, deps) {
   // ==============================================================
   app.get('/api/investigations/recent', requireRole(WORKER_TIERS), async (req, res) => {
     try {
-      const rows = await Investigation.find({
+      const role = req.userRole || await getUserRole(req.userId).catch(() => null);
+      const filter = {
         guildId: GUILD_ID,
         $or: [{ status: 'open' }, { visibleTo: { $ne: 'ownership' } }],
-      }).sort({ status: 1, startedAt: -1 }).limit(12)
-        .select('userId status progress type title reason caseNumber startedAt closedAt result').lean().catch(() => []);
+      };
+      if (role === 'moderation') filter.startedBy = String(req.userId);
+      const rows = await Investigation.find(filter).sort({ status: 1, startedAt: -1 }).limit(40)
+        .select('userId startedBy status progress type title reason caseNumber startedAt closedAt result resultNotes notes evidence visibleTo').lean().catch(() => []);
       res.json({ investigations: rows.map((r) => ({ ...r, _id: String(r._id) })) });
     } catch (err) { res.status(500).json({ error: err.message }); }
   });
@@ -184,12 +189,20 @@ module.exports = function registerInvestigationRoutes(app, deps) {
   app.patch('/api/investigations/:id/close', requireRole(['ownership', 'management']), async (req, res) => {
     try {
       const result = String(req.body?.result || 'none');
-      const allowed = ['none', 'warning', 'timeout', 'kick', 'ban', 'unban', 'demotion'];
+      const allowed = ['none', 'warning', 'suspension', 'demotion', 'termination', 'unban'];
       if (!allowed.includes(result)) return res.status(400).json({ error: 'Invalid result.' });
+      const resultNotes = String(req.body?.resultNotes || '').trim().slice(0, 4000);
+      // Anything but "close with no action" must be justified on the record.
+      if (result !== 'none' && !resultNotes) return res.status(400).json({ error: 'Result notes are required for this result.' });
       const inv = await Investigation.findOne({ guildId: GUILD_ID, _id: req.params.id }).lean().catch(() => null);
       if (!inv) return res.status(404).json({ error: 'Investigation not found.' });
-      await Investigation.updateOne({ _id: inv._id }, { $set: { status: 'closed', progress: 'resolved', closedAt: new Date(), closedBy: req.userId, result, resultNotes: String(req.body?.resultNotes || '').slice(0, 4000) || null } });
-      await writeAudit(req.userId, 'investigation.close', 'investigation', String(inv._id), { result }).catch(() => null);
+      if (inv.status !== 'open') return res.status(400).json({ error: 'This investigation is already closed.' });
+      await Investigation.updateOne({ _id: inv._id }, { $set: {
+        status: 'closed', progress: 'resolved', closedAt: new Date(), closedBy: req.userId, result,
+        resultNotes: resultNotes || null,
+        appliedInfractionId: String(req.body?.infractionId || '') || null,
+      } });
+      await writeAudit(req.userId, 'investigation.close', 'investigation', String(inv._id), { result, infractionId: req.body?.infractionId || null }).catch(() => null);
       res.json({ success: true });
     } catch (err) { res.status(500).json({ error: err.message }); }
   });
