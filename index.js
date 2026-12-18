@@ -2457,6 +2457,7 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
     }
     const dynModel = (name) => mongoose.models[name] || mongoose.model(name, new mongoose.Schema({}, { strict: false }));
     const targets = [
+      ['Investigations', Investigation],
       ['Staff infractions', StaffInfraction],
       ['Discord Staff infractions', DiscordStaffInfraction],
       ['Staff infraction appeals', StaffInfractionAppeal],
