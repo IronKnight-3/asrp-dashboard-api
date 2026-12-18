@@ -61,4 +61,4 @@ async function dmInvestigatedMember(inv, baseUrl) {
   return sendDM(inv.userId, { components: [investigationMemberContainer(inv, baseUrl)] }).catch(() => null);
 }
 
-module.exports = { investigationTicketContainer, investigationMemberContainer, postInvestigationTicket, dmInvestigatedMember, PROGRESS_LABELS };
+module.exports = { investigationTicketContainer, investigationMemberContainer, postInvestigationTicket, dmInvestigatedMember, PROGRESS_LABELS, dashboardBase };
