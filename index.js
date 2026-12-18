@@ -2831,9 +2831,7 @@ function buildV2Message(nodes, content) {
         if (acc.kind === "thumbnail" && urlOk(acc.url)) accessory = { type: 13, media: { url: String(acc.url).slice(0, 512) } };
         else if (acc.kind === "gallery") { const items = (Array.isArray(acc.items) ? acc.items : []).filter((it) => urlOk(it?.url)).slice(0, 10).map((it) => ({ media: { url: String(it.url).slice(0, 512) } })); if (items.length) accessory = { type: 12, items }; }
         else if (acc.kind === "button") accessory = button(acc.button || {});
-        if (!accessory) return { type: 10, content: texts.join("
-
-") };
+        if (!accessory) return { type: 10, content: texts.join("\n\n") };
         const sec = { type: 9, components: texts.map((c) => ({ type: 10, content: c })) };
         sec.accessory = accessory;
         return sec;
