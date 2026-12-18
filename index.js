@@ -2878,7 +2878,7 @@ async function saveEmbedMenuResponses(components) {
     if (!customId || (sel.selectType || 'string') !== 'string') continue;
     const responses = {};
     for (const o of (Array.isArray(sel.options) ? sel.options : [])) {
-      const val = String(o?.value || '').trim() || String(o?.label || '').trim();
+      const val = String(o?.customId || o?.value || o?.label || '').trim();
       if (!val || !Array.isArray(o?.response?.components) || !o.response.components.length) continue;
       try { responses[val] = buildV2Message(o.response.components, '').components; } catch {}
     }
