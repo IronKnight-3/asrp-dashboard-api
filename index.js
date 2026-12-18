@@ -2782,7 +2782,7 @@ function dcSelect(s) {
   if (s?.disabled === true) out.disabled = true;
   if (type === 3) {
     const opts = (Array.isArray(s.options) ? s.options : []).slice(0, 25)
-      .map((o) => { const label = String(o?.label || '').slice(0, 100); const value = String(o?.customId || o?.value || label).slice(0, 100); if (!label || !value) return null; const oo = { label, value }; const d = String(o?.description || '').slice(0, 100); if (d) oo.description = d; if (o?.default === true) oo.default = true; return oo; })
+      .map((o) => { const label = String(o?.label || '').slice(0, 100); const value = String((o?.customId && o.customId.length >= 5 ? o.customId : null) || o?.value || label).slice(0, 100); if (!label || !value) return null; const oo = { label, value }; const d = String(o?.description || '').slice(0, 100); if (d) oo.description = d; if (o?.default === true) oo.default = true; return oo; })
       .filter(Boolean);
     if (!opts.length) throw new Error('String select menus need at least one option with a label.');
     out.options = opts;
@@ -2878,7 +2878,7 @@ async function saveEmbedMenuResponses(components) {
     if (!customId || (sel.selectType || 'string') !== 'string') continue;
     const responses = {};
     for (const o of (Array.isArray(sel.options) ? sel.options : [])) {
-      const val = String(o?.customId || o?.value || o?.label || '').trim();
+      const val = String((o?.customId && o.customId.length >= 5 ? o.customId : null) || o?.value || o?.label || '').trim();
       if (!val || !Array.isArray(o?.response?.components) || !o.response.components.length) continue;
       try { responses[val] = buildV2Message(o.response.components, '').components; } catch {}
     }
