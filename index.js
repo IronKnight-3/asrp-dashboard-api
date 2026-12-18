@@ -10,6 +10,7 @@ const jwt = require('jsonwebtoken');
 const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages, getLastDiscordError } = require('./utils/discord');
 const C = require('./utils/components');
 require('dotenv').config();
+const { dashboardBase } = require("./utils/investigationNotify");
 
 const app = express();
 app.set('trust proxy', 1);
@@ -7204,8 +7205,8 @@ async function unrestrictInvestigationTicketApi(doc, endedById, newStatus) {
     await sendChannelMessage(ticket.channelId, { components: [C.container(
       C.text(`### Investigation ${newStatus === 'voided' ? 'voided' : 'concluded'}\nCase #${doc.caseNumber} was ${newStatus === 'voided' ? 'voided' : 'lifted'} by <@${endedById}>. The result and full file are on the investigation page. Staff can close this ticket whenever they're ready.`),
       C.section(
-        C.text(`**Result and full file**\n[Open the investigation page](${dashboardBaseUrl()}/investigations?id=${doc.userId})`),
-        C.button({ label: 'Open file', style: C.BTN_STYLE.LINK, url: `${dashboardBaseUrl()}/investigations?id=${doc.userId}` }),
+        C.text(`**Result and full file**\n[Open the investigation page](${dashboardBase()}/investigations?id=${doc.userId})`),
+        C.button({ label: 'Open file', style: C.BTN_STYLE.LINK, url: `${dashboardBase()}/investigations?id=${doc.userId}` }),
       ),
     )] }).catch(() => null);
   }
@@ -7382,7 +7383,7 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
     extraViewerIds: issuerId && issuerId !== targetId ? [issuerId] : [],
     status: 'open', createdAt: new Date(),
   });
-  const fileUrl = `${dashboardBaseUrl()}/investigations?id=${targetId}`;
+  const fileUrl = `${dashboardBase()}/investigations?id=${targetId}`;
   const verif = await Verification.findOne({ discordId: targetId }).lean().catch(() => null);
   const robloxLine = verif?.robloxId ? `[${verif.robloxId}](https://www.roblox.com/users/${verif.robloxId}/profile)` : '*Not linked*';
   const container = C.container(
@@ -7390,7 +7391,7 @@ async function openInvestigationTicketApi({ targetId, issuerId, caseNumber, reas
     C.separator(),
     C.text(`### Information:\n> - <:roblox:1509564878560690356> Roblox account: ${robloxLine}\n> - <:members:1509563971190001764> Opened by: <@${targetId}>\n> - <:folder:1509564562322751719> Investigation: ${description}`),
     C.section(
-      C.text(`**Dashboard links**\n[Web logs](${dashboardBaseUrl()}/web-logs) - every action taken on this case.`),
+      C.text(`**Dashboard links**\n[Web logs](${dashboardBase()}/web-logs) - every action taken on this case.`),
       C.button({ label: 'Investigation progress', style: C.BTN_STYLE.LINK, url: fileUrl }),
     ),
     C.separator(),
@@ -7638,8 +7639,8 @@ app.post('/api/management/infractions', requireRole(STAFF_ROLES), requireMgmtOrH
             updates.investigationId = String(inv._id);
             const ticketChannelId = updates.ticketChannelId || null;
             const nt = require('./utils/investigationNotify');
-            const ticketMsg = await nt.postInvestigationTicket(inv, doc.userId, ticketChannelId, dashboardBaseUrl()).catch(() => null);
-            const dmMsg = await nt.dmInvestigatedMember(inv, dashboardBaseUrl()).catch(() => null);
+            const ticketMsg = await nt.postInvestigationTicket(inv, doc.userId, ticketChannelId, dashboardBase()).catch(() => null);
+            const dmMsg = await nt.dmInvestigatedMember(inv, dashboardBase()).catch(() => null);
             if (ticketMsg) await Investigation.updateOne({ _id: inv._id }, { $set: { ticketMessageId: ticketMsg.id || null, ticketChannelId } }).catch(() => null);
             delivered.investigationFile = true;
             delivered.investigationDm = !!dmMsg;
