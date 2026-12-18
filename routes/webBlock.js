@@ -22,6 +22,35 @@ module.exports = function registerWebBlock(app, deps) {
     const row = await WebBlock.findOne({ guildId: GUILD_ID, discordId: sub, ...ACTIVE_BLOCK }).select('reason blockedAt').lean().catch(() => null);
     if (!row) return res.json({ blocked: false });
     const appeal = await WebBlockAppeal.findOne({ guildId: GUILD_ID, discordId: sub, status: 'pending' }).sort({ createdAt: -1 }).lean().catch(() => null);
+    // Send DM to the blocked user
+    try {
+      const { sendDM } = require("./utils/discord");
+      const dmComponents = [
+        new (require("./components").ContainerBuilder)()
+          .addTextDisplayComponents(
+            new (require("./components").TextDisplayBuilder).setContent(
+              "# Website Access Blocked"
+            )
+          )
+          .addTextDisplayComponents(
+            new (require("./components").TextDisplayBuilder).setContent(
+              "You have been blocked from the AKSRP website.
+
+" +
+              (row.reason ? "**Reason:** " + row.reason + "
+
+" : "") +
+              "* **Case ID:** ` + (row._id?.toString().slice(0, 8) || 'N/A') + ` +
+              "* **Appeal:* You can submit an appeal from the blocked page on the website." +
+              (appeal ? "
+* **Pending appeal exists" : "")
+            )
+          )
+      ];
+      await sendDM(sub, dmComponents).catch(() => null);
+    } catch (e) {
+      console.error("[WebBlock] DM send failed:", e.message);
+    }
     res.json({ blocked: true, reason: row.reason || null, blockedAt: row.blockedAt || null, pendingAppeal: !!appeal, appealId: appeal ? String(appeal._id) : null });
   });
 

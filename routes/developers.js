@@ -77,8 +77,8 @@ module.exports = function registerDevelopers(app, deps) {
       // WebDeveloper record (utils/developerAccess.js) and applies every
       // permission except owner-only ones. Any old Manager role is removed.
       const botRoleSync = await syncDeveloperBotRole(discordId, false).catch(() => ({ ok: true }));
-      await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { rankId, rankName: rankDoc?.name || null }).catch(() => {});
       const rankDoc = rankId ? await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null) : null;
+      await writeAudit(req.userId, 'webcontrol.developer.add', 'web_developer', discordId, { rankId, rankName: rankDoc?.name || null }).catch(() => {});
       const dm = await sendDeveloperDM(discordId, { rankName: rankDoc?.name || null, permissions: perms, catalog: PERMISSIONS, isNew: true, dashboardUrl: process.env.DASHBOARD_URL }).catch(() => null);
       res.json({ success: true, botRoleSync, github, dmSent: !!dm });
     } catch (err) { res.status(500).json({ error: err.message }); }
@@ -100,8 +100,8 @@ module.exports = function registerDevelopers(app, deps) {
       const perms = rankId ? ((await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null))?.permissions || []) : ['*'];
       const wantsGithub = perms.includes('*') || perms.includes('action:github');
       const github = await githubSync(process.env.GITHUB_REPO || 'IronKnight-3/aksrp-management', dev?.githubUsername, wantsGithub).catch(() => ({ ok: false, error: 'GitHub sync failed' }));
-      await writeAudit(req.userId, 'webcontrol.developer.rank', 'web_developer', discordId, { rankId, rankName: rankDoc?.name || null }).catch(() => {});
       const rankDoc = rankId ? await DeveloperRank.findOne({ guildId: GUILD_ID, _id: rankId }).lean().catch(() => null) : null;
+      await writeAudit(req.userId, 'webcontrol.developer.rank', 'web_developer', discordId, { rankId, rankName: rankDoc?.name || null }).catch(() => {});
       const dm = await sendDeveloperDM(discordId, { rankName: rankDoc?.name || null, permissions: perms, catalog: PERMISSIONS, isNew: false, dashboardUrl: process.env.DASHBOARD_URL }).catch(() => null);
       res.json({ success: true, github, dmSent: !!dm });
     } catch (err) { res.status(500).json({ error: err.message }); }
@@ -112,12 +112,17 @@ module.exports = function registerDevelopers(app, deps) {
       if (!developerPasswordOk(req.body?.password)) return res.status(401).json({ error: 'Invalid owner password.' });
       const discordId = String(req.params.discordId || '').trim();
       if (!/^\d{17,20}$/.test(discordId)) return res.status(400).json({ error: 'Invalid Discord user ID.' });
+      // Read the record BEFORE deleting: it holds the GitHub username that
+      // must be revoked, and the removal UI never sends that username.
+      const dev = await WebDeveloper.findOne({ guildId: GUILD_ID, discordId }).lean().catch(() => null);
       await WebDeveloper.deleteOne({ guildId: GUILD_ID, discordId });
       invalidateWebDeveloperCache();
       const botRoleSync = await syncDeveloperBotRole(discordId, false);
-      await githubSync(process.env.GITHUB_REPO || 'IronKnight-3/aksrp-management', req.body?.githubUsername, false).catch(() => null);
-      await writeAudit(req.userId, 'webcontrol.developer.remove', 'web_developer', discordId, { botRoleSync: botRoleSync.ok ? 'revoked' : `failed: ${botRoleSync.error}` }).catch(() => {});
-      res.json({ success: true, botRoleSync });
+      const github = dev?.githubUsername
+        ? await githubSync(process.env.GITHUB_REPO || 'IronKnight-3/aksrp-management', dev.githubUsername, false).catch(() => ({ ok: false, error: 'GitHub sync failed' }))
+        : { ok: true, skipped: true };
+      await writeAudit(req.userId, 'webcontrol.developer.remove', 'web_developer', discordId, { botRoleSync: botRoleSync.ok ? 'revoked' : `failed: ${botRoleSync.error}`, github: github.ok ? (github.skipped ? 'no github username' : 'revoked') : `failed: ${github.error}` }).catch(() => {});
+      res.json({ success: true, botRoleSync, github });
     } catch (err) { res.status(500).json({ error: err.message }); }
   });
 };
