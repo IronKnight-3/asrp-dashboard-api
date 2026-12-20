@@ -12345,6 +12345,20 @@ async function requireServerOwner(req, res, next) {
     next();
   } catch { return res.status(401).json({ error: 'Invalid token' }); }
 }
+// Signed-in Discord user of any tier. Used by the owner-password gate: the
+// password itself decides whether the caller may unlock Web/Bot Control, so
+// a developer is not rejected by a guild-owner check before trying it.
+async function requireAuthUser(req, res, next) {
+  const h = req.headers.authorization;
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Auth required' });
+  try {
+    const d = jwt.verify(h.split(' ')[1], process.env.JWT_SECRET);
+    if (!d?.sub || d.type === 'cad') return res.status(401).json({ error: 'Invalid token' });
+    req.userId = d.sub;
+    req.username = d.username || null;
+    next();
+  } catch { return res.status(401).json({ error: 'Invalid token' }); }
+}
 // Presence heartbeat: called by the frontend proxy (server-to-server) on
 // every authenticated request, so "who's on the website" reflects real
 // activity without extra client polling. Never blocks the request.
@@ -12384,17 +12398,32 @@ const ownerPasswordOk = (pw) => {
 // Per-rank owner password: a developer rank can carry its own password
 // (set by the physical owner) that unlocks Web / Bot Control for the
 // developers who hold that rank, in addition to the global owner password.
+async function rankPasswordMatches(rank, pw) {
+  if (!rank?.ownerPasswordHash) return false;
+  const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
+  const want = Buffer.from(String(rank.ownerPasswordHash), 'hex');
+  return got.length === want.length && require('crypto').timingSafeEqual(got, want);
+}
 async function requestOwnerPasswordOk(req, pw) {
   if (ownerPasswordOk(pw)) return true;
-  if (typeof pw !== 'string' || !pw || !req?.userId) return false;
+  if (typeof pw !== 'string' || !pw) return false;
   try {
-    const dev = await getWebDeveloper(req.userId).catch(() => null);
-    if (!dev || !dev.rankId) return false;
-    const rank = await DeveloperRank.findOne({ guildId: GUILD_ID, _id: dev.rankId }).lean().catch(() => null);
-    if (!rank || !rank.ownerPasswordHash) return false;
-    const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
-    const want = Buffer.from(rank.ownerPasswordHash, 'hex');
-    return got.length === want.length && require('crypto').timingSafeEqual(got, want);
+    // 1) the caller's own rank (the normal case)
+    if (req?.userId) {
+      const dev = await getWebDeveloper(req.userId).catch(() => null);
+      if (dev?.rankId) {
+        const rank = await DeveloperRank.findOne({ guildId: GUILD_ID, _id: dev.rankId }).lean().catch(() => null);
+        if (await rankPasswordMatches(rank, pw)) return true;
+      }
+    }
+    // 2) fallback: any rank password. The owner sets these, so matching one
+    // still proves the caller knows an owner-chosen secret even if their
+    // rank assignment/cache is stale.
+    const ranks = await DeveloperRank.find({ guildId: GUILD_ID, ownerPasswordHash: { $ne: null } }).lean().catch(() => []);
+    for (const rank of ranks || []) {
+      if (await rankPasswordMatches(rank, pw)) return true;
+    }
+    return false;
   } catch { return false; }
 }
 app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5), async (req, res) => {
@@ -12428,7 +12457,7 @@ app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5)
 });
 // Password check without side effects, for the dashboard's owner gate: a
 // wrong password must never unlock the owner-only tabs client-side.
-app.post('/api/admin/verify-owner-password', rateLimit('admin-verify-owner-pw', 60000, 10), requireServerOwner, async (req, res) => {
+app.post('/api/admin/verify-owner-password', rateLimit('admin-verify-owner-pw', 60000, 10), requireAuthUser, async (req, res) => {
   const pw = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!(await requestOwnerPasswordOk(req, pw))) {
     return res.status(401).json({ error: 'Invalid owner password.' });
