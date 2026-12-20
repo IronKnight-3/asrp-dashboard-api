@@ -1618,6 +1618,7 @@ app.delete('/api/erlc/punishments/:id', requireRole(BAN_ROLES), async (req, res)
 app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const { targetUsername, action, reason } = req.body;
+    const notes = String(req.body?.notes || "").trim().slice(0, 1000);
     // Optional evidence screenshots (data URLs or links), same storage
     // pattern as staff-infraction evidence - never required.
     const evUrls = (Array.isArray(req.body?.evidenceUrls) ? req.body.evidenceUrls.filter((u) => typeof u === 'string' && u.trim()) : []).slice(0, 3);
@@ -1635,7 +1636,7 @@ app.post('/api/erlc/punish', requireRole(STAFF_ROLES), async (req, res) => {
       if (!_run.ok) return res.status(500).json({ error: `ER:LC rejected the ${type}: ${_run.message}` });
     }
     const doc = await ErlcPunishment.create({
-      punishmentId: genPunishmentId(type), guildId: GUILD_ID, type, robloxUsername, robloxId, reason,
+      punishmentId: genPunishmentId(type), guildId: GUILD_ID, type, robloxUsername, robloxId, reason, notes,
       loggedByUsername: 'Dashboard', loggedById: req.userId, status: 'active', timestamp: new Date(),
       evidenceUrls: evUrls, evidenceRef: evUrls[0] || null,
     });
