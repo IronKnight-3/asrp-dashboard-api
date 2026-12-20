@@ -181,6 +181,9 @@ async function resolveErlcApiKey() {
 // live-map dots / history sampling never silently drop every player
 // because of one shape change upstream.
 const _coord = (v) => { const n = Number(v); return Number.isFinite(n) ? n : undefined; };
+// ER:LC sometimes returns collections as object maps; warn once per key
+// instead of on every poll so the log stays readable.
+const _erlcShapeWarned = new Set();
 async function _fetchErlcStatusLive() {
   const apiKey = await resolveErlcApiKey();
   if (!apiKey) throw new Error('ER:LC API key not configured - set ERLC_API_KEY env on the API or run the bot /config ER:LC API Key setting.');
@@ -202,10 +205,16 @@ async function _fetchErlcStatusLive() {
       if (Array.isArray(v[key.toLowerCase()])) return v[key.toLowerCase()];
       const entries = Object.entries(v);
       if (entries.length && entries.every(([, x]) => x && typeof x === 'object')) {
-        console.warn(`[ERLC] ${key} arrived as an object map - normalising ${entries.length} entries.`);
+        if (!_erlcShapeWarned.has(key)) {
+          _erlcShapeWarned.add(key);
+          console.warn(`[ERLC] ${key} arrived as an object map - normalising ${entries.length} entries (logging once).`);
+        }
         return entries.map(([k, val]) => ({ Player: val.Player || val.Username || val.username || k, ...val }));
       }
-      console.warn(`[ERLC] Unexpected ${key} shape:`, JSON.stringify(v).slice(0, 200));
+      if (!_erlcShapeWarned.has(`shape:${key}`)) {
+        _erlcShapeWarned.add(`shape:${key}`);
+        console.warn(`[ERLC] Unexpected ${key} shape:`, JSON.stringify(v).slice(0, 200));
+      }
     }
     return [];
   };
