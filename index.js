@@ -3152,8 +3152,9 @@ app.patch('/api/admin/marketplace/ads/:id', requireRole(['ownership']), async (r
       }
       const dm = approved
         ? `# <a:checkmark:1482036290022015014> Advertisement Approved\nYour ${tierName} advertisement was approved and added to the posting queue - it will post to the marketplace channel in turn.`
-        : `# <a:xmark:1482372774684000306> Advertisement Denied\nYour ${tierName} advertisement was denied by staff.\n\n> **Reason:** ${fields.denyReason}\n\nYou can edit your ad and resubmit it.`;
-      await sendDM(ad.userId, { components: [C.container(C.text(dm))] }).catch(() => null);
+        : `# <a:xmark:1482372774684000306> Advertisement Denied\nYour ${tierName} advertisement was denied by staff.\n\n> **Reason:** ${fields.denyReason}\n\n**Resubmit ad:** edit your ad with the marketplace command and submit it again - it goes back into the review queue.`;
+      const dmRes = await sendDM(ad.userId, { components: [C.container(C.text(dm))] }).catch((e) => { console.error("[marketplace] deny DM failed:", e?.message || e); return null; });
+      if (!dmRes) console.warn("[marketplace] deny DM not delivered to", ad.userId);
     }
     await writeAudit(req.userId, 'marketplace.ad_update', 'marketplace_ad', ad._id.toString(), { priority: ad.priority, status: ad.status });
     res.json({ success: true, ad: enrichAd(ad.toObject(), staffNameMap()) });
