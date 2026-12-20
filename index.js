@@ -1830,7 +1830,7 @@ app.get('/api/erlc/player-punishments', requireRole(STAFF_ROLES), async (req, re
     const conds = [];
     if (robloxId) conds.push({ robloxId });
     if (username) conds.push({ robloxUsername: new RegExp(`^${escapeRegExp(username)}$`, 'i') });
-    const punishments = await ErlcPunishment.find({ guildId: GUILD_ID, $or: conds }).sort({ timestamp: -1 }).limit(100).lean();
+    const punishments = await ErlcPunishment.find({ guildId: GUILD_ID, status: { $ne: 'voided' }, $or: conds }).sort({ timestamp: -1 }).limit(100).lean();
     const counts = {};
     for (const p of punishments) { const t = p.type || 'warning'; counts[t] = (counts[t] || 0) + 1; }
     res.json({ punishments, total: punishments.length, counts, username: punishments[0]?.robloxUsername || username, robloxId: punishments[0]?.robloxId || robloxId || null });
