@@ -8657,6 +8657,18 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
       } catch (e) { console.error('[Watchdog] kick/ban punishment log failed:', e.message); }
     }
     await persistFields(WatchdogAlert, alert, { status: action === 'dismiss' ? 'dismissed' : 'actioned', actionTaken: action, actionBy: req.userId, actedAt: new Date() });
+    // Mirror a dismiss in Discord: the alert message stays in the channel
+    // otherwise, looking pending even though the website cleared it.
+    if (action === 'dismiss' && alert.messageId) {
+      try {
+        const gc = await GuildConfig.findOne({ guildId: GUILD_ID }).select('channels.watchdogChannelId').lean().catch(() => null);
+        const chan = alert.linkedChannelId || gc?.channels?.watchdogChannelId || (typeof CH !== 'undefined' ? CH.WATCHDOG : null);
+        if (chan) {
+          const body = `# <a:xmark:1482372774684000306> Watchdog Alert Dismissed\n**Target:** ${alert.targetUsername || 'Unknown'}${alert.targetRobloxId ? ` (\`${alert.targetRobloxId}\`)` : ''}\n**AI Reasoning:** ${alert.aiReason || '-'}\n\n> Dismissed by <@${req.userId}> from the dashboard.`;
+          await editChannelMessage(chan, alert.messageId, { components: [C.container(C.text(body))] }).catch(() => null);
+        }
+      } catch (e) { console.error('[Watchdog] dismiss edit failed:', e.message); }
+    }
     await writeAudit(req.userId, 'watchdog.action', 'watchdog', alert._id.toString(), { action, targetUsername: alert.targetUsername });
     res.json({ success: true, alert });
   } catch (err) { res.status(500).json({ error: err.message }); }
