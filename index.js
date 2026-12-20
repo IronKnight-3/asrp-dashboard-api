@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const crypto = require('crypto');
-const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache, getDeveloperPermissions, getWebDeveloper } = require('./middleware/auth');
+const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache, getDeveloperPermissions, getWebDeveloper, DeveloperRank } = require('./middleware/auth');
 const registerInvestigationRoutes = require('./routes/investigations');
 const { attachRealtime, mintTicket } = require('./realtime');
 const { lookupRobloxUsername, searchRobloxUsers } = require('./lib/roblox');
@@ -2416,7 +2416,7 @@ app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
 });
 app.put('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner, async (req, res) => {
   try {
-    if (!ownerPasswordOk(req.body?.password)) return res.status(401).json({ error: 'Invalid owner password.' });
+    if (!(await requestOwnerPasswordOk(req, req.body?.password))) return res.status(401).json({ error: 'Invalid owner password.' });
     const clean = sanitiseBotControl(req.body || {});
     const doc = await BotControl.findOneAndUpdate(
       { guildId: GUILD_ID },
@@ -12372,6 +12372,22 @@ const ownerPasswordOk = (pw) => {
   const want = Buffer.from(expected, 'hex');
   return got.length === want.length && require('crypto').timingSafeEqual(got, want);
 };
+// Per-rank owner password: a developer rank can carry its own password
+// (set by the physical owner) that unlocks Web / Bot Control for the
+// developers who hold that rank, in addition to the global owner password.
+async function requestOwnerPasswordOk(req, pw) {
+  if (ownerPasswordOk(pw)) return true;
+  if (typeof pw !== 'string' || !pw || !req?.userId) return false;
+  try {
+    const dev = await getWebDeveloper(req.userId).catch(() => null);
+    if (!dev || !dev.rankId) return false;
+    const rank = await DeveloperRank.findOne({ guildId: GUILD_ID, _id: dev.rankId }).lean().catch(() => null);
+    if (!rank || !rank.ownerPasswordHash) return false;
+    const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
+    const want = Buffer.from(rank.ownerPasswordHash, 'hex');
+    return got.length === want.length && require('crypto').timingSafeEqual(got, want);
+  } catch { return false; }
+}
 app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5), async (req, res) => {
   try {
     const pw = typeof req.body?.password === 'string' ? req.body.password.trim() : req.body?.password;
@@ -12403,8 +12419,9 @@ app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5)
 });
 // Password check without side effects, for the dashboard's owner gate: a
 // wrong password must never unlock the owner-only tabs client-side.
-app.post('/api/admin/verify-owner-password', rateLimit('admin-verify-owner-pw', 60000, 10), requirePhysicalOwner, (req, res) => {
-  if (!ownerPasswordOk(typeof req.body?.password === 'string' ? req.body.password : '')) {
+app.post('/api/admin/verify-owner-password', rateLimit('admin-verify-owner-pw', 60000, 10), requireServerOwner, async (req, res) => {
+  const pw = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!(await requestOwnerPasswordOk(req, pw))) {
     return res.status(401).json({ error: 'Invalid owner password.' });
   }
   res.json({ success: true });
