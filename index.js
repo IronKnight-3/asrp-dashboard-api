@@ -2416,6 +2416,7 @@ app.get('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner
 });
 app.put('/api/admin/bot-control', requireRole(['ownership']), requireServerOwner, async (req, res) => {
   try {
+    if (!ownerPasswordOk(req.body?.password)) return res.status(401).json({ error: 'Invalid owner password.' });
     const clean = sanitiseBotControl(req.body || {});
     const doc = await BotControl.findOneAndUpdate(
       { guildId: GUILD_ID },
@@ -12361,6 +12362,16 @@ app.get('/api/webcontrol/status', async (req, res) => {
 // compare, and every use lands in the Web Control history + audit log.
 const _wcEmergencyHash = (s) => require('crypto').createHash('sha256').update(String(s)).digest('hex');
 const WC_EMERGENCY_PASSWORD_SHA256 = '857f6e61ac3a1ce309b74b5272bec553c478932bc029648fa095c7955485ae5f';
+// Shared owner-password check (emergency unlock, Bot Control, Web
+// Developers, developer ranks, full wipe): WEBCONTROL_EMERGENCY_PASSWORD
+// wins when set, otherwise the hash above. Constant-time compare.
+const ownerPasswordOk = (pw) => {
+  if (typeof pw !== 'string' || !pw) return false;
+  const expected = process.env.WEBCONTROL_EMERGENCY_PASSWORD ? _wcEmergencyHash(process.env.WEBCONTROL_EMERGENCY_PASSWORD) : WC_EMERGENCY_PASSWORD_SHA256;
+  const got = Buffer.from(_wcEmergencyHash(pw), 'hex');
+  const want = Buffer.from(expected, 'hex');
+  return got.length === want.length && require('crypto').timingSafeEqual(got, want);
+};
 app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5), async (req, res) => {
   try {
     const pw = typeof req.body?.password === 'string' ? req.body.password.trim() : req.body?.password;
@@ -12389,6 +12400,14 @@ app.post('/api/webcontrol/emergency-unlock', rateLimit('wc-emergency', 60000, 5)
     }
     res.json({ success: true, siteLocked: false });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// Password check without side effects, for the dashboard's owner gate: a
+// wrong password must never unlock the owner-only tabs client-side.
+app.post('/api/admin/verify-owner-password', rateLimit('admin-verify-owner-pw', 60000, 10), requirePhysicalOwner, (req, res) => {
+  if (!ownerPasswordOk(typeof req.body?.password === 'string' ? req.body.password : '')) {
+    return res.status(401).json({ error: 'Invalid owner password.' });
+  }
+  res.json({ success: true });
 });
 // ── Web Developers ────────────────────────────────────────────────────────
 // People the PHYSICAL Discord server owner grants full website access
