@@ -5621,6 +5621,7 @@ app.post('/api/cad/calls/:id/reports', requireMember(), async (req, res) => {
       createdAt: new Date(), updatedAt: new Date(),
     });
     await cadTimeline(call._id, w.character ? `${w.character.callsign} · ${w.character.name}` : 'Command', `Wrote a call report (${title})`);
+    await CadCall.updateOne({ _id: call._id }, { $set: { status: "closed", closedAt: new Date(), closedReason: "report-written", updatedAt: new Date() } });
     await writeAudit(req.userId, 'cad.report_write', 'cad_call_report', String(report._id), { callId: String(call._id), division: call.division });
     res.status(201).json({ success: true, report });
   } catch (err) { res.status(500).json({ error: err.message }); }
