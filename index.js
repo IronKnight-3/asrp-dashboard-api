@@ -9465,13 +9465,16 @@ app.get('/api/cad/warrants', requireMember(), async (req, res) => {
     res.json({ warrants: rows });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-app.delete('/api/cad/warrants/:id', requireMember(), async (req, res) => {
+app.delete("/api/cad/warrants/:id", requireMember(), async (req, res) => {
   try {
     const w = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
-    if (!w) return res.status(404).json({ error: 'Warrant not found.' });
-    if (!(await cadBoardAuthority(req, w.division))) return res.status(403).json({ error: 'No access to this board.' });
-    await CadWarrant.updateOne({ _id: w._id }, { $set: { status: 'cleared', clearedById: req.userId, clearedAt: new Date() } });
+    if (!w) return res.status(404).json({ error: "Warrant not found." });
+    if (!(await cadBoardAuthority(req, w.division))) return res.status(403).json({ error: "No access to this board." });
+    await CadWarrant.updateOne({ _id: w._id }, { $set: { status: "cleared", clearedById: req.userId, clearedAt: new Date() } });
     res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post("/api/cad/warrants/:id/serve", requireMember(), async (req, res) => {
   try {
     const w = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
@@ -9480,8 +9483,6 @@ app.post("/api/cad/warrants/:id/serve", requireMember(), async (req, res) => {
     if (w.status !== "active") return res.status(400).json({ error: "Warrant is not active." });
     await CadWarrant.updateOne({ _id: w._id }, { $set: { status: "served", servedById: req.userId, servedAt: new Date() } });
     res.json({ success: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/flags', requireMember(), async (req, res) => {
