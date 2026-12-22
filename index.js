@@ -9448,9 +9448,10 @@ app.post('/api/cad/warrants', requireMember(), async (req, res) => {
     if (!(await cadBoardAuthority(req, division))) return res.status(403).json({ error: 'No access to this board.' });
     const subjectName = String(req.body?.subjectName || '').trim().slice(0, 80);
     if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
+    const warrantType = String(req.body?.warrantType || "arrest").trim().slice(0, 40);
     const headsNow = await cadHeadsMap().catch(() => ({}));
     const directSign = (await cadIsMgmt(req)) || headsNow[division] === req.userId;
-    const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, reason: String(req.body?.reason || '').trim().slice(0, 500), status: directSign ? 'active' : 'requested', signedById: directSign ? req.userId : null, signedByName: directSign ? (req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null) : null, signedAt: directSign ? new Date() : null, expiresAt: directSign ? warrantExpiryDate() : null, issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
+    const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, warrantType, reason: String(req.body?.reason || '').trim().slice(0, 500), status: directSign ? 'active' : 'requested', signedById: directSign ? req.userId : null, signedByName: directSign ? (req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null) : null, signedAt: directSign ? new Date() : null, expiresAt: directSign ? warrantExpiryDate() : null, issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
     res.status(201).json({ success: true, warrant: w.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -9471,6 +9472,16 @@ app.delete('/api/cad/warrants/:id', requireMember(), async (req, res) => {
     if (!(await cadBoardAuthority(req, w.division))) return res.status(403).json({ error: 'No access to this board.' });
     await CadWarrant.updateOne({ _id: w._id }, { $set: { status: 'cleared', clearedById: req.userId, clearedAt: new Date() } });
     res.json({ success: true });
+app.post("/api/cad/warrants/:id/serve", requireMember(), async (req, res) => {
+  try {
+    const w = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!w) return res.status(404).json({ error: "Warrant not found." });
+    if (!(await cadBoardAuthority(req, w.division))) return res.status(403).json({ error: "No access to this board." });
+    if (w.status !== "active") return res.status(400).json({ error: "Warrant is not active." });
+    await CadWarrant.updateOne({ _id: w._id }, { $set: { status: "served", servedById: req.userId, servedAt: new Date() } });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/flags', requireMember(), async (req, res) => {
