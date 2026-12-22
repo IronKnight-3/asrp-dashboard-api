@@ -9868,7 +9868,7 @@ app.post('/api/cad/licenses/revoke', requireMember(), async (req, res) => {
   try {
     const type = String(req.body?.type || '');
     if (!LICENSE_TYPES.includes(type)) return res.status(400).json({ error: 'Unknown license type.' });
-    const action = String(req.body?.action || 'remove') === 'confiscate' ? 'confiscate' : 'remove';
+    const action = String(req.body?.action || 'remove') === 'confiscate' ? 'confiscate' : String(req.body?.action || 'remove') === 'unconfiscate' ? 'unconfiscate' : 'remove';
     const reason = String(req.body?.reason || '').trim().slice(0, 500) || null;
     const ch = await CadCharacter.findOne({ _id: String(req.body?.characterId || ''), guildId: GUILD_ID }).lean().catch(() => null);
     if (!ch) return res.status(404).json({ error: 'Character not found.' });
@@ -9879,6 +9879,20 @@ app.post('/api/cad/licenses/revoke', requireMember(), async (req, res) => {
       isLeo = !!(await CadCharacter.findOne({ guildId: GUILD_ID, discordId: String(req.userId), division: 'le' }).select('_id').lean().catch(() => null));
     }
     if (!isDeptAdmin && !isHeadOfDiv && !isLeo) return res.status(403).json({ error: 'Only CAD admins, department heads, or LEO officers can remove or confiscate licenses.' });
+    const isConfiscated = !!ch[`license_${type}ConfiscatedAt`];
+    if (action === 'unconfiscate') {
+      if (!isConfiscated) return res.status(400).json({ error: `That ${type} license is not confiscated.` });
+      const $set = { [`license_${type}`]: true, [`license_${type}Expires`]: null, [`license_${type}ConfiscatedAt`]: null, [`license_${type}ConfiscatedById`]: null, [`license_${type}ConfiscatedBy`]: null, [`license_${type}ConfiscationReason`]: null };
+      const filter = ch.discordId ? { guildId: GUILD_ID, discordId: String(ch.discordId) } : { _id: ch._id };
+      await CadCharacter.updateMany(filter, { $set }).catch(() => null);
+      await writeAudit(req.userId, 'cad.license_unconfiscate', 'cad_character', String(ch._id), { type, discordId: ch.discordId || null, characterName: ch.name }).catch(() => null);
+      if (ch.discordId && String(ch.discordId) !== String(req.userId)) {
+        const label = { drivers: "Driver's License", firearms: 'Firearm License', business: 'Business License', watercraft: 'Watercraft License' }[type] || type;
+        const byName = await cadResolveName(req.userId).catch(() => null);
+        await sendDM(ch.discordId, { components: [C.container(C.text(`### License returned\nYour **${label}** has been returned by ${byName ? `@${byName}` : 'an officer'}. It is now valid again.`))] }).catch(() => null);
+      }
+      return res.json({ success: true, type, action: 'unconfiscate' });
+    }
     if (!ch[`license_${type}`]) return res.status(400).json({ error: `That character does not currently hold a ${type} license.` });
     const $set = { [`license_${type}`]: false, [`license_${type}Expires`]: null };
     if (action === 'confiscate') {
