@@ -12834,6 +12834,18 @@ app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
     res.json({ success: true, application: claimed });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.post("/api/jobs/quit", requireMember(), async (req, res) => {
+  try {
+    const job = String(req.body?.job || "");
+    if (!JOB_TYPES.includes(job)) return res.status(400).json({ error: "Unknown job." });
+    const held = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: "civ", job }).lean().catch(() => null);
+    if (!held) return res.status(400).json({ error: "You do not currently hold that job." });
+    await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: req.userId, division: "civ", job }, { $set: { job: null } }).catch(() => null);
+    await writeAudit(req.userId, "job.quit", "cad_character", String(held._id), { job }).catch(() => null);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 
 // ─── Jail / prison sentences (CAD) ───
 const CadSentence = mongoose.model('CadSentence', new mongoose.Schema({}, { strict: false }));
