@@ -9639,6 +9639,14 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
         arrestRows = [...arrestRows, ...byDiscord.filter((a) => !seenArrests.has(String(a._id)))].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)).slice(0, 15);
       }
     } catch {}
+    // Fetch reports linked to the subject's calls
+    let reportRows = [];
+    try {
+      const callIds = calls.map((c) => String(c._id));
+      if (callIds.length) {
+        reportRows = await CadCallReport.find({ guildId: GUILD_ID, callId: { $in: callIds } }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []);
+      }
+    } catch {}
     res.json({
       characters: cadGroupCheckCharacters(allChars.map((c) => ({ _id: String(c._id), confiscatedLicenses: confiscatedLicensesOf(c), callsign: c.callsign, name: c.name, division: c.division, job: c.job || null, robloxUsername: c.robloxUsername || null, discordId: c.discordId, isMirror: !!c.isMirror, licenses: { drivers: licValid(c, 'drivers'), firearms: licValid(c, 'firearms'), business: licValid(c, 'business'), watercraft: licValid(c, 'watercraft') } }))),
       bolos: bolos.map((b) => ({ name: b.subjectName, reason: b.reason, status: b.status, issuedByCallsign: b.issuedByCallsign || null, issuedByName: b.issuedByName || null, createdAt: b.createdAt || null })),
@@ -9646,6 +9654,7 @@ app.get('/api/cad/check', requireMember(), async (req, res) => {
       calls: calls.map((c) => ({ _id: String(c._id), type: c.type, status: c.status, division: c.division, location: c.location, subjectName: c.subjectName || '', priority: c.priority || '', createdAt: c.createdAt })),
       sentences: sentences.map((s) => ({ subjectName: s.subjectName, charge: s.charge, status: s.status, durationMin: s.durationMin, createdAt: s.createdAt, releasedAt: s.releasedAt || null })),
       arrests: arrestRows.map((a) => ({ subjectName: a.subjectName, charge: a.charge, minutes: a.minutes || 0, arrestedByName: a.arrestedByName || null, mugshotUrl: a.mugshotUrl || null, createdAt: a.createdAt })),
+      reports: reportRows.map((r) => ({ title: r.title, body: r.body, outcome: r.outcome || null, callsign: r.callsign || null, name: r.name || null, callType: r.callType || null, callLocation: r.callLocation || null, createdAt: r.createdAt })),
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
