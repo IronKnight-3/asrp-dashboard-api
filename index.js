@@ -8698,6 +8698,41 @@ app.post("/api/cad/admin/reset", requireRole(['administration', 'ownership']), a
 });
 
 
+const CourtEvidence = mongoose.model('CourtEvidence', new mongoose.Schema({}, { strict: false }));
+
+app.post('/api/court/evidence', requireMember(), async (req, res) => {
+  try {
+    const { warrantId, fileName, fileType, data } = req.body || {};
+    if (!warrantId || !fileName || !data) return res.status(400).json({ error: 'Missing fields.' });
+    const doc = await CourtEvidence.create({ guildId: GUILD_ID, warrantId: String(warrantId), fileName: String(fileName).slice(0, 120), fileType: String(fileType || 'application/octet-stream').slice(0, 80), data: String(data).slice(0, 10 * 1024 * 1024), uploadedBy: req.userId, uploadedAt: new Date() });
+    res.json({ success: true, id: String(doc._id), fileName: doc.fileName, fileType: doc.fileType });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/court/evidence', requireMember(), async (req, res) => {
+  try {
+    const warrantId = String(req.query.warrantId || '');
+    if (!warrantId) return res.status(400).json({ error: 'warrantId required.' });
+    const rows = await CourtEvidence.find({ guildId: GUILD_ID, warrantId }).select('_id fileName fileType uploadedBy uploadedAt').sort({ uploadedAt: -1 }).lean().catch(() => []);
+    res.json({ files: rows.map((r) => ({ id: String(r._id), fileName: r.fileName, fileType: r.fileType, uploadedBy: r.uploadedBy, uploadedAt: r.uploadedAt })) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/court/evidence/:id', requireMember(), async (req, res) => {
+  try {
+    const doc = await CourtEvidence.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!doc) return res.status(404).json({ error: 'Not found.' });
+    res.json({ id: String(doc._id), fileName: doc.fileName, fileType: doc.fileType, data: doc.data, uploadedBy: doc.uploadedBy, uploadedAt: doc.uploadedAt });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.delete('/api/court/evidence/:id', requireMember(), async (req, res) => {
+  try {
+    await CourtEvidence.deleteOne({ _id: req.params.id, guildId: GUILD_ID });
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get('/', (req, res) => res.json({ message: 'AKSRP API Live' }));
 
 const PORT = process.env.PORT || 3000;
