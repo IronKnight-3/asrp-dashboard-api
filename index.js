@@ -9508,7 +9508,7 @@ app.post('/api/cad/warrants', requireMember(), async (req, res) => {
     if (!subjectName) return res.status(400).json({ error: 'Subject name is required.' });
     const warrantType = String(req.body?.warrantType || "arrest").trim().slice(0, 40);
     const headsNow = await cadHeadsMap().catch(() => ({}));
-    const directSign = (await cadIsMgmt(req)) || headsNow[division] === req.userId;
+    const directSign = false; // All warrants require judicial review
     const w = await CadWarrant.create({ guildId: GUILD_ID, division, subjectName, warrantType, reason: String(req.body?.reason || '').trim().slice(0, 500), status: directSign ? 'active' : 'requested', signedById: directSign ? req.userId : null, signedByName: directSign ? (req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null) : null, signedAt: directSign ? new Date() : null, expiresAt: directSign ? warrantExpiryDate() : null, issuedById: req.userId, issuedByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : null, createdAt: new Date(), updatedAt: new Date() });
     res.status(201).json({ success: true, warrant: w.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
