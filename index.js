@@ -13340,6 +13340,20 @@ app.get('/api/cad/court/people', requireMember(), async (req, res) => {
     res.json({ judges: dedupe(judgeList), lawyers: dedupe((lawyers || []).map((c) => ({ discordId: c.discordId, name: `${c.callsign} \u00b7 ${c.name} (Lawyer)` }))) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.get('/api/cad/court/characters', requireMember(), async (req, res) => {
+  try {
+    const chars = await CadCharacter.find({ guildId: GUILD_ID }).select('discordId name callsign division job').sort({ name: 1 }).lean().catch(() => []);
+    const seen = new Set();
+    const list = [];
+    for (const c of (chars || [])) {
+      const key = c.discordId + "::" + c.name;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ discordId: c.discordId, name: c.name, callsign: c.callsign, division: c.division, job: c.job, label: ` `.trim() });
+    }
+    res.json({ characters: list });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.patch('/api/cad/cases/:id/assign', requireMember(), async (req, res) => {
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
