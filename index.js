@@ -8674,6 +8674,21 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
     res.json({ success: true, alert });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.post("/api/cad/admin/reset", requireRole(['administration', 'ownership']), async (req, res) => {
+  try {
+    const scope = String(req.body?.scope || 'all');
+    const results = {};
+    if (scope === 'all' || scope === 'warrants') { const r = await CadWarrant.deleteMany({ guildId: GUILD_ID }); results.warrants = r.deletedCount; }
+    if (scope === 'all' || scope === 'arrests') { const r = await CadArrest.deleteMany({ guildId: GUILD_ID }); results.arrests = r.deletedCount; }
+    if (scope === 'all' || scope === 'sentences') { const r = await CadSentence.deleteMany({ guildId: GUILD_ID }); results.sentences = r.deletedCount; }
+    if (scope === 'all' || scope === 'bolos') { const r = await CadBolo.deleteMany({ guildId: GUILD_ID }); results.bolos = r.deletedCount; }
+    if (scope === 'all' || scope === 'calls') { const r = await CadCall.deleteMany({ guildId: GUILD_ID }); results.calls = r.deletedCount; }
+    if (scope === 'all' || scope === 'court') { const r = await CourtCase.deleteMany({ guildId: GUILD_ID }).catch(() => ({ deletedCount: 0 })); results.court = r.deletedCount; }
+    await writeAudit(req.userId, 'cad.admin.reset', 'cad', 'reset', { scope, results }).catch(() => null);
+    res.json({ success: true, scope, results });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 
 app.get('/', (req, res) => res.json({ message: 'AKSRP API Live' }));
 
