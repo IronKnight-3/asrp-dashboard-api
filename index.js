@@ -12759,6 +12759,16 @@ async function cadIsJudge(req, division) {
   const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).catch(() => 0);
   return n > 0;
 }
+async function cadIsLawyer(req) {
+  if (await cadIsMgmt(req)) return true;
+  const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'lawyer' }).catch(() => 0);
+  return n > 0;
+}
+async function cadIsDA(req) {
+  if (await cadIsMgmt(req)) return true;
+  const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'district_attorney' }).catch(() => 0);
+  return n > 0;
+}
 app.get('/api/cad/court/backlog', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
@@ -12852,7 +12862,7 @@ app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
 
 // ─── Civilian jobs (apply on web, staff approve, CAD character gets the job) ───
 const JobApplication = mongoose.model('JobApplication', new mongoose.Schema({}, { strict: false }));
-const JOB_TYPES = ['judge', 'lawyer', 'mechanic', 'tow_operator', 'trucker', 'taxi_driver', 'reporter', 'farmer', 'business_owner', 'real_estate_agent'];
+const JOB_TYPES = ['judge', 'lawyer', 'district_attorney', 'mechanic', 'tow_operator', 'trucker', 'taxi_driver', 'reporter', 'farmer', 'business_owner', 'real_estate_agent'];
 app.post('/api/jobs', requireMember(), async (req, res) => {
   try {
     const job = String(req.body?.job || '');
