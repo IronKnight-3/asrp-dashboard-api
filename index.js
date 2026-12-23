@@ -5819,6 +5819,14 @@ app.post('/api/cad/availability', requireMember(), cadAuth, async (req, res) => 
     const out = await CadCharacter.findById(ch._id).lean();
     res.json({ success: true, character: cadPublicChar(out), autoAssigned });
   } catch (err) { res.status(500).json({ error: err.message }); }
+app.get("/api/cad/on-duty", requireMember(), cadAuth, async (req, res) => {
+  try {
+    const chars = await CadCharacter.find({ guildId: GUILD_ID, available: true, division: { $in: ["le", "fd", "dot"] } }).select("discordId name callsign division availableSince").lean().catch(() => []);
+    const onDuty = chars.map((c) => ({ discordId: String(c.discordId), name: c.name, callsign: c.callsign || null, division: c.division, since: c.availableSince || null }));
+    res.json({ onDuty, count: onDuty.length });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 });
 app.get('/api/cad/units', requireMember(), async (req, res) => {
   try {
