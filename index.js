@@ -13686,6 +13686,78 @@ app.patch('/api/cad/cases/:id/appeal/review', requireMember(), async (req, res) 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Probation tracking ───
+app.get('/api/cad/probation', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    const rows = await CourtCase.find({ guildId: GUILD_ID, division, 'verdict.outcome': 'guilty', probation: { $exists: true } }).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
+    // Also check for cases with probation field
+    const probRows = await CourtCase.find({ guildId: GUILD_ID, division, probation: { $exists: true, $ne: null } }).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
+    const all = [...new Map([...rows, ...probRows].map((r) => [String(r._id), r])).values()];
+    res.json({ probations: all });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/probation/:id/violation', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (!reason) return res.status(400).json({ error: 'Violation reason is required.' });
+    const violation = { reason, flaggedBy: req.userId, flaggedAt: new Date() };
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $push: { 'probation.violations': violation }, $set: { 'probation.status': 'violated', updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    if (updated.defendantDiscordId) await sendDM(updated.defendantDiscordId, { components: [C.container(C.text(`### Probation violation flagged\nA probation violation has been flagged for case **${updated.caseNumber || ''}** (${updated.defendantName}).\n\nReason: ${reason}`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.probation_violation', 'cad_probation', String(c._id), { reason });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/probation/:id/complete', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { 'probation.status': 'completed', 'probation.completedAt': new Date(), updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    if (updated.defendantDiscordId) await sendDM(updated.defendantDiscordId, { components: [C.container(C.text(`### Probation completed\nYour probation for case **${updated.caseNumber || ''}** has been successfully completed.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.probation_complete', 'cad_probation', String(c._id), {});
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Restitution orders ───
+app.get('/api/cad/restitution', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    const rows = await CourtCase.find({ guildId: GUILD_ID, division, restitution: { $exists: true, $ne: null } }).sort({ createdAt: -1 }).limit(100).lean().catch(() => []);
+    res.json({ orders: rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/restitution', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.body?.division || 'le');
+    const defendantName = String(req.body?.defendantName || '').trim().slice(0, 80);
+    const victimName = String(req.body?.victimName || '').trim().slice(0, 80);
+    const amount = Math.max(0, Math.round(Number(req.body?.amount) || 0));
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (!defendantName || !victimName || amount <= 0) return res.status(400).json({ error: 'Defendant, victim, and amount are required.' });
+    const restitution = { defendantName, victimName, amount, reason, status: 'pending', createdAt: new Date(), createdBy: req.userId };
+    const created = await CourtCase.create({ guildId: GUILD_ID, division, caseType: 'restitution', defendantName, reason, restitution, createdById: req.userId, createdByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : (await cadResolveName(req.userId).catch(() => null) || req.userId), status: 'filed', createdAt: new Date(), updatedAt: new Date() });
+    await CourtCase.updateOne({ _id: created._id }, { $set: { caseNumber: `RT-${String(created._id).slice(-6).toUpperCase()}` } }).catch(() => null);
+    const doc = await CourtCase.findById(created._id).lean().catch(() => null);
+    await writeAudit(req.userId, 'cad.restitution_create', 'cad_restitution', String(created._id), { defendantName, victimName, amount });
+    res.status(201).json({ success: true, order: doc || created.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/restitution/:id/pay', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Order not found.' });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { 'restitution.status': 'paid', 'restitution.paidAt': new Date(), 'restitution.paidBy': req.userId, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Order not found.' });
+    await writeAudit(req.userId, 'cad.restitution_pay', 'cad_restitution', String(c._id), {});
+    res.json({ success: true, order: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── Civilian economy lite (fines + business income ledger) ───
 const CivLedger = mongoose.model('CivLedger', new mongoose.Schema({}, { strict: false }));
 app.post('/api/civ-ledger', requireMember(), async (req, res) => {
