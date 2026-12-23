@@ -8666,7 +8666,7 @@ app.post('/api/watchdog/:id/action', requireRole(STAFF_ROLES), async (req, res) 
         const chan = alert.linkedChannelId || gc?.channels?.watchdogChannelId || (typeof CH !== 'undefined' ? CH.WATCHDOG : null);
         if (chan) {
           const body = `# <a:xmark:1482372774684000306> Watchdog Alert Dismissed\n**Target:** ${alert.targetUsername || 'Unknown'}${alert.targetRobloxId ? ` (\`${alert.targetRobloxId}\`)` : ''}\n**AI Reasoning:** ${alert.aiReason || '-'}\n\n> Dismissed by <@${req.userId}> from the dashboard.`;
-          await editChannelMessage(chan, alert.messageId, { components: [C.container(C.text(body))] }).catch(() => null);
+          await editChannelMessage(chan, alert.messageId, { components: [C.container(C.text(body))], flags: 32768 }).catch(() => null);
         }
       } catch (e) { console.error('[Watchdog] dismiss edit failed:', e.message); }
     }
