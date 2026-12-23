@@ -13295,12 +13295,14 @@ app.post('/api/cad/cases', requireMember(), async (req, res) => {
 app.get('/api/cad/cases', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
+    const daView = req.query.da === 'true';
     const staffView = ['le', 'fd', 'dot'].includes(division) && await cadCanSeeCases(req, division).catch(() => false);
-    const where = { guildId: GUILD_ID };
-    if (staffView) { where.division = division; if (req.query.status) where.status = String(req.query.status); }
+    const where = { guildId: GUILD_ID, caseType: { $ne: 'civil' } };
+    if (daView) { where.division = division; }
+    else if (staffView) { where.division = division; if (req.query.status) where.status = String(req.query.status); }
     else where.$or = [{ defendantDiscordId: req.userId }, { lawyerId: req.userId }];
     const rows = await CourtCase.find(where).sort({ hearingAt: 1, createdAt: -1 }).limit(200).lean().catch(() => []);
-    res.json({ cases: rows, staffView });
+    res.json({ cases: rows, staffView: staffView || daView });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/cases/:id', requireMember(), async (req, res) => {
@@ -13449,6 +13451,177 @@ app.patch('/api/cad/cases/:id/verdict', requireMember(), async (req, res) => {
     await writeAudit(req.userId, 'cad.case_verdict', 'cad_case', String(c._id), { outcome, sentenceMinutes, fineAmount, licensePoints, defendantName: claimed.defendantName, ...applied });
     const finalDoc = await CourtCase.findById(c._id).lean().catch(() => claimed);
     res.json({ success: true, case: finalDoc || claimed, applied });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Civil court cases ───
+app.post('/api/cad/civil-cases', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.body?.division || 'le');
+    if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Pick a division court (LE, FD or DOT).' });
+    const plaintiffName = String(req.body?.plaintiffName || '').trim().slice(0, 80);
+    const defendantName = String(req.body?.defendantName || '').trim().slice(0, 80);
+    if (!plaintiffName) return res.status(400).json({ error: 'Plaintiff name is required.' });
+    if (!defendantName) return res.status(400).json({ error: 'Defendant name is required.' });
+    const claim = String(req.body?.claim || '').trim().slice(0, 200);
+    const damages = Math.max(0, Math.round(Number(req.body?.damages) || 0));
+    const resolved = await resolveDefendant(defendantName, String(req.body?.robloxId || '').trim());
+    const created = await CourtCase.create({
+      guildId: GUILD_ID, division, caseType: 'civil',
+      plaintiffName, defendantName,
+      defendantRobloxId: String(req.body?.robloxId || '').trim().slice(0, 60) || resolved.robloxUsername || null,
+      defendantDiscordId: resolved.discordId || null,
+      claim, damagesSought: damages,
+      reason: String(req.body?.reason || '').trim().slice(0, 1000),
+      createdById: req.userId, createdByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : (await cadResolveName(req.userId).catch(() => null) || req.userId),
+      judgeId: null, judgeName: null, lawyerId: null, lawyerName: null,
+      status: 'filed', hearingAt: null, evidence: [], verdict: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    await CourtCase.updateOne({ _id: created._id }, { $set: { caseNumber: `CV-${String(created._id).slice(-6).toUpperCase()}` } }).catch(() => null);
+    const doc = await CourtCase.findById(created._id).lean().catch(() => null);
+    await writeAudit(req.userId, 'cad.civil_case_create', 'cad_civil_case', String(created._id), { plaintiffName, defendantName, division, damages });
+    res.status(201).json({ success: true, case: doc || created.toObject() });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/api/cad/civil-cases', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    const staffView = ['le', 'fd', 'dot'].includes(division) && await cadCanSeeCases(req, division).catch(() => false);
+    const where = { guildId: GUILD_ID, caseType: 'civil' };
+    if (staffView) { where.division = division; }
+    else where.$or = [{ defendantDiscordId: req.userId }, { createdById: req.userId }, { lawyerId: req.userId }, { judgeId: req.userId }];
+    const rows = await CourtCase.find(where).sort({ hearingAt: 1, createdAt: -1 }).limit(200).lean().catch(() => []);
+    res.json({ cases: rows, staffView });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/civil-cases/:id/assign', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID, caseType: 'civil' }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only judges can assign case parties.' });
+    const set = { updatedAt: new Date() };
+    if (req.body && 'lawyerId' in req.body) {
+      const lid = String(req.body.lawyerId || '').trim();
+      if (!lid) { set.lawyerId = null; set.lawyerName = null; }
+      else {
+        const ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: lid, division: 'civ', job: 'lawyer' }).lean().catch(() => null);
+        if (!ch) return res.status(400).json({ error: 'That user does not hold the Lawyer job.' });
+        set.lawyerId = lid; set.lawyerName = `${ch.callsign} · ${ch.name}`;
+      }
+    }
+    if (req.body && 'judgeId' in req.body) {
+      const jid = String(req.body.judgeId || '').trim();
+      if (!jid) { set.judgeId = null; set.judgeName = null; }
+      else {
+        const heads = await cadHeadsMap().catch(() => ({}));
+        const ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: jid, division: 'civ', job: 'judge' }).lean().catch(() => null);
+        if (!ch && heads[c.division] !== jid) return res.status(400).json({ error: 'That user is not a judge for this division.' });
+        set.judgeId = jid; set.judgeName = ch ? `${ch.callsign} · ${ch.name} (Judge)` : `${await cadResolveName(jid).catch(() => null) || jid} (Division head)`;
+      }
+    }
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: set }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.civil_case_assign', 'cad_civil_case', String(c._id), { judgeId: set.judgeId ?? undefined, lawyerId: set.lawyerId ?? undefined });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/civil-cases/:id/hearing', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID, caseType: 'civil' }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can schedule hearings.' });
+    if (c.status === 'decided' || c.status === 'settled' || c.status === 'dismissed') return res.status(409).json({ error: 'This case already has a verdict.' });
+    const raw = req.body?.hearingAt;
+    const hearingAt = raw ? new Date(raw) : null;
+    if (raw && isNaN(hearingAt)) return res.status(400).json({ error: 'Invalid hearing date.' });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { hearingAt, status: hearingAt ? 'scheduled' : 'filed', updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    if (hearingAt && updated.defendantDiscordId) {
+      await sendDM(updated.defendantDiscordId, { components: [C.container(C.text(`### Civil court hearing scheduled\nA hearing for case **${updated.caseNumber || ''}** (${updated.plaintiffName} v. ${updated.defendantName}) is scheduled for **${hearingAt.toLocaleString()}**.`))] }).catch(() => null);
+    }
+    await writeAudit(req.userId, 'cad.civil_case_hearing', 'cad_civil_case', String(c._id), { hearingAt: hearingAt ? hearingAt.toISOString() : null });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/civil-cases/:id/evidence', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID, caseType: 'civil' }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    const url = String(req.body?.url || '').trim();
+    if (!/^https:\/\//i.test(url)) return res.status(400).json({ error: 'Evidence must be an https link.' });
+    const byName = req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : (await cadResolveName(req.userId).catch(() => null) || req.userId);
+    const item = { url: url.slice(0, 600), label: String(req.body?.label || '').trim().slice(0, 160), side: 'civil', byId: req.userId, byName, at: new Date() };
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $push: { evidence: item }, $set: { updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.civil_case_evidence', 'cad_civil_case', String(c._id), { label: item.label });
+    res.status(201).json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/civil-cases/:id/verdict', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID, caseType: 'civil' }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can record a verdict.' });
+    const outcome = String(req.body?.outcome || '');
+    if (!['plaintiff_wins', 'defendant_wins', 'settled', 'dismissed'].includes(outcome)) return res.status(400).json({ error: 'Invalid outcome.' });
+    const damages = Math.max(0, Math.round(Number(req.body?.damages) || 0));
+    const judgeChar = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).lean().catch(() => null);
+    const judgeName = judgeChar ? `${judgeChar.callsign} · ${judgeChar.name} (Judge)` : (c.judgeName || 'Management');
+    const verdict = { outcome, damages, note: String(req.body?.note || '').trim().slice(0, 1000), byId: req.userId, byName: judgeName, at: new Date() };
+    const claimed = await CourtCase.findOneAndUpdate(
+      { _id: c._id, status: { $nin: ['decided', 'settled', 'dismissed'] } },
+      { $set: { status: outcome === 'settled' ? 'settled' : outcome === 'dismissed' ? 'dismissed' : 'decided', verdict, decidedAt: new Date(), updatedAt: new Date() } },
+      { new: true }).lean().catch(() => null);
+    if (!claimed) return res.status(409).json({ error: 'This case already has a verdict.' });
+    if (damages > 0 && claimed.defendantDiscordId) {
+      const fineTarget = await resolveMoneyTargetId({ discordId: claimed.defendantDiscordId, robloxName: claimed.defendantName }).catch(() => null);
+      await CivLedger.create({ guildId: GUILD_ID, discordId: fineTarget?.discordId || claimed.defendantDiscordId || null, robloxName: fineTarget?.robloxName || claimed.defendantName, kind: 'fine', amount: damages, reason: `Civil damages — ${claimed.claim || 'court case'}`, byId: req.userId, status: 'unpaid', createdAt: new Date() }).catch(() => null);
+    }
+    if (claimed.defendantDiscordId) await sendDM(claimed.defendantDiscordId, { components: [C.container(C.text(`### Civil verdict — ${outcome.replace(/_/g, ' ').toUpperCase()}\nCase **${claimed.caseNumber || ''}** (${claimed.plaintiffName} v. ${claimed.defendantName}) decided by ${judgeName}.${damages ? `\n\nDamages: $${damages.toLocaleString()}` : ''}${verdict.note ? `\nNote: ${verdict.note}` : ''}`))] }).catch(() => null);
+    if (claimed.createdById && String(claimed.createdById) !== String(req.userId)) await sendDM(claimed.createdById, { components: [C.container(C.text(`### Civil verdict — ${outcome.replace(/_/g, ' ').toUpperCase()}\nCase **${claimed.caseNumber || ''}** decided by ${judgeName}.${damages ? `\n\nDamages: $${damages.toLocaleString()}` : ''}`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.civil_case_verdict', 'cad_civil_case', String(c._id), { outcome, damages, defendantName: claimed.defendantName });
+    const finalDoc = await CourtCase.findById(c._id).lean().catch(() => claimed);
+    res.json({ success: true, case: finalDoc || claimed });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// ─── DA (District Attorney) endpoints ───
+app.patch('/api/cad/cases/:id/charges', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadCanSeeCases(req, c.division).catch(() => false))) return res.status(403).json({ error: 'Not authorized.' });
+    const charges = Array.isArray(req.body?.charges) ? req.body.charges.map((ch) => String(ch).trim().slice(0, 120)).filter(Boolean).slice(0, 10) : [];
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { charges, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.case_charges', 'cad_case', String(c._id), { charges });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/cases/:id/bail', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can set bail.' });
+    const bailAmount = Math.max(0, Math.round(Number(req.body?.bailAmount) || 0));
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { bailAmount, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    if (updated.defendantDiscordId) await sendDM(updated.defendantDiscordId, { components: [C.container(C.text(`### Bail set\nBail for case **${updated.caseNumber || ''}** (${updated.defendantName}) has been set at **$${bailAmount.toLocaleString()}**.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.case_bail', 'cad_case', String(c._id), { bailAmount });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/cases/:id/plea', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadCanSeeCases(req, c.division).catch(() => false))) return res.status(403).json({ error: 'Not authorized.' });
+    const plea = { charge: String(req.body?.charge || '').trim().slice(0, 120), sentenceMinutes: Math.max(0, Math.round(Number(req.body?.sentenceMinutes) || 0)), fineAmount: Math.max(0, Math.round(Number(req.body?.fineAmount) || 0)), offeredBy: req.userId, offeredAt: new Date(), status: 'pending' };
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { pleaOffer: plea, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    if (updated.defendantDiscordId) await sendDM(updated.defendantDiscordId, { components: [C.container(C.text(`### Plea deal offered\nA plea deal has been offered for case **${updated.caseNumber || ''}** (${updated.defendantName}).\n\nCharge: ${plea.charge}\nSentence: ${plea.sentenceMinutes} minute(s)\nFine: $${plea.fineAmount.toLocaleString()}\n\nContact your lawyer or the court to accept or decline.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.case_plea', 'cad_case', String(c._id), { plea });
+    res.json({ success: true, case: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
