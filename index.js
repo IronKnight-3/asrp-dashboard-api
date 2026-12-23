@@ -13758,6 +13758,33 @@ app.patch('/api/cad/restitution/:id/pay', requireMember(), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Jury selection ───
+app.post('/api/cad/cases/:id/jury', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadCanSeeCases(req, c.division).catch(() => false))) return res.status(403).json({ error: 'Not authorized.' });
+    const jurorName = String(req.body?.jurorName || '').trim().slice(0, 80);
+    if (!jurorName) return res.status(400).json({ error: 'Juror name is required.' });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $push: { jury: jurorName }, $set: { updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.case_jury_add', 'cad_case', String(c._id), { jurorName });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/cases/:id/jury/finalize', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can finalize a jury.' });
+    if (!c.jury || c.jury.length < 6) return res.status(400).json({ error: 'Need at least 6 jurors.' });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { juryFinalized: true, juryFinalizedAt: new Date(), juryFinalizedBy: req.userId, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.case_jury_finalize', 'cad_case', String(c._id), { jurySize: c.jury.length });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── Civilian economy lite (fines + business income ledger) ───
 const CivLedger = mongoose.model('CivLedger', new mongoose.Schema({}, { strict: false }));
 app.post('/api/civ-ledger', requireMember(), async (req, res) => {
