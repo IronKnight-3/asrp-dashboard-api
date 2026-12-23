@@ -13625,6 +13625,67 @@ app.post('/api/cad/cases/:id/plea', requireMember(), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Bail posting + Plea response + Appeals ───
+app.post('/api/cad/cases/:id/bail/post', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!c.bailAmount || c.bailAmount <= 0) return res.status(400).json({ error: 'No bail set for this case.' });
+    if (c.bailPosted) return res.status(400).json({ error: 'Bail already posted.' });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { bailPosted: true, bailPostedAt: new Date(), bailPostedBy: req.userId, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.case_bail_post', 'cad_case', String(c._id), { bailAmount: c.bailAmount });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/cases/:id/plea/respond', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!c.pleaOffer || c.pleaOffer.status !== 'pending') return res.status(400).json({ error: 'No pending plea offer.' });
+    const accept = req.body?.accept === true;
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { 'pleaOffer.status': accept ? 'accepted' : 'declined', 'pleaOffer.respondedAt': new Date(), 'pleaOffer.respondedBy': req.userId, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    if (accept) {
+      const verdict = { outcome: 'guilty', sentenceMinutes: c.pleaOffer.sentenceMinutes, fineAmount: c.pleaOffer.fineAmount, note: `Plea deal accepted: ${c.pleaOffer.charge}`, byId: req.userId, byName: 'Plea deal', at: new Date() };
+      await CourtCase.updateOne({ _id: c._id }, { $set: { status: 'decided', verdict, decidedAt: new Date() } }).catch(() => null);
+    }
+    if (c.createdById) await sendDM(c.createdById, { components: [C.container(C.text(`### Plea deal ${accept ? 'accepted' : 'declined'}\nCase **${c.caseNumber || ''}** (${c.defendantName}) - plea deal ${accept ? 'accepted' : 'declined'} by defendant.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.case_plea_response', 'cad_case', String(c._id), { accepted: accept });
+    res.json({ success: true, case: updated, accepted: accept });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/cases/:id/appeal', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (c.status !== 'decided' && c.status !== 'settled') return res.status(400).json({ error: 'Only decided cases can be appealed.' });
+    if (c.appeal) return res.status(400).json({ error: 'An appeal has already been filed.' });
+    const reason = String(req.body?.reason || '').trim().slice(0, 1000);
+    if (!reason) return res.status(400).json({ error: 'Appeal reason is required.' });
+    const appeal = { reason, filedBy: req.userId, filedAt: new Date(), status: 'pending', reviewedBy: null, reviewedAt: null, decision: null };
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { appeal, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.case_appeal', 'cad_case', String(c._id), { reason });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/cases/:id/appeal/review', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can review appeals.' });
+    if (!c.appeal || c.appeal.status !== 'pending') return res.status(400).json({ error: 'No pending appeal.' });
+    const decision = String(req.body?.decision || '');
+    if (!['upheld', 'overturned', 'modified'].includes(decision)) return res.status(400).json({ error: 'Decision must be upheld, overturned, or modified.' });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { 'appeal.status': 'reviewed', 'appeal.reviewedBy': req.userId, 'appeal.reviewedAt': new Date(), 'appeal.decision': decision, 'appeal.note': String(req.body?.note || '').trim().slice(0, 500), updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    if (updated.defendantDiscordId) await sendDM(updated.defendantDiscordId, { components: [C.container(C.text(`### Appeal ${decision}\nYour appeal for case **${updated.caseNumber || ''}** has been ${decision}.`))] }).catch(() => null);
+    await writeAudit(req.userId, 'cad.case_appeal_review', 'cad_case', String(c._id), { decision });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── Civilian economy lite (fines + business income ledger) ───
 const CivLedger = mongoose.model('CivLedger', new mongoose.Schema({}, { strict: false }));
 app.post('/api/civ-ledger', requireMember(), async (req, res) => {
