@@ -13542,11 +13542,24 @@ app.patch('/api/cad/cases/:id/subpoena', requireMember(), async (req, res) => {
     res.json({ success: true, case: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.post('/api/cad/cases/:id/notes', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    const text = String(req.body?.text || '').trim().slice(0, 2000);
+    if (!text) return res.status(400).json({ error: 'Note text required.' });
+    const byName = req.cadChar ? ` 00b7 ` : (await cadResolveName(req.userId).catch(() => null) || req.userId);
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { : { notes: { text, byId: req.userId, byName, role: String(req.body?.role || ''), at: new Date() } }, : { updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await writeAudit(req.userId, 'cad.case_note', 'cad_case', String(c._id), {});
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.patch('/api/cad/cases/:id/hearing/end', requireMember(), async (req, res) => {
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { : { inSession: false, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { inSession: false, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
     res.json({ success: true, case: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
