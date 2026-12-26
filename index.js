@@ -12899,7 +12899,7 @@ app.patch('/api/cad/warrants/:id/verdict', requireMember(), async (req, res) => 
     // Close the linked court case (if any) with this verdict.
     const linkedCase = await CourtCase.findOne({ guildId: GUILD_ID, warrantId: String(w._id) }).lean().catch(() => null);
     if (linkedCase) {
-      await CourtCase.updateOne({ _id: linkedCase._id }, { $set: { status: 'decided', verdict: { outcome, sentenceMinutes, byId: req.userId, byName, at: new Date(), note: verdict.note }, updatedAt: new Date() } }).catch(() => null);
+      await CourtCase.updateOne({ _id: linkedCase._id }, { $set: { status: 'decided', verdict: { outcome, sentenceMinutes, byId: req.userId, byName, at: new Date(), note: verdict.note }, updatedAt: new Date() }, $push: { events: { type: 'verdict', at: new Date(), by: req.userId, outcome } } }).catch(() => null);
     }
     if (w.issuedById) {
       await sendDM(w.issuedById, { components: [C.container(C.text(`### Verdict logged\nWarrant for **${w.subjectName}** decided: **${outcome.replace('_', ' ')}**${sentenceMinutes > 0 ? ` · ${sentenceMinutes} min jail` : ''}.`))] }).catch(() => null);
@@ -13342,7 +13342,7 @@ app.post('/api/cad/cases', requireMember(), async (req, res) => {
       warrantId: String(req.body?.warrantId || '').trim() || null,
       createdById: req.userId, createdByName: req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : (await cadResolveName(req.userId).catch(() => null) || req.userId),
       judgeId: null, judgeName: null, lawyerId: null, lawyerName: null,
-      status: 'filed', hearingAt: null, evidence: [], verdict: null,
+      status: 'filed', hearingAt: null, evidence: [], verdict: null, events: [{ type: 'filed', at: new Date(), by: req.userId }],
       createdAt: new Date(), updatedAt: new Date(),
     });
     await CourtCase.updateOne({ _id: created._id }, { $set: { caseNumber: courtCaseNumber(created._id) } }).catch(() => null);
@@ -13479,7 +13479,7 @@ app.patch('/api/cad/cases/:id/hearing/start', requireMember(), async (req, res) 
     if (!c) return res.status(404).json({ error: 'Case not found.' });
     if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can start a hearing.' });
     if (c.status === 'decided') return res.status(409).json({ error: 'This case already has a verdict.' });
-    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { : { status: 'in_hearing', inSession: true, hearingStartedAt: new Date(), hearingJudgeId: req.userId, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { status: 'in_hearing', inSession: true, hearingStartedAt: new Date(), hearingJudgeId: req.userId, updatedAt: new Date() }, $push: { events: { type: 'hearing_started', at: new Date(), by: req.userId } } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
     await writeAudit(req.userId, 'cad.case_hearing_start', 'cad_case', String(c._id), {});
     res.json({ success: true, case: updated });
@@ -13595,7 +13595,7 @@ app.post('/api/cad/civil-cases', requireMember(), async (req, res) => {
       reason: String(req.body?.reason || '').trim().slice(0, 1000),
       createdById: req.userId, createdByName: req.cadChar ? `${req.cadChar.callsign} · ${req.cadChar.name}` : (await cadResolveName(req.userId).catch(() => null) || req.userId),
       judgeId: null, judgeName: null, lawyerId: null, lawyerName: null,
-      status: 'filed', hearingAt: null, evidence: [], verdict: null,
+      status: 'filed', hearingAt: null, evidence: [], verdict: null, events: [{ type: 'filed', at: new Date(), by: req.userId }],
       createdAt: new Date(), updatedAt: new Date(),
     });
     await CourtCase.updateOne({ _id: created._id }, { $set: { caseNumber: `CV-${String(created._id).slice(-6).toUpperCase()}` } }).catch(() => null);
@@ -13903,6 +13903,22 @@ app.patch('/api/cad/cases/:id/jury/finalize', requireMember(), async (req, res) 
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { juryFinalized: true, juryFinalizedAt: new Date(), juryFinalizedBy: req.userId, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
     await writeAudit(req.userId, 'cad.case_jury_finalize', 'cad_case', String(c._id), { jurySize: c.jury.length });
+    res.json({ success: true, case: updated });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/cases/:id/jury/vote', requireMember(), async (req, res) => {
+  try {
+    const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
+    if (!c) return res.status(404).json({ error: 'Case not found.' });
+    if (!c.juryFinalized) return res.status(400).json({ error: 'Jury not finalized yet.' });
+    const jurorName = String(req.body?.jurorName || '').trim().slice(0, 80);
+    const vote = String(req.body?.vote || '').trim();
+    if (!['guilty', 'not_guilty'].includes(vote)) return res.status(400).json({ error: 'Vote must be guilty or not_guilty.' });
+    if (!c.jury || !c.jury.includes(jurorName)) return res.status(400).json({ error: 'That person is not on the jury.' });
+    const votes = Array.isArray(c.juryVotes) ? c.juryVotes.filter((v) => v.jurorName !== jurorName) : [];
+    votes.push({ jurorName, vote, at: new Date() });
+    const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { juryVotes: votes, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
+    if (!updated) return res.status(404).json({ error: 'Case not found.' });
     res.json({ success: true, case: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
