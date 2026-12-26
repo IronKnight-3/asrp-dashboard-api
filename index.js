@@ -12890,6 +12890,18 @@ app.patch('/api/cad/warrants/:id/verdict', requireMember(), async (req, res) => 
       { $set: { verdict, updatedAt: new Date() } },
       { new: true }).lean().catch(() => null);
     if (!updated) return res.status(409).json({ error: 'This warrant already has a verdict.' });
+    // Apply consequences: if guilty with a sentence, start a jail sentence.
+    if (outcome === 'guilty' && sentenceMinutes > 0) {
+      await CadSentence.create({ guildId: GUILD_ID, division: w.division, subjectName: w.subjectName, charge: String(req.body?.charge || w.reason || 'Court verdict').trim().slice(0, 200), durationMin: Math.min(12, sentenceMinutes), status: 'serving', arrestedById: w.issuedById || req.userId, arrestedByName: w.issuedByName || byName, jailedById: req.userId, jailedByName: byName, expiresAt: new Date(Date.now() + Math.min(12, sentenceMinutes) * 60000), createdAt: new Date() }).catch(() => null);
+    }
+    // Close the linked court case (if any) with this verdict.
+    const linkedCase = await CourtCase.findOne({ guildId: GUILD_ID, warrantId: String(w._id) }).lean().catch(() => null);
+    if (linkedCase) {
+      await CourtCase.updateOne({ _id: linkedCase._id }, { $set: { status: 'decided', verdict: { outcome, sentenceMinutes, byId: req.userId, byName, at: new Date(), note: verdict.note }, updatedAt: new Date() } }).catch(() => null);
+    }
+    if (w.issuedById) {
+      await sendDM(w.issuedById, { components: [C.container(C.text(`### Verdict logged\nWarrant for **${w.subjectName}** decided: **${outcome.replace('_', ' ')}**${sentenceMinutes > 0 ? ` · ${sentenceMinutes} min jail` : ''}.`))] }).catch(() => null);
+    }
     await writeAudit(req.userId, 'cad.warrant_verdict', 'cad_warrant', String(w._id), { subjectName: w.subjectName, division: w.division, outcome, sentenceMinutes });
     res.json({ success: true, warrant: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
