@@ -12766,7 +12766,7 @@ async function cadIsLawyer(req) {
 }
 async function cadIsDA(req) {
   if (await cadIsMgmt(req)) return true;
-  const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'district_attorney' }).catch(() => 0);
+  const n = await CadCharacter.countDocuments({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: { $in: ['district_attorney', 'das_office'] } }).catch(() => 0);
   return n > 0;
 }
 app.get('/api/cad/court/backlog', requireMember(), async (req, res) => {
@@ -12897,7 +12897,7 @@ app.patch('/api/cad/warrants/:id/verdict', requireMember(), async (req, res) => 
 
 // ─── Civilian jobs (apply on web, staff approve, CAD character gets the job) ───
 const JobApplication = mongoose.model('JobApplication', new mongoose.Schema({}, { strict: false }));
-const JOB_TYPES = ['judge', 'lawyer', 'district_attorney', 'mechanic', 'tow_operator', 'trucker', 'taxi_driver', 'reporter', 'farmer', 'business_owner', 'real_estate_agent'];
+const JOB_TYPES = ['judge', 'lawyer', 'district_attorney', 'das_office', 'mechanic', 'tow_operator', 'trucker', 'taxi_driver', 'reporter', 'farmer', 'business_owner', 'real_estate_agent'];
 app.post('/api/jobs', requireMember(), async (req, res) => {
   try {
     const job = String(req.body?.job || '');
@@ -13362,9 +13362,10 @@ app.get('/api/cad/court/people', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
     if (!(await cadIsJudge(req, division))) return res.status(403).json({ error: 'Only judges can assign case parties.' });
-    const [judges, lawyers] = await Promise.all([
+    const [judges, lawyers, prosecutors] = await Promise.all([
       CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: 'judge' }).select('discordId name callsign').lean().catch(() => []),
       CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: 'lawyer' }).select('discordId name callsign').lean().catch(() => []),
+      CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: { $in: ['district_attorney', 'das_office'] } }).select('discordId name callsign').lean().catch(() => []),
     ]);
     const heads = await cadHeadsMap().catch(() => ({}));
     const judgeList = (judges || []).map((c) => ({ discordId: c.discordId, name: `${c.callsign} \u00b7 ${c.name} (Judge)` }));
@@ -13372,7 +13373,11 @@ app.get('/api/cad/court/people', requireMember(), async (req, res) => {
       judgeList.push({ discordId: heads[division], name: `${await cadResolveName(heads[division]).catch(() => null) || heads[division]} (Division head)` });
     }
     const dedupe = (list) => { const m = new Map(); for (const p of list) if (p.discordId && !m.has(p.discordId)) m.set(p.discordId, p); return [...m.values()]; };
-    res.json({ judges: dedupe(judgeList), lawyers: dedupe((lawyers || []).map((c) => ({ discordId: c.discordId, name: `${c.callsign} \u00b7 ${c.name} (Lawyer)` }))) });
+    res.json({
+      judges: dedupe(judgeList),
+      lawyers: dedupe((lawyers || []).map((c) => ({ discordId: c.discordId, name: `${c.callsign} · ${c.name} (Lawyer)` }))),
+      prosecutors: dedupe((prosecutors || []).map((c) => ({ discordId: c.discordId, name: `${c.callsign} · ${c.name} (Prosecutor)` }))),
+    });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/court/characters', requireMember(), async (req, res) => {
@@ -13415,6 +13420,16 @@ app.patch('/api/cad/cases/:id/assign', requireMember(), async (req, res) => {
         if (!ch && heads[c.division] !== jid) return res.status(400).json({ error: 'That user is not a judge for this division.' });
         set.judgeId = jid; set.judgeName = ch ? `${ch.callsign} \u00b7 ${ch.name} (Judge)` : `${await cadResolveName(jid).catch(() => null) || jid} (Division head)`;
         notes.push(['judge', jid]);
+      }
+    }
+    if (req.body && 'prosecutorId' in req.body) {
+      const pid = String(req.body.prosecutorId || '').trim();
+      if (!pid) { set.prosecutorId = null; set.prosecutorName = null; }
+      else {
+        const ch = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: pid, division: 'civ', job: { $in: ['district_attorney', 'das_office'] } }).lean().catch(() => null);
+        if (!ch) return res.status(400).json({ error: 'That user does not hold a prosecutor job.' });
+        set.prosecutorId = pid; set.prosecutorName = `${ch.callsign} \u00b7 ${ch.name} (Prosecutor)`;
+        notes.push(['prosecutor', pid]);
       }
     }
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: set }, { new: true }).lean().catch(() => null);
