@@ -12905,6 +12905,7 @@ app.patch('/api/cad/warrants/:id/verdict', requireMember(), async (req, res) => 
       await sendDM(w.issuedById, { components: [C.container(C.text(`### Verdict logged\nWarrant for **${w.subjectName}** decided: **${outcome.replace('_', ' ')}**${sentenceMinutes > 0 ? ` · ${sentenceMinutes} min jail` : ''}.`))] }).catch(() => null);
     }
     try { broadcast('court', { verdictCaseId: linkedCase ? String(linkedCase._id) : null, verdict: updated.verdict }); } catch {}
+    try { await sendChannelMessage('1586510313539510462', { components: [C.container(C.text(`### Verdict logged\n**${w.subjectName}** — ${outcome.replace('_',' ')}${sentenceMinutes > 0 ? ` · ${sentenceMinutes}m jail` : ''}${req.body?.fineAmount ? ` · $${req.body.fineAmount} fine` : ''}. By ${byName}.`))] }); } catch {}
     await writeAudit(req.userId, 'cad.warrant_verdict', 'cad_warrant', String(w._id), { subjectName: w.subjectName, division: w.division, outcome, sentenceMinutes });
     res.json({ success: true, warrant: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -13283,6 +13284,8 @@ app.patch('/api/cad/expungements/:id', requireMember(), async (req, res) => {
       if (names.length) {
         removed.warrants = (await CadWarrant.deleteMany({ guildId: GUILD_ID, subjectName: { $in: names } }).catch(() => null))?.deletedCount || 0;
         removed.sentences = (await CadSentence.deleteMany({ guildId: GUILD_ID, subjectName: { $in: names } }).catch(() => null))?.deletedCount || 0;
+        const nameStrs = [doc.characterName, doc.robloxUsername].filter(Boolean);
+        removed.courtCases = (await CourtCase.deleteMany({ guildId: GUILD_ID, defendantName: { $in: nameStrs } }).catch(() => null))?.deletedCount || 0;
       }
     }
     await writeAudit(req.userId, 'cad.expunge', 'expungement_request', String(doc._id), { status, characterName: doc.characterName, ...removed }).catch(() => null);
@@ -13372,6 +13375,19 @@ app.get('/api/cad/cases/:id', requireMember(), async (req, res) => {
     if (!c) return res.status(404).json({ error: 'Case not found.' });
     if (!courtPartyOrStaff(req, c) && !(await cadCanSeeCases(req, c.division).catch(() => false))) return res.status(404).json({ error: 'Case not found.' });
     res.json({ case: c });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/api/cad/court/calendar/sync', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.body?.division || req.query?.division || 'le');
+    const cases = await CourtCase.find({ guildId: GUILD_ID, division, hearingAt: { $gte: new Date() }, status: { $in: ['scheduled', 'in_hearing'] } }).sort({ hearingAt: 1 }).limit(25).lean().catch(() => []);
+    const lines = ['### Upcoming court hearings', ''];
+    if (!cases.length) lines.push('No hearings scheduled.');
+    for (const c of cases) {
+      lines.push(`- **${c.caseNumber || 'Case'}** · ${c.defendantName} · ${new Date(c.hearingAt).toLocaleString()} · Judge: ${c.judgeName || 'TBD'}`);
+    }
+    await sendChannelMessage('1586510313539510462', { components: [C.container(C.text(lines.join('\n')))] });
+    res.json({ success: true, count: cases.length });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/cad/court/judge-stats', requireMember(), async (req, res) => {
