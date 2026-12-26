@@ -2494,6 +2494,7 @@ app.post('/api/admin/wipe-everything', rateLimit('wipe-everything', 60000, 3), r
       ['CAD businesses', CadBusiness],
       ['CAD warrants', CadWarrant],
       ['CAD court cases', CourtCase],
+      ['CAD court sessions', mongoose.models.CourtSession || mongoose.model('CourtSession', new mongoose.Schema({}, { strict: false }))],
       ['Court sentences', CadSentence],
       ['CAD arrests', CadArrest],
       ['CAD BOLOs', CadBolo],
@@ -8691,7 +8692,14 @@ app.post("/api/cad/admin/reset", requireRole(['administration', 'ownership']), a
     if (scope === 'all' || scope === 'sentences') { const r = await CadSentence.deleteMany({ guildId: GUILD_ID }); results.sentences = r.deletedCount; }
     if (scope === 'all' || scope === 'bolos') { const r = await CadBolo.deleteMany({ guildId: GUILD_ID }); results.bolos = r.deletedCount; }
     if (scope === 'all' || scope === 'calls') { const r = await CadCall.deleteMany({ guildId: GUILD_ID }); results.calls = r.deletedCount; }
-    if (scope === 'all' || scope === 'court') { const r = await CourtCase.deleteMany({ guildId: GUILD_ID }).catch(() => ({ deletedCount: 0 })); results.court = r.deletedCount; }
+    if (scope === 'all' || scope === 'court') {
+      const [cases, sessions] = await Promise.all([
+        CourtCase.deleteMany({ guildId: GUILD_ID }).catch(() => ({ deletedCount: 0 })),
+        CourtSession.deleteMany({ guildId: GUILD_ID }).catch(() => ({ deletedCount: 0 })),
+      ]);
+      results.court = cases.deletedCount;
+      results.courtSessions = sessions.deletedCount;
+    }
     await writeAudit(req.userId, 'cad.admin.reset', 'cad', 'reset', { scope, results }).catch(() => null);
     res.json({ success: true, scope, results });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -13304,6 +13312,16 @@ app.patch('/api/cad/jail/:id/release', requireMember(), async (req, res) => {
 
 // ─── Court cases (arrest -> case file -> hearing -> verdict) ───
 const CourtCase = mongoose.model('CourtCase', new mongoose.Schema({}, { strict: false }));
+const CourtSession = mongoose.model('CourtSession', new mongoose.Schema({
+  guildId: { type: String, required: true },
+  division: { type: String, required: true },
+  active: { type: Boolean, default: false },
+  startedAt: { type: Date, default: null },
+  startedBy: { type: String, default: null },
+  endedAt: { type: Date, default: null },
+  endedBy: { type: String, default: null },
+}, { timestamps: true }));
+CourtSession.schema.index({ guildId: 1, division: 1 }, { unique: true });
 function courtCaseNumber(id) { return `C-${String(id).slice(-6).toUpperCase()}`; }
 async function cadCanSeeCases(req, division) {
   if (await cadIsJudge(req, division).catch(() => false)) return true;
@@ -13420,16 +13438,42 @@ app.get('/api/cad/court/people', requireMember(), async (req, res) => {
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+app.get('/api/cad/court/session', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.query.division || 'le');
+    if (!['le', 'fd', 'dot'].includes(division)) return res.status(400).json({ error: 'Pick a court division (LE, FD or DOT).' });
+    const session = await CourtSession.findOne({ guildId: GUILD_ID, division }).lean().catch(() => null);
+    res.json({ active: !!session?.active, session: session || null });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.patch('/api/cad/court/session', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.body?.division || 'le');
+    if (!['le', 'fd', 'dot'].includes(division)) return res.status(400).json({ error: 'Pick a court division (LE, FD or DOT).' });
+    if (typeof req.body?.active !== 'boolean') return res.status(400).json({ error: 'Session active must be true or false.' });
+    const active = req.body.active;
+    const now = new Date();
+    const session = await CourtSession.findOneAndUpdate(
+      { guildId: GUILD_ID, division },
+      { $set: active
+        ? { active: true, startedAt: now, startedBy: req.userId, endedAt: null, endedBy: null }
+        : { active: false, endedAt: now, endedBy: req.userId } },
+      { new: true, upsert: true, setDefaultsOnInsert: true },
+    ).lean();
+    try { broadcast('court', { sessionDivision: division, sessionActive: active }); } catch {}
+    res.json({ success: true, active, session });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/api/cad/court/characters', requireMember(), async (req, res) => {
   try {
-    const chars = await CadCharacter.find({ guildId: GUILD_ID }).select('discordId name callsign division job').sort({ name: 1 }).lean().catch(() => []);
+    const chars = await CadCharacter.find({ guildId: GUILD_ID }).select('discordId name callsign robloxUsername division job').sort({ name: 1 }).lean().catch(() => []);
     const seen = new Set();
     const list = [];
     for (const c of (chars || [])) {
       const key = c.discordId + "::" + c.name;
       if (seen.has(key)) continue;
       seen.add(key);
-      list.push({ discordId: c.discordId, name: c.name, callsign: c.callsign, division: c.division, job: c.job, label: [c.callsign, c.name].filter(Boolean).join(" · ") || c.name || "" });
+      list.push({ discordId: c.discordId, name: c.name, callsign: c.callsign, robloxUsername: c.robloxUsername || "", division: c.division, job: c.job, label: [c.callsign, c.name].filter(Boolean).join(" · ") || c.name || "" });
     }
     res.json({ characters: list });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -13488,6 +13532,7 @@ app.patch('/api/cad/cases/:id/hearing', requireMember(), async (req, res) => {
     const raw = req.body?.hearingAt;
     const hearingAt = raw ? new Date(raw) : null;
     if (raw && isNaN(hearingAt)) return res.status(400).json({ error: 'Invalid hearing date.' });
+    if (hearingAt && hearingAt <= new Date()) return res.status(400).json({ error: 'A hearing must be scheduled for a future date and time.' });
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { hearingAt, status: hearingAt ? 'scheduled' : 'filed', updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
     if (hearingAt && updated.defendantDiscordId) {
@@ -13504,6 +13549,8 @@ app.patch('/api/cad/cases/:id/hearing/start', requireMember(), async (req, res) 
     if (c.status === 'decided') return res.status(409).json({ error: 'This case already has a verdict.' });
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { status: 'in_hearing', inSession: true, hearingStartedAt: new Date(), hearingJudgeId: req.userId, updatedAt: new Date() }, $push: { events: { type: 'hearing_started', at: new Date(), by: req.userId } } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
+    await CourtSession.findOneAndUpdate({ guildId: GUILD_ID, division: c.division }, { $set: { active: true, startedAt: new Date(), startedBy: req.userId, endedAt: null, endedBy: null } }, { upsert: true, new: true, setDefaultsOnInsert: true }).catch(() => null);
+    try { broadcast('court', { sessionDivision: c.division, sessionActive: true, caseId: String(c._id) }); } catch {}
     await writeAudit(req.userId, 'cad.case_hearing_start', 'cad_case', String(c._id), {});
     res.json({ success: true, case: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -13730,6 +13777,7 @@ app.patch('/api/cad/civil-cases/:id/hearing', requireMember(), async (req, res) 
     const raw = req.body?.hearingAt;
     const hearingAt = raw ? new Date(raw) : null;
     if (raw && isNaN(hearingAt)) return res.status(400).json({ error: 'Invalid hearing date.' });
+    if (hearingAt && hearingAt <= new Date()) return res.status(400).json({ error: 'A hearing must be scheduled for a future date and time.' });
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { hearingAt, status: hearingAt ? 'scheduled' : 'filed', updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
     if (hearingAt && updated.defendantDiscordId) {
