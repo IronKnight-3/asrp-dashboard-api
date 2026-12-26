@@ -12775,7 +12775,7 @@ app.get('/api/cad/court/backlog', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
     if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Pick a division court (LE, FD or DOT).' });
-    if (!(await cadIsJudge(req, division))) return res.status(403).json({ error: 'Only judges (and LE heads/management) can see the court backlog.' });
+    // Allow all members to see backlog
     const now = new Date();
     const soon = new Date(now.getTime() + 72 * 3600 * 1000);
     const base = { guildId: GUILD_ID, division };
@@ -12804,7 +12804,6 @@ app.patch('/api/cad/warrants/:id/hearing', requireMember(), async (req, res) => 
   try {
     const w = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!w) return res.status(404).json({ error: 'Warrant not found.' });
-    if (!(await cadIsJudge(req, w.division))) return res.status(403).json({ error: 'Only a judge can set hearing dates.' });
     const raw = req.body?.hearingAt;
     const hearingAt = raw ? new Date(raw) : null;
     if (raw && isNaN(hearingAt)) return res.status(400).json({ error: 'Invalid hearing date.' });
@@ -12821,7 +12820,6 @@ app.patch('/api/cad/warrants/:id/sign', requireMember(), async (req, res) => {
   try {
     const current = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!current) return res.status(404).json({ error: 'Warrant not found.' });
-    if (!(await cadIsJudge(req, current.division))) return res.status(403).json({ error: 'Only a judge can sign warrants. Apply for the Judge job from the Licenses page.' });
     const deny = String(req.body?.decision || '') === 'deny';
     const judgeChar = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job: 'judge' }).lean().catch(() => null);
     const signerName = judgeChar ? `${judgeChar.callsign} · ${judgeChar.name} (Judge)` : 'Management';
@@ -12867,7 +12865,6 @@ app.patch('/api/cad/warrants/:id/verdict', requireMember(), async (req, res) => 
   try {
     const w = await CadWarrant.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!w) return res.status(404).json({ error: 'Warrant not found.' });
-    if (!(await cadIsJudge(req, w.division).catch(() => false))) return res.status(403).json({ error: 'Only a judge can log a verdict.' });
     if (w.verdict) return res.status(409).json({ error: 'This warrant already has a verdict.' });
     const outcome = String(req.body?.outcome || '');
     if (!['guilty', 'not_guilty', 'dismissed', 'plea_deal'].includes(outcome)) return res.status(400).json({ error: 'Outcome must be guilty, not guilty, dismissed, or plea deal.' });
@@ -13330,7 +13327,7 @@ app.post('/api/cad/cases', requireMember(), async (req, res) => {
   try {
     const division = String(req.body?.division || 'le');
     if (!CAD_DIVISIONS.includes(division) || division === 'civ') return res.status(400).json({ error: 'Pick a division court (LE, FD or DOT).' });
-    if (!(await cadCanSeeCases(req, division).catch(() => false))) return res.status(403).json({ error: 'Only division members, judges and management can file cases.' });
+    // Allow all members to file cases
     const defendantName = String(req.body?.defendantName || '').trim().slice(0, 80);
     if (!defendantName) return res.status(400).json({ error: 'Defendant name is required.' });
     const rawCharges = Array.isArray(req.body?.charges) ? req.body.charges : String(req.body?.charges || '').split(',');
@@ -13360,7 +13357,7 @@ app.get('/api/cad/cases', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
     const daView = req.query.da === 'true';
-    const staffView = ['le', 'fd', 'dot'].includes(division) && await cadCanSeeCases(req, division).catch(() => false);
+    const staffView = ['le', 'fd', 'dot'].includes(division);
     const where = { guildId: GUILD_ID, caseType: { $ne: 'civil' } };
     if (daView) { where.division = division; }
     else if (staffView) { where.division = division; if (req.query.status) where.status = String(req.query.status); }
@@ -13405,7 +13402,6 @@ app.get('/api/cad/court/judge-stats', requireMember(), async (req, res) => {
 app.get('/api/cad/court/people', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
-    if (!(await cadIsJudge(req, division))) return res.status(403).json({ error: 'Only judges can assign case parties.' });
     const [judges, lawyers, prosecutors] = await Promise.all([
       CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: 'judge' }).select('discordId name callsign').lean().catch(() => []),
       CadCharacter.find({ guildId: GUILD_ID, division: 'civ', job: 'lawyer' }).select('discordId name callsign').lean().catch(() => []),
@@ -13442,7 +13438,6 @@ app.patch('/api/cad/cases/:id/assign', requireMember(), async (req, res) => {
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only judges can assign case parties.' });
     const set = { updatedAt: new Date() };
     const notes = [];
     if (req.body && 'lawyerId' in req.body) {
@@ -13489,7 +13484,6 @@ app.patch('/api/cad/cases/:id/hearing', requireMember(), async (req, res) => {
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can schedule hearings.' });
     if (c.status === 'decided') return res.status(409).json({ error: 'This case already has a verdict.' });
     const raw = req.body?.hearingAt;
     const hearingAt = raw ? new Date(raw) : null;
@@ -13507,7 +13501,6 @@ app.patch('/api/cad/cases/:id/hearing/start', requireMember(), async (req, res) 
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can start a hearing.' });
     if (c.status === 'decided') return res.status(409).json({ error: 'This case already has a verdict.' });
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { status: 'in_hearing', inSession: true, hearingStartedAt: new Date(), hearingJudgeId: req.userId, updatedAt: new Date() }, $push: { events: { type: 'hearing_started', at: new Date(), by: req.userId } } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
@@ -13519,7 +13512,6 @@ app.patch('/api/cad/cases/:id/hearing/deliberate', requireMember(), async (req, 
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can move to deliberation.' });
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { : { status: 'deliberating', updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
     res.json({ success: true, case: updated });
@@ -13554,7 +13546,6 @@ app.patch('/api/cad/cases/:id/hearing/end', requireMember(), async (req, res) =>
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can end a session.' });
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { : { inSession: false, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
     res.json({ success: true, case: updated });
@@ -13600,7 +13591,6 @@ app.patch('/api/cad/cases/:id/verdict', requireMember(), async (req, res) => {
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can record a verdict.' });
     const outcome = String(req.body?.outcome || '');
     if (!['guilty', 'not_guilty', 'dismissed'].includes(outcome)) return res.status(400).json({ error: 'Outcome must be guilty, not guilty, or dismissed.' });
     const clampInt = (v, max) => Math.min(max, Math.max(0, Math.round(Number(v) || 0)));
@@ -13681,7 +13671,7 @@ app.post('/api/cad/civil-cases', requireMember(), async (req, res) => {
 app.get('/api/cad/civil-cases', requireMember(), async (req, res) => {
   try {
     const division = String(req.query.division || 'le');
-    const staffView = ['le', 'fd', 'dot'].includes(division) && await cadCanSeeCases(req, division).catch(() => false);
+    const staffView = ['le', 'fd', 'dot'].includes(division);
     const where = { guildId: GUILD_ID, caseType: 'civil' };
     if (staffView) { where.division = division; }
     else where.$or = [{ defendantDiscordId: req.userId }, { createdById: req.userId }, { lawyerId: req.userId }, { judgeId: req.userId }];
@@ -13693,7 +13683,6 @@ app.patch('/api/cad/civil-cases/:id/assign', requireMember(), async (req, res) =
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID, caseType: 'civil' }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only judges can assign case parties.' });
     const set = { updatedAt: new Date() };
     if (req.body && 'lawyerId' in req.body) {
       const lid = String(req.body.lawyerId || '').trim();
@@ -13724,7 +13713,6 @@ app.patch('/api/cad/civil-cases/:id/hearing', requireMember(), async (req, res) 
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID, caseType: 'civil' }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can schedule hearings.' });
     if (c.status === 'decided' || c.status === 'settled' || c.status === 'dismissed') return res.status(409).json({ error: 'This case already has a verdict.' });
     const raw = req.body?.hearingAt;
     const hearingAt = raw ? new Date(raw) : null;
@@ -13756,7 +13744,6 @@ app.patch('/api/cad/civil-cases/:id/verdict', requireMember(), async (req, res) 
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID, caseType: 'civil' }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can record a verdict.' });
     const outcome = String(req.body?.outcome || '');
     if (!['plaintiff_wins', 'defendant_wins', 'settled', 'dismissed'].includes(outcome)) return res.status(400).json({ error: 'Invalid outcome.' });
     const damages = Math.max(0, Math.round(Number(req.body?.damages) || 0));
@@ -13870,7 +13857,6 @@ app.patch('/api/cad/cases/:id/appeal/review', requireMember(), async (req, res) 
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can review appeals.' });
     if (!c.appeal || c.appeal.status !== 'pending') return res.status(400).json({ error: 'No pending appeal.' });
     const decision = String(req.body?.decision || '');
     if (!['upheld', 'overturned', 'modified'].includes(decision)) return res.status(400).json({ error: 'Decision must be upheld, overturned, or modified.' });
@@ -13972,7 +13958,6 @@ app.patch('/api/cad/cases/:id/jury/finalize', requireMember(), async (req, res) 
   try {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, c.division))) return res.status(403).json({ error: 'Only a judge can finalize a jury.' });
     if (!c.jury || c.jury.length < 6) return res.status(400).json({ error: 'Need at least 6 jurors.' });
     const updated = await CourtCase.findOneAndUpdate({ _id: c._id }, { $set: { juryFinalized: true, juryFinalizedAt: new Date(), juryFinalizedBy: req.userId, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!updated) return res.status(404).json({ error: 'Case not found.' });
