@@ -4,7 +4,7 @@ const cors = require('cors');
 const crypto = require('crypto');
 const { requireRole, requireMember, getIsMember, getUserRole, getRoleFromMember, WebDeveloper, isWebDeveloper, invalidateWebDeveloperCache, getDeveloperPermissions, getWebDeveloper, DeveloperRank } = require('./middleware/auth');
 const registerInvestigationRoutes = require('./routes/investigations');
-const { attachRealtime, mintTicket } = require('./realtime');
+const { attachRealtime, mintTicket, broadcast } = require('./realtime');
 const { lookupRobloxUsername, searchRobloxUsers } = require('./lib/roblox');
 const jwt = require('jsonwebtoken');
 const { sendChannelMessage, editChannelMessage, sendDM, addRole, removeRole, fetchChannelMessages, getLastDiscordError } = require('./utils/discord');
@@ -11932,7 +11932,7 @@ app.get('/api/public/player/:id', async (req, res) => {
       businesses: (businesses || []).map((b) => ({ name: b.businessName, type: b.type, location: b.location || null })),
       sentences: (sentences || []).map((s) => ({ subjectName: s.subjectName, charge: s.charge, durationMin: s.durationMin, status: s.status, at: s.createdAt })),
       activeWarrants: warrantCount || 0,
-      courtCases: (courtCases || []).map((c) => ({ caseNumber: c.caseNumber || null, charges: c.charges || [], status: c.status, hearingAt: c.hearingAt || null, outcome: c.verdict?.outcome || null, sentenceMinutes: c.verdict?.sentenceMinutes || 0, fineAmount: c.verdict?.fineAmount || 0, at: c.createdAt })),
+      courtCases: (courtCases || []).map((c) => ({ caseNumber: c.caseNumber || null, charges: c.charges || [], status: c.status, hearingAt: c.hearingAt || null, outcome: c.verdict?.outcome || null, sentenceMinutes: c.verdict?.sentenceMinutes || 0, fineAmount: c.verdict?.fineAmount || 0, appeal: c.appeal ? { reason: c.appeal.reason, status: c.appeal.status, decision: c.appeal.decision || null } : null, at: c.createdAt })),
       warrantVerdicts: (warrantVerdicts || []).map((w) => ({ outcome: w.verdict?.outcome || null, sentenceMinutes: w.verdict?.sentenceMinutes || 0, at: w.verdict?.at || w.createdAt })),
       licensePoints: Math.max(0, ...characters.map((c) => Number(c.licensePointsDemerit) || 0)),
     });
@@ -12904,6 +12904,7 @@ app.patch('/api/cad/warrants/:id/verdict', requireMember(), async (req, res) => 
     if (w.issuedById) {
       await sendDM(w.issuedById, { components: [C.container(C.text(`### Verdict logged\nWarrant for **${w.subjectName}** decided: **${outcome.replace('_', ' ')}**${sentenceMinutes > 0 ? ` · ${sentenceMinutes} min jail` : ''}.`))] }).catch(() => null);
     }
+    try { broadcast('court', { verdictCaseId: linkedCase ? String(linkedCase._id) : null, verdict: updated.verdict }); } catch {}
     await writeAudit(req.userId, 'cad.warrant_verdict', 'cad_warrant', String(w._id), { subjectName: w.subjectName, division: w.division, outcome, sentenceMinutes });
     res.json({ success: true, warrant: updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -13340,6 +13341,7 @@ app.post('/api/cad/cases', requireMember(), async (req, res) => {
       defendantDiscordId: resolved.discordId || (String(req.body?.defendantDiscordId || '').trim() || null),
       mugshotUrl, charges, reason: String(req.body?.reason || '').trim().slice(0, 1000),
       warrantId: String(req.body?.warrantId || '').trim() || null,
+      jointDivisions: Array.isArray(req.body?.jointDivisions) ? req.body.jointDivisions.filter((d) => ['le','fd','dot'].includes(d)) : [],
       createdById: req.userId, createdByName: req.cadChar ? `${req.cadChar.callsign} \u00b7 ${req.cadChar.name}` : (await cadResolveName(req.userId).catch(() => null) || req.userId),
       judgeId: null, judgeName: null, lawyerId: null, lawyerName: null,
       status: 'filed', hearingAt: null, evidence: [], verdict: null, events: [{ type: 'filed', at: new Date(), by: req.userId }],
