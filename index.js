@@ -12950,17 +12950,19 @@ app.post('/api/jobs', requireMember(), async (req, res) => {
   try {
     const job = String(req.body?.job || '');
     if (!JOB_TYPES.includes(job)) return res.status(400).json({ error: 'Unknown job.' });
-    const pending = await JobApplication.findOne({ guildId: GUILD_ID, discordId: req.userId, job, status: 'pending' }).catch(() => null);
-    if (pending) return res.status(400).json({ error: 'You already have a pending application for this job.' });
-    const held = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: 'civ', job }).catch(() => null);
-    if (held) return res.status(400).json({ error: `One of your characters already works as ${job.replace(/_/g, ' ')}.` });
-    const doc = await JobApplication.create({ guildId: GUILD_ID, discordId: req.userId, robloxName: String(req.body?.robloxName || '').trim().slice(0, 60), characterName: String(req.body?.characterName || '').trim().slice(0, 80), job, reason: String(req.body?.reason || '').trim().slice(0, 1000), status: 'pending', createdAt: new Date(), updatedAt: new Date() });
+    const characterId = String(req.body?.characterId || '');
+    const character = characterId ? await CadCharacter.findOne({ _id: characterId, guildId: GUILD_ID, discordId: req.userId, division: 'civ' }).lean().catch(() => null) : null;
+    if (!character) return res.status(400).json({ error: 'Choose one of your civilian CAD characters first.' });
+    if (character.job && character.job !== job) return res.status(400).json({ error: `${character.name} already has the ${character.job.replace(/_/g, ' ')} job. Resign from that job before applying for another.` });
+    const pending = await JobApplication.findOne({ guildId: GUILD_ID, discordId: req.userId, characterId, status: 'pending' }).catch(() => null);
+    if (pending) return res.status(400).json({ error: 'This character already has a pending job application.' });
+    const doc = await JobApplication.create({ guildId: GUILD_ID, discordId: req.userId, characterId: String(character._id), robloxName: String(req.body?.robloxName || character.robloxUsername || '').trim().slice(0, 60), characterName: character.name, job, reason: String(req.body?.reason || '').trim().slice(0, 1000), status: 'pending', createdAt: new Date(), updatedAt: new Date() });
     res.status(201).json({ success: true, application: doc.toObject() });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/api/jobs/mine', requireMember(), async (req, res) => {
   const rows = await JobApplication.find({ guildId: GUILD_ID, discordId: req.userId }).sort({ createdAt: -1 }).lean().catch(() => []);
-  const held = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId, division: 'civ' }).select('callsign name job').lean().catch(() => []);
+  const held = await CadCharacter.find({ guildId: GUILD_ID, discordId: req.userId, division: 'civ' }).select('callsign name job division').lean().catch(() => []);
   res.json({ applications: rows, characters: held });
 });
 app.get('/api/jobs', requireRole(STAFF_ROLES), async (req, res) => {
@@ -12972,14 +12974,29 @@ app.patch('/api/jobs/:id', requireRole(STAFF_ROLES), async (req, res) => {
   try {
     const decision = String(req.body?.status || '');
     if (!['approved', 'denied'].includes(decision)) return res.status(400).json({ error: 'Decision must be approved or denied.' });
+    let targetCharacter = null;
+    if (decision === 'approved') {
+      const pendingApp = await JobApplication.findOne({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }).lean().catch(() => null);
+      if (!pendingApp) return res.status(404).json({ error: 'Application not found or already decided.' });
+      if (pendingApp.characterId) {
+        targetCharacter = await CadCharacter.findOne({ _id: pendingApp.characterId, guildId: GUILD_ID, discordId: pendingApp.discordId, division: 'civ' }).lean().catch(() => null);
+        if (!targetCharacter) return res.status(409).json({ error: 'The selected civilian character no longer exists. Ask the applicant to submit a new application.' });
+        if (targetCharacter.job && targetCharacter.job !== pendingApp.job) return res.status(409).json({ error: `This character now holds ${targetCharacter.job.replace(/_/g, ' ')}. The application remains pending.` });
+      }
+    }
     const claimed = await JobApplication.findOneAndUpdate({ _id: req.params.id, guildId: GUILD_ID, status: 'pending' }, { $set: { status: decision, decidedById: req.userId, decidedAt: new Date(), denyReason: decision === 'denied' ? String(req.body?.reason || '').trim().slice(0, 500) : null, updatedAt: new Date() } }, { new: true }).lean().catch(() => null);
     if (!claimed) return res.status(404).json({ error: 'Application not found or already decided.' });
     if (decision === 'approved') {
-      await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId, division: 'civ', isMirror: { $ne: true } }, { $set: { job: claimed.job } }).catch(() => null);
+      if (claimed.characterId) {
+        await CadCharacter.updateOne({ _id: claimed.characterId, guildId: GUILD_ID, discordId: claimed.discordId, division: 'civ' }, { $set: { job: claimed.job } });
+      } else {
+        // Legacy applications predate character targeting.
+        await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: claimed.discordId, division: 'civ', isMirror: { $ne: true } }, { $set: { job: claimed.job } }).catch(() => null);
+      }
     }
     const label = claimed.job.replace(/_/g, ' ');
     const text = decision === 'approved'
-      ? `### Job application approved\nYou are now a **${label}** - it shows on your civilian CAD character(s). Log your character back in to pick it up.${claimed.job === 'judge' ? '\n\nAs a judge you can sign or deny warrant requests from LEO in the civilian CAD.' : ''}`
+      ? `### Job application approved\nYou are now a **${label}**${claimed.characterName ? ` on **${claimed.characterName}**` : ''} - log that character back in to pick it up.${claimed.job === 'judge' ? '\n\nAs a judge you can sign or deny warrant requests from LEO in the civilian CAD.' : ''}`
       : `### Job application DENIED\nYour **${label}** application was denied.${claimed.denyReason ? `\n\n**Reason**\n> ${claimed.denyReason}` : ''}`;
     await sendDM(claimed.discordId, { components: [C.container(C.text(text))] }).catch(() => null);
     await writeAudit(req.userId, `job.${decision}`, 'job_application', String(claimed._id), { job: claimed.job });
@@ -12990,9 +13007,11 @@ app.post("/api/jobs/quit", requireMember(), async (req, res) => {
   try {
     const job = String(req.body?.job || "");
     if (!JOB_TYPES.includes(job)) return res.status(400).json({ error: "Unknown job." });
-    const held = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: "civ", job }).lean().catch(() => null);
+    const characterId = String(req.body?.characterId || '');
+    const held = await CadCharacter.findOne({ guildId: GUILD_ID, discordId: req.userId, division: "civ", job, ...(characterId ? { _id: characterId } : {}) }).lean().catch(() => null);
     if (!held) return res.status(400).json({ error: "You do not currently hold that job." });
-    await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: req.userId, division: "civ", job }, { $set: { job: null } }).catch(() => null);
+    if (characterId) await CadCharacter.updateOne({ _id: characterId, guildId: GUILD_ID, discordId: req.userId, division: "civ", job }, { $set: { job: null } });
+    else await CadCharacter.updateMany({ guildId: GUILD_ID, discordId: req.userId, division: "civ", job }, { $set: { job: null } }).catch(() => null);
     await writeAudit(req.userId, "job.quit", "cad_character", String(held._id), { job }).catch(() => null);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: err.message }); }
