@@ -11867,6 +11867,61 @@ app.get('/api/admin/export', requireRole(['ownership']), async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// ─── Administration: live dependency and failed ER:LC job status ───
+app.get('/api/admin/system-health', requireRole(['administration', 'ownership']), async (req, res) => {
+  const now = new Date();
+  const database = mongoose.connection.readyState === 1;
+  const checks = {
+    api: { status: 'up', checkedAt: now.toISOString(), uptimeSec: Math.round(process.uptime()) },
+    database: { status: database ? 'up' : 'down', checkedAt: now.toISOString() },
+    erlc: { status: 'unknown', checkedAt: now.toISOString(), players: null, queue: null, serverName: null, detail: null },
+    bot: { status: 'unknown', checkedAt: now.toISOString(), heartbeatAt: null },
+  };
+  const jobs = [];
+  if (database) {
+    const [botResult, jobsResult] = await Promise.allSettled([
+      BotControl.findOne({ guildId: GUILD_ID }).select('botHeartbeatAt').lean(),
+      ErlcCommandQueue.find({ guildId: GUILD_ID, status: 'failed' })
+        .sort({ completedAt: -1, createdAt: -1 }).limit(10)
+        .select('command source resultMessage createdAt completedAt').lean(),
+    ]);
+    if (botResult.status === 'fulfilled') {
+      const hb = botResult.value?.botHeartbeatAt ? new Date(botResult.value.botHeartbeatAt) : null;
+      checks.bot.heartbeatAt = hb?.toISOString() || null;
+      checks.bot.status = hb && Date.now() - hb.getTime() < 180000 ? 'up' : 'down';
+    } else checks.bot.status = 'unknown';
+    if (jobsResult.status === 'fulfilled') {
+      jobs.push(...(jobsResult.value || []).map((job) => ({
+        id: String(job._id), name: String(job.command || 'ER:LC command').slice(0, 120),
+        source: String(job.source || 'background'), message: String(job.resultMessage || 'Job failed.').slice(0, 240),
+        failedAt: job.completedAt || job.createdAt || null,
+      })));
+    }
+  }
+  try {
+    const serverKey = await resolveErlcApiKey();
+    if (!serverKey) throw new Error('ER:LC API key is not configured.');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const response = await fetch('https://api.erlc.gg/v2/server?Players=true&Queue=true', { headers: { 'server-key': serverKey }, signal: controller.signal });
+      if (!response.ok) throw new Error(`ER:LC returned HTTP ${response.status}.`);
+      const body = await response.json().catch(() => ({}));
+      checks.erlc = {
+        status: 'up', checkedAt: new Date().toISOString(),
+        serverName: body.Name || body.ServerName || null,
+        players: Array.isArray(body.Players) ? body.Players.length : (body.PlayerCount ?? body.playerCount ?? null),
+        queue: body.QueueCount ?? body.queueCount ?? (Array.isArray(body.Queue) ? body.Queue.length : null),
+        detail: null,
+      };
+    } finally { clearTimeout(timer); }
+  } catch (error) {
+    checks.erlc.status = 'down';
+    checks.erlc.detail = error?.name === 'AbortError' ? 'ER:LC check timed out after 6 seconds.' : String(error?.message || 'ER:LC check failed.').slice(0, 180);
+  }
+  return res.json({ checkedAt: now.toISOString(), checks, failedJobs: jobs });
+});
+
 // ─── Public status widget data (ER:LC players + API health) ───
 let _statusCache = { at: 0, data: null };
 // Bot uptime accounting: every minute, record whether the bot heartbeat
