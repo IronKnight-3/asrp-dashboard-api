@@ -13536,7 +13536,7 @@ app.get('/api/cad/cases/:id/history', requireMember(), async (req, res) => {
   try {
     const current = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).select('division defendantDiscordId defendantName defendantRobloxId').lean().catch(() => null);
     if (!current) return res.status(404).json({ error: 'Case not found.' });
-    if (!(await cadIsJudge(req, current.division).catch(() => false))) return res.status(403).json({ error: 'Only judges can review prior court history.' });
+    if (!(await cadCanPreside(req, current).catch(() => false))) return res.status(403).json({ error: 'Only the assigned judge, division head, or court management can review prior court history.' });
     const identity = [];
     if (current.defendantDiscordId) identity.push({ defendantDiscordId: String(current.defendantDiscordId) });
     if (current.defendantRobloxId) identity.push({ defendantRobloxId: new RegExp(`^${escapeRegExp(String(current.defendantRobloxId))}$`, 'i') });
@@ -13828,6 +13828,7 @@ app.patch('/api/cad/cases/:id/verdict', requireMember(), async (req, res) => {
     const c = await CourtCase.findOne({ _id: req.params.id, guildId: GUILD_ID }).lean().catch(() => null);
     if (!c) return res.status(404).json({ error: 'Case not found.' });
     if (!(await cadCanPreside(req, c))) return res.status(403).json({ error: 'Only the assigned judge can enter a verdict.' });
+    if (!c.inSession || !['in_hearing', 'deliberating'].includes(c.status)) return res.status(409).json({ error: 'A verdict can only be recorded during an active hearing.' });
     const outcome = String(req.body?.outcome || '');
     if (!['guilty', 'not_guilty', 'dismissed'].includes(outcome)) return res.status(400).json({ error: 'Outcome must be guilty, not guilty, or dismissed.' });
     const clampInt = (v, max) => Math.min(max, Math.max(0, Math.round(Number(v) || 0)));
