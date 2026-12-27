@@ -5387,6 +5387,42 @@ app.post('/api/cad/character/login', requireMember(), async (req, res) => {
 function cadIsCivActor(ch) {
   return !!ch && (ch.division === 'civ' || ch.available !== true);
 }
+app.post('/api/cad/dispatch/calls', requireMember(), async (req, res) => {
+  try {
+    const division = String(req.body?.division || 'le');
+    if (!['le', 'fd', 'dot'].includes(division)) return res.status(400).json({ error: 'Choose a Law Enforcement, Fire / EMS, or DOT board.' });
+    const heads = await cadHeadsMap().catch(() => ({}));
+    const allowed = await cadIsMgmt(req).catch(() => false) || heads[division] === req.userId || await cadIsDispatcherOf(req, division).catch(() => false);
+    if (!allowed) return res.status(403).json({ error: 'Assigned dispatchers, division heads, and management can create dispatch calls.' });
+    if (cadServerDownConfirmed()) return res.status(503).json({ error: 'ER:LC server is offline - CAD is paused until it is back.' });
+    const typeName = String(req.body?.callType || req.body?.type || '').trim().slice(0, 80);
+    if (!typeName) return res.status(400).json({ error: 'Select a call type.' });
+    const location = String(req.body?.location || '').trim().slice(0, 160);
+    const description = String(req.body?.description || '').trim().slice(0, 1000);
+    const known = CAD_CALL_TYPES.find((t) => t.type.toLowerCase() === typeName.toLowerCase());
+    const byName = (await cadResolveName(req.userId).catch(() => null)) || req.userId;
+    const call = await CadCall.create({
+      guildId: GUILD_ID, division, type: typeName, code10: known?.division === division ? known.code10 || null : null,
+      location: location ? cadCleanLocation(location) : 'Not provided', description,
+      priority: cadSuggestPriority(`${typeName} ${description} ${location}`, req.body?.priority),
+      status: 'pending', source: 'dispatch', createdByCharacterId: null, createdByName: `Dispatch · ${byName}`,
+      timeline: [{ at: new Date(), by: `Dispatch · ${byName}`, text: `Call created (${CAD_STATUS_LABELS.pending})` }], createdAt: new Date(), updatedAt: new Date(),
+    });
+    let aiAssigned = null;
+    if (req.body?.autoAssign === true) {
+      const unit = await cadLeastBusyUnit(division, { locationText: location });
+      if (unit) {
+        await CadCall.updateOne({ _id: call._id }, { $set: { assignedCharacterId: String(unit._id), assignedCallsign: unit.callsign, assignedName: unit.name, status: 'dispatched', updatedAt: new Date() } });
+        await cadTimeline(call._id, 'AI Dispatch', `Auto-assigned ${unit.callsign} · ${unit.name} (${cadAssignWhy(unit, division)})`);
+        aiAssigned = unit.callsign;
+      }
+    }
+    const result = await CadCall.findById(call._id).lean();
+    try { broadcast(`cad:${division}`, { callCreated: true, callId: String(call._id) }); } catch {}
+    await writeAudit(req.userId, 'cad.dispatch_call_create', 'cad_call', String(call._id), { division, type: typeName });
+    res.status(201).json({ success: true, call: result || call, aiAssigned });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.post('/api/cad/calls', requireMember(), cadAuth, async (req, res) => {
   try {
     const ch = req.cadChar;
