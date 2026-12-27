@@ -12045,7 +12045,9 @@ app.get('/api/public/wake', rateLimit('public-api-wake', 60000, 30), (req, res) 
   try {
     const raw = String(req.query.returnTo || '').slice(0, 2000);
     const target = new URL(raw);
-    const allowed = _corsOrigins.includes(target.origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(target.origin);
+    const localOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(target.origin);
+    const vercelProjectPreview = target.protocol === 'https:' && /^aksrp-dashboard-frontend(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(target.hostname);
+    const allowed = _corsOrigins.includes(target.origin) || localOrigin || vercelProjectPreview;
     if (!allowed || !['https:', 'http:'].includes(target.protocol)) return res.status(400).send('Invalid return address.');
     target.searchParams.set('__apiWoke', '1');
     res.setHeader('Cache-Control', 'no-store');
