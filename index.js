@@ -5503,7 +5503,7 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
     if (!_cadStaleSweepRunning) {
       _cadStaleSweepRunning = true;
       try {
-        const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+        const cutoff = Date.now() - 60 * 60 * 1000;
         const openCalls = await CadCall.find({ guildId: GUILD_ID, status: { $ne: 'closed' } }).select('_id createdAt timeline').lean().catch(() => []);
         for (const c of openCalls || []) {
           let last = new Date(c.createdAt || 0).getTime() || 0;
