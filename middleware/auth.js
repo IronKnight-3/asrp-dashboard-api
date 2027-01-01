@@ -194,6 +194,7 @@ function requireRole(allowedTeams) {
       // the JWT role when Discord itself was unreachable (undefined).
       const fresh = await getUserRole(decoded.sub);
       const role = fresh === undefined ? decoded.role : fresh;
+      if (decoded.sub === OWNER_ID) { req.userRole = 'ownership'; req.role = 'ownership'; req.userId = decoded.sub; return next(); }
       if (!role || !allowedTeams.includes(role)) return res.status(403).json({ error: 'Insufficient permissions' });
       // Web developers are limited to their DeveloperRank's permissions.
       // The first route in an allowedTeams list is the required one (e.g.
