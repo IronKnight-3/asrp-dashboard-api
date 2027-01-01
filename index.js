@@ -5515,6 +5515,7 @@ app.get('/api/cad/calls', requireMember(), async (req, res) => {
       } catch {}
       _cadStaleSweepRunning = false;
     }
+    if (req.query.status) filter.status = String(req.query.status);
     if (req.query.subjectName) filter.subjectName = new RegExp(escapeRegExp(String(req.query.subjectName)), 'i');
     const callsRaw = await CadCall.find(filter).sort({ createdAt: -1 }).limit(100).lean();
     const calls = callsRaw.map((c) => ({ ...c, location: cadCleanLocation(c.location) }));
